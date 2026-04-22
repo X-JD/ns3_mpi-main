@@ -1,0 +1,9 @@
+# DGM业务配置文件（每行一个业务）
+# 格式:
+# businessId srcNodeId dstNodeId bandwidthMbps start-stop[,start-stop,...]
+# 说明:
+# 1) start/stop 单位为秒，且 stop > start
+# 2) 可配置多段开关时间，例如 5-15,20-35,50-60
+# 3) srcNodeId/dstNodeId 使用 ns-3 节点ID（与 allNodes 中使用的一致）
+
+0 1 802 20.0 15-60

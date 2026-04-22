@@ -1,0 +1,443 @@
+/*
+*  Copyright (c) 2007,2008,2009 INRIA, UDCAST
+*
+* This program is free software; you can redistribute it and/or modify
+* it under the terms of the GNU General Public License version 2 as
+* published by the Free Software Foundation;
+*
+* This program is distributed in the hope that it will be useful,
+* but WITHOUT ANY WARRANTY; without even the implied warranty of
+* MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+* GNU General Public License for more details.
+*
+* You should have received a copy of the GNU General Public License
+* along with this program; if not, write to the Free Software
+* Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+*
+* Author: Amine Ismail <amine.ismail@sophia.inria.fr>
+*                      <amine.ismail@udcast.com>
+*/
+
+#include "my-udp-server.h"
+
+#include "ns3/packet-loss-counter.h"
+#include "ns3/seq-ts-header.h"
+
+#include "ns3/inet-socket-address.h"
+#include "ns3/inet6-socket-address.h"
+#include "ns3/ipv4-address.h"
+#include "ns3/log.h"
+#include "ns3/mpi-interface.h"
+#include "ns3/nstime.h"
+#include "ns3/packet.h"
+#include "ns3/simulator.h"
+#include "ns3/socket-factory.h"
+#include "ns3/socket.h"
+#include "ns3/uinteger.h"
+#include "ns3/flowid-header.h"
+#include "ns3/flow-id-tag.h"
+#include"fstream"
+#include <vector>
+#include <filesystem>
+#include <string>
+
+
+namespace ns3
+{
+
+NS_LOG_COMPONENT_DEFINE("MyUdpServer");
+
+NS_OBJECT_ENSURE_REGISTERED(MyUdpServer);
+
+namespace {
+std::string AppendRankSuffixIfNeeded(const std::string& path)
+{
+   if (!MpiInterface::IsEnabled())
+   {
+      return path;
+   }
+   uint32_t systemId = MpiInterface::GetSystemId();
+   std::string suffix = "_rank" + std::to_string(systemId);
+   std::size_t dot = path.rfind('.');
+   std::size_t slash = path.find_last_of("/\\");
+   if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+   {
+      return path.substr(0, dot) + suffix + path.substr(dot);
+   }
+   return path + suffix;
+}
+} // namespace
+
+TypeId
+MyUdpServer::GetTypeId()
+{
+   static TypeId tid =
+       TypeId("ns3::MyUdpServer")
+           .SetParent<Application>()
+           .SetGroupName("Applications")
+           .AddConstructor<MyUdpServer>()
+           .AddAttribute("Port",
+                         "Port on which we listen for incoming packets.",
+                         UintegerValue(100),
+                         MakeUintegerAccessor(&MyUdpServer::m_port),
+                         MakeUintegerChecker<uint16_t>())
+           .AddAttribute("PacketWindowSize",
+                         "The size of the window used to compute the packet loss. This value "
+                         "should be a multiple of 8.",
+                         UintegerValue(32),
+                         MakeUintegerAccessor(&MyUdpServer::GetPacketWindowSize,
+                                              &MyUdpServer::SetPacketWindowSize),
+                         MakeUintegerChecker<uint16_t>(8, 256))
+           .AddTraceSource("Rx",
+                           "A packet has been received",
+                           MakeTraceSourceAccessor(&MyUdpServer::m_rxTrace),
+                           "ns3::Packet::TracedCallback")
+           .AddTraceSource("RxWithAddresses",
+                           "A packet has been received",
+                           MakeTraceSourceAccessor(&MyUdpServer::m_rxTraceWithAddresses),
+                           "ns3::Packet::TwoAddressTracedCallback");
+   return tid;
+}
+
+MyUdpServer::MyUdpServer()
+   : m_lossCounter(0)
+{
+   NS_LOG_FUNCTION(this);
+   m_received = 0;
+   m_receivedBytes = 0;
+}
+
+MyUdpServer::~MyUdpServer()
+{
+   NS_LOG_FUNCTION(this);
+}
+
+uint16_t
+MyUdpServer::GetPacketWindowSize() const
+{
+   NS_LOG_FUNCTION(this);
+   return m_lossCounter.GetBitMapSize();
+}
+
+void
+MyUdpServer::SetPacketWindowSize(uint16_t size)
+{
+   NS_LOG_FUNCTION(this << size);
+   m_lossCounter.SetBitMapSize(size);
+   for (auto& pair : m_lossCounterByFlowId)
+   {
+       pair.second->SetBitMapSize(size);
+   }
+}
+
+uint32_t
+MyUdpServer::GetLost() const
+{
+   NS_LOG_FUNCTION(this);
+   return m_lossCounter.GetLost();
+}
+
+uint64_t
+MyUdpServer::GetReceived() const
+{ 
+   NS_LOG_FUNCTION(this);
+   return m_received;
+}
+
+uint64_t
+MyUdpServer::GetReceivedBytes() const
+{
+   NS_LOG_FUNCTION(this);
+   return m_receivedBytes;
+}
+
+uint64_t
+MyUdpServer::GetReceivedByFlowId(uint32_t flowId) const
+{
+   NS_LOG_FUNCTION(this << flowId);
+   auto it = m_receivedByFlowId.find(flowId);
+   if (it != m_receivedByFlowId.end())
+   {
+       return it->second;
+   }
+   return 0;
+}
+
+uint64_t
+MyUdpServer::GetReceivedBytesByFlowId(uint32_t flowId) const
+{
+   NS_LOG_FUNCTION(this << flowId);
+   auto it = m_receivedBytesByFlowId.find(flowId);
+   if (it != m_receivedBytesByFlowId.end())
+   {
+       return it->second;
+   }
+   return 0;
+}
+
+uint32_t
+MyUdpServer::GetLostByFlowId(uint32_t flowId) const
+{
+   NS_LOG_FUNCTION(this << flowId);
+   auto it = m_lossCounterByFlowId.find(flowId);
+   if (it != m_lossCounterByFlowId.end())
+   {
+       return it->second->GetLost();
+   }
+   return 0;
+}
+
+std::vector<uint32_t>
+MyUdpServer::GetFlowIds() const
+{
+   NS_LOG_FUNCTION(this);
+   std::vector<uint32_t> flowIds;
+   for (const auto& pair : m_receivedByFlowId)
+   {
+    //    if(std::find(flowIds.begin(), flowIds.end(), pair.first) == flowIds.end())
+           flowIds.push_back(pair.first);
+   }
+   return flowIds;
+}
+
+void
+MyUdpServer::DoDispose()//功能为释放资源，取消所有事件，设置节点为空
+{
+   NS_LOG_FUNCTION(this);
+   Application::DoDispose();
+}
+
+void
+MyUdpServer::StartApplication()
+{
+   NS_LOG_FUNCTION(this);
+
+   if (!m_socket)
+   {
+       TypeId tid = TypeId::LookupByName("ns3::UdpSocketFactory");
+       m_socket = Socket::CreateSocket(GetNode(), tid);
+       InetSocketAddress local = InetSocketAddress(Ipv4Address::GetAny(), m_port);
+       if (m_socket->Bind(local) == -1)
+       {
+           NS_FATAL_ERROR("Failed to bind socket");
+       }
+   }
+
+   m_socket->SetRecvCallback(MakeCallback(&MyUdpServer::HandleRead, this));//设置接收回调函数
+
+   if (!m_socket6)
+   {
+       TypeId tid = TypeId::LookupByName("ns3::UdpSocketFactory");
+       m_socket6 = Socket::CreateSocket(GetNode(), tid);
+       Inet6SocketAddress local = Inet6SocketAddress(Ipv6Address::GetAny(), m_port);
+       if (m_socket6->Bind(local) == -1)
+       {
+           NS_FATAL_ERROR("Failed to bind socket");
+       }
+   }
+
+   m_socket6->SetRecvCallback(MakeCallback(&MyUdpServer::HandleRead, this));
+}
+
+void
+MyUdpServer::StopApplication()
+{
+   NS_LOG_FUNCTION(this);
+
+   if (m_socket)
+   {
+       m_socket->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+   }
+}
+
+void
+MyUdpServer::HandleRead(Ptr<Socket> socket)
+{
+   NS_LOG_FUNCTION(this << socket);
+   Ptr<Packet> packet;
+   Address from;
+   Address localAddress;
+   while ((packet = socket->RecvFrom(from)))
+   {
+       socket->GetSockName(localAddress);
+       m_rxTrace(packet);
+       m_rxTraceWithAddresses(packet, from, localAddress);
+       if (packet->GetSize() > 0)
+       {
+           uint32_t receivedSize = packet->GetSize();
+           SeqTsHeader seqTs;
+           packet->RemoveHeader(seqTs);//删除SeqTsHeader头，得到当前数据包的序号
+           uint32_t currentSequenceNumber = seqTs.GetSeq();//获取当前数据包的序号
+           FlowIdTag flowIdTag;
+           uint32_t flowId = 0;
+           if (packet->PeekPacketTag(flowIdTag))
+           {
+               flowId = flowIdTag.GetFlowId();
+           }
+           
+           // 按 flowID 统计收包情况
+           auto receivedIt = m_receivedByFlowId.find(flowId);
+           if (receivedIt == m_receivedByFlowId.end()) // 如果flowId不存在，则初始化
+           {
+               m_receivedByFlowId.insert(std::make_pair(flowId, 1));
+           }
+           else // 如果flowId存在，则增加计数
+           {
+               receivedIt->second++;
+           }
+
+           auto receivedBytesIt = m_receivedBytesByFlowId.find(flowId);
+           if (receivedBytesIt == m_receivedBytesByFlowId.end())
+           {
+               m_receivedBytesByFlowId.insert(std::make_pair(flowId, receivedSize));
+           }
+           else
+           {
+               receivedBytesIt->second += receivedSize;
+           }
+           
+           // 为新的 flowID 初始化丢包计数器
+           auto currentLossCounter = m_lossCounterByFlowId.find(flowId);
+           if (currentLossCounter == m_lossCounterByFlowId.end()) // 如果flowId不存在，则初始化
+           {
+               // 初始化丢包计数器
+               m_lossCounterByFlowId.insert(std::make_pair(flowId, std::make_unique<PacketLossCounter>(GetPacketWindowSize())));
+               // 重新查找当前flowId的丢包计数器
+               currentLossCounter = m_lossCounterByFlowId.find(flowId);
+           }
+           
+           if (InetSocketAddress::IsMatchingType(from))
+           {
+               NS_LOG_INFO("TraceDelay1: RX " << receivedSize << " bytes from "
+                                             << InetSocketAddress::ConvertFrom(from).GetIpv4()
+                                             << " Sequence Number: " << currentSequenceNumber
+                                             << " Flow ID: " << flowId
+                                             << " Uid: " << packet->GetUid() << " TXtime: "
+                                             << seqTs.GetTs() << " RXtime: " << Simulator::Now()
+                                             << " Delay: " << Simulator::Now() - seqTs.GetTs());
+               if (isoutput) {
+                   // 每间隔10个数据包写一次文件
+                   static int packetCount = 0;
+                   static std::ofstream file, outputFile;
+                   static bool fileOpened = false;
+                   static bool outputFileOpened = false;
+                   
+                   packetCount++;  // 数据包计数器
+                   
+                  // 每第10、20、30...个数据包才写入文件
+                  if (packetCount % 1 == 0) {
+                      // 第一次打开文件
+                      if (!fileOpened) {
+                          std::string filePath = AppendRankSuffixIfNeeded(outfile);
+                          file.open(filePath, std::ios::trunc);  // 每次运行重新写文件
+                          fileOpened = true;
+                      }
+                      
+                      // 同时打开output目录的文件
+                      if (!outputFileOpened) {
+                          std::filesystem::create_directories("Statistics_874/output");
+                          std::string algoForOutput = (algo_type == "LBBD") ? std::string("FlowTrace") : algo_type;
+                          std::string outputFilePath = AppendRankSuffixIfNeeded(
+                              "Statistics_874/output/数据包接收日志_" + algoForOutput + "_" +
+                              std::to_string(numBusinesses) + ".txt");
+                          outputFile.open(outputFilePath, std::ios::trunc);
+                          outputFileOpened = true;
+                      }
+                       
+                       if (file.is_open()) {
+                           file << "TraceDelay: RX " << receivedSize << " bytes from "
+                                << InetSocketAddress::ConvertFrom(from).GetIpv4()
+                                << " Sequence Number: " << currentSequenceNumber
+                                << " Flow ID: " << flowId
+                                << " Uid: " << packet->GetUid() << " TXtime: "
+                                << seqTs.GetTs() << " RXtime: " << Simulator::Now()
+                                << " Delay: " << Simulator::Now() - seqTs.GetTs() << '\n';
+                       }
+                       
+                       // 同时写入到output目录
+                       if (outputFile.is_open()) {
+                           outputFile << "TraceDelay: RX " << receivedSize << " bytes from "
+                                     << InetSocketAddress::ConvertFrom(from).GetIpv4()
+                                     << " Sequence Number: " << currentSequenceNumber
+                                     << " Flow ID: " << flowId
+                                     << " Uid: " << packet->GetUid() << " TXtime: "
+                                     << seqTs.GetTs() << " RXtime: " << Simulator::Now()
+                                     << " Delay: " << Simulator::Now() - seqTs.GetTs() << '\n';
+                       }
+                   }
+                   // 中间的数据包（第1-9、11-19、21-29...）不写入文件
+               }
+           }
+           else if (Inet6SocketAddress::IsMatchingType(from))
+           {
+               NS_LOG_INFO("TraceDelay2: RX " << receivedSize << " bytes from "
+                                             << Inet6SocketAddress::ConvertFrom(from).GetIpv6()
+                                             << " Sequence Number: " << currentSequenceNumber
+                                             << " Flow ID: " << flowId
+                                             << " Uid: " << packet->GetUid() << " TXtime: "
+                                             << seqTs.GetTs() << " RXtime: " << Simulator::Now()
+                                             << " Delay: " << Simulator::Now() - seqTs.GetTs());
+               if(isoutput){
+                   // 每间隔10个数据包写一次文件
+                   static int packetCount = 0;
+                   static std::ofstream file, outputFile;
+                   static bool fileOpened = false;
+                   static bool outputFileOpened = false;
+                   
+                   packetCount++;  // 数据包计数器
+                   
+                  // 每第10、20、30...个数据包才写入文件
+                  if (packetCount % 10 == 0) {
+                      // 第一次打开文件
+                      if (!fileOpened) {
+                          std::string filePath = AppendRankSuffixIfNeeded(outfile);
+                          file.open(filePath, std::ios::trunc);  // 每次运行重新写文件
+                          fileOpened = true;
+                      }
+                      
+                      // 同时打开output目录的文件
+                      if (!outputFileOpened) {
+                          std::filesystem::create_directories("Statistics_874/output");
+                          std::string algoForOutput = (algo_type == "LBBD") ? std::string("FlowTrace") : algo_type;
+                          std::string outputFilePath = AppendRankSuffixIfNeeded(
+                              "Statistics_874/output/数据包接收日志_" + algoForOutput + "_" +
+                              std::to_string(numBusinesses) + ".txt");
+                          outputFile.open(outputFilePath, std::ios::trunc);
+                          outputFileOpened = true;
+                      }
+                       
+                       if (file.is_open()) {
+                           file << "TraceDelay: RX " << receivedSize << " bytes from "
+                                << Inet6SocketAddress::ConvertFrom(from).GetIpv6()
+                                << " Sequence Number: " << currentSequenceNumber
+                                << " Flow ID: " << flowId
+                                << " Uid: " << packet->GetUid() << " TXtime: "
+                                << seqTs.GetTs() << " RXtime: " << Simulator::Now()
+                                << " Delay: " << Simulator::Now() - seqTs.GetTs() << '\n';
+                       }
+                       
+                       // 同时写入到output目录
+                       if (outputFile.is_open()) {
+                           outputFile << "TraceDelay: RX " << receivedSize << " bytes from "
+                                     << Inet6SocketAddress::ConvertFrom(from).GetIpv6()
+                                     << " Sequence Number: " << currentSequenceNumber
+                                     << " Flow ID: " << flowId
+                                     << " Uid: " << packet->GetUid() << " TXtime: "
+                                     << seqTs.GetTs() << " RXtime: " << Simulator::Now()
+                                     << " Delay: " << Simulator::Now() - seqTs.GetTs() << '\n';
+                       }
+                   }
+                   // 中间的数据包（第1-9、11-19、21-29...）不写入文件
+               }
+           }
+
+           m_lossCounter.NotifyReceived(currentSequenceNumber);
+           currentLossCounter->second->NotifyReceived(currentSequenceNumber);
+           m_received++;
+           m_receivedBytes += receivedSize;
+       }
+   }
+}
+
+
+} // Namespace ns3

@@ -1,0 +1,82 @@
+{
+  "constellations": [
+    {
+      "domainName": "DGM",
+      "tle": "DGM_300.txt",
+      "commParams": {
+        "minElevation": 25.0,
+        "beamCount": 4,
+        "islRate": 5000000000,
+        "beamCapacity": 500000000
+      },
+      "orbitNum": 12,
+      "orbitSat": 9,
+      "phaseFactor": 0,
+      "interOrbitLinkCount": 3,
+      "crossGateway": {
+        "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        "bandwidths": [
+          1000000000, 1000000000, 1000000000, 1000000000,
+          1000000000, 1000000000, 1000000000, 1000000000,
+          1000000000, 1000000000, 1000000000, 1000000000
+        ]
+      },
+      "ISL_Inner_Orbit": true,
+      "ISL_Inter_Orbit": true
+    }
+  ],
+  "user": {
+    "communication": {
+      "uplink": 500000000,
+      "downlink": 500000000,
+      "minElevation": 10.0,
+      "maxElevation": 90.0,
+      "interferenceGEO": 0.0
+    },
+    "distribution": {
+      "rangeMin": 0,
+      "rangeMax": 100,
+      "minLongitude": -180.0,
+      "maxLongitude": 180.0,
+      "minLatitude": -60.0,
+      "maxLatitude": 60.0
+    },
+    "userFile": "users.txt"
+  },
+  "gateway": {
+    "uplink": 4000000000,
+    "downlink": 4000000000,
+    "minElevation": 10.0,
+    "maxElevation": 90.0,
+    "positions": [
+      [109.5, 19.5, 100],
+      [76.0, 39.5, 1289.5],
+      [94.66, 40.41, 1543],
+      [119.42, 30.88, 113],
+      [130.32, 46.80, 83]
+    ]
+  },
+  "nocc": [121, 31, 2.1],
+  "business": {
+    "type": 0,
+    "ratio": 0.2,
+    "qos": {
+      "maxDelay": 100,
+      "maxJitter": 20,
+      "lossRate": 0.01
+    },
+    "num": 20
+  },
+  "policy": {
+    "intraDomainRouting": "min_hops",
+    "interDomainRouting": "min_hops",
+    "gatewayScheduling": "nearest_distance",
+    "queueScheduling": "WFQ"
+  },
+  "slot": {
+    "duration": 20000,
+    "time": 2
+  },
+  "simulate_end": 70,
+  "algorithm_type": "Dijkstra"
+}
