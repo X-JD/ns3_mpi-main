@@ -20,6 +20,13 @@ OspfAppSockets::InitializeSockets ()
   m_app.m_lsaSockets.emplace_back (nullptr);
   for (uint32_t i = 1; i < m_app.m_boundDevices.GetN (); i++)
     {
+      if (!m_app.IsInterfaceParticipating (i))
+        {
+          m_app.m_helloSockets.emplace_back (nullptr);
+          m_app.m_lsaSockets.emplace_back (nullptr);
+          m_app.m_sockets.emplace_back (nullptr);
+          continue;
+        }
       // In auto-sync mode, skip sockets for interfaces that are currently down or missing.
       if (m_app.m_autoSyncInterfaces)
         {

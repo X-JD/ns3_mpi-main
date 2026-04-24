@@ -92,6 +92,30 @@ OspfAppHelper::Install (Ptr<Node> n) const
   return InstallPriv (n, routing, devs);
 }
 
+ApplicationContainer
+OspfAppHelper::Install (Ptr<Node> n, const std::vector<uint32_t>& participatingIfIndices) const
+{
+  Ptr<Ipv4> ipv4 = n->GetObject<Ipv4> ();
+  Ipv4StaticRoutingHelper ipv4RoutingHelper;
+  Ptr<Ipv4StaticRouting> routing = ipv4RoutingHelper.GetStaticRouting (ipv4);
+  NetDeviceContainer devs;
+  if (ipv4 != nullptr)
+    {
+      for (uint32_t ifIndex = 0; ifIndex < ipv4->GetNInterfaces (); ++ifIndex)
+        {
+          devs.Add (ipv4->GetNetDevice (ifIndex));
+        }
+    }
+  ApplicationContainer apps;
+  apps.Add (InstallPriv (n, routing, devs));
+  auto app = DynamicCast<OspfApp> (apps.Get (0));
+  if (app != nullptr)
+    {
+      app->SetParticipatingInterfaces (participatingIfIndices);
+    }
+  return apps;
+}
+
 void
 OspfAppHelper::ConfigureReachablePrefixesFromInterfaces (NodeContainer c) const
 {
@@ -150,6 +174,10 @@ OspfAppHelper::ConfigureInterfaceAreasFromPartitions (NodeContainer c, uint32_t 
       const uint32_t localArea = app->GetArea ();
       for (uint32_t ifIndex = 1; ifIndex < ipv4->GetNInterfaces (); ++ifIndex)
         {
+          if (!app->IsInterfaceParticipating (ifIndex))
+            {
+              continue;
+            }
           Ptr<NetDevice> localDev = ipv4->GetNetDevice (ifIndex);
           if (localDev == nullptr || !localDev->IsPointToPoint ())
             {
@@ -183,6 +211,10 @@ OspfAppHelper::ConfigureInterfaceAreasFromPartitions (NodeContainer c, uint32_t 
                 }
 
               const uint32_t peerArea = peerApp->GetArea ();
+              if (!peerApp->IsInterfaceParticipating (peerDev->GetIfIndex ()))
+                {
+                  continue;
+                }
               if (localArea != peerArea && node->GetId () < peerNode->GetId ())
                 {
                   app->SetInterfaceArea (ifIndex, peerArea);

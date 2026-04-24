@@ -1296,6 +1296,16 @@ BusinessManagerHelper::CreateApplicationsWithTimeRanges(
     }
 }
 
+void
+BusinessManagerHelper::InstallApplicationsWithTimeRanges(
+    const std::vector<BusinessExt>& businesses,
+    const std::vector<std::pair<double, double>>& timeRanges,
+    NodeContainer nodes,
+    uint16_t port)
+{
+    CreateApplicationsWithTimeRanges(businesses, timeRanges, nodes, port);
+}
+
 std::pair<ApplicationContainer, ApplicationContainer>
 BusinessManagerHelper::CreateApplicationsFromBusinessFile(const std::string& businessFilePath,
                                                           NodeContainer allNodes,

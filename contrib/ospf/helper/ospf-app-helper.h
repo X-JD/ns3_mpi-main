@@ -28,6 +28,8 @@
 #include "ns3/ipv6-address.h"
 #include "ns3/ipv4-static-routing-helper.h"
 
+#include <vector>
+
 namespace ns3 {
 
 /**
@@ -57,6 +59,12 @@ public:
     * \returns The application created.
    */
   ApplicationContainer Install (Ptr<Node> n) const;
+
+  /**
+   * Create one OSPF application on the given node while restricting OSPF
+   * participation to the specified real interface indices.
+   */
+  ApplicationContainer Install (Ptr<Node> n, const std::vector<uint32_t>& participatingIfIndices) const;
 
     /**
     * Create one OSPF application on each node in the NodeContainer.

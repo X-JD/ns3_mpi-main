@@ -117,6 +117,25 @@ public:
   void SetBoundNetDevices (NetDeviceContainer devs);
 
   /**
+   * \brief Restrict OSPF participation to the specified real interface indices.
+   *
+   * Interface 0 (loopback) is always kept internally, but only the listed
+   * non-loopback interfaces will participate in OSPF sockets, adjacency,
+   * connected-prefix advertisement, and area attachment logic.
+   */
+  void SetParticipatingInterfaces (const std::vector<uint32_t>& ifIndices);
+
+  /**
+   * \brief Return whether a real interface index participates in OSPF.
+   */
+  bool IsInterfaceParticipating (uint32_t ifIndex) const;
+
+  /**
+   * \brief Export the currently participating non-loopback interfaces.
+   */
+  std::vector<uint32_t> GetParticipatingInterfaces () const;
+
+  /**
    * \brief Add reachable address and mask
    * \param ifIndex interface to bind
    * \param address address assigned to the ID
@@ -317,6 +336,95 @@ public:
    * \param dirName file name
    */
   void PrintRouting (std::filesystem::path dirName, std::string filename);
+
+  struct ExportedRouteEntry
+  {
+    Ipv4Address dest;
+    Ipv4Mask mask;
+    Ipv4Address gateway;
+    uint32_t interfaceIndex{0};
+    uint32_t metric{0};
+    bool isHost{false};
+    bool isGateway{false};
+  };
+
+  /**
+   * \brief Export structured route entries from the installed routing table.
+   * \return vector of route entries consumable by C++ callers.
+   */
+  std::vector<ExportedRouteEntry> ExportRoutes () const;
+
+  struct ExportedRouterNextHop
+  {
+    Ipv4Address routerId;
+    Ipv4Address gateway;
+    uint32_t interfaceIndex{0};
+    uint32_t metric{0};
+  };
+
+  /**
+   * \brief Export per-router shortest-path next hops computed by OSPF.
+   *
+   * This is a structured view of the internal SPF result and is useful when
+   * connected-prefix routes are insufficient to reconstruct hop-by-hop paths.
+   */
+  std::vector<ExportedRouterNextHop> ExportRouterNextHops () const;
+
+  struct ExportedResolvedFirstHop
+  {
+    uint32_t currentNodeId{0};
+    Ipv4Address currentRouterId;
+    Ipv4Address targetRouterId;
+    uint32_t targetArea{0};
+    Ipv4Address gateway;
+    uint32_t interfaceIndex{0};
+    uint32_t metric{0};
+    Ipv4Address matchedDest;
+    Ipv4Mask matchedMask;
+    bool exactRouterNextHop{false};
+    bool areaResolvedNextHop{false};
+  };
+
+  struct ResolvedFirstHopTarget
+  {
+    Ipv4Address routerId;
+    uint32_t area{0};
+  };
+
+  /**
+   * \brief Export the resolved first hop toward arbitrary target router IDs.
+   *
+   * The method preserves router-id level identity for callers while reusing
+   * already computed OSPF state: exact SPF next hops are preferred, and missing
+   * router IDs are resolved through the installed OSPF static routes using
+   * longest-prefix match. It does not recompute SPF or parse printed routing
+   * output.
+   */
+  std::vector<ExportedResolvedFirstHop>
+  ExportResolvedRouterFirstHops (const std::vector<Ipv4Address>& targetRouterIds) const;
+
+  /**
+   * \brief Export resolved first hops for target router IDs with known target areas.
+   *
+   * This variant can resolve remote non-ABR routers via the already computed
+   * shortest-border-router state when no exact L1 router next-hop exists.
+   */
+  std::vector<ExportedResolvedFirstHop>
+  ExportResolvedRouterFirstHops (const std::vector<ResolvedFirstHopTarget>& targets) const;
+
+  struct ExportedNeighborEntry
+  {
+    uint32_t interfaceIndex{0};
+    Ipv4Address routerId;
+    Ipv4Address ipAddress;
+    uint32_t area{0};
+    uint32_t state{0};
+  };
+
+  /**
+   * \brief Export current neighbor state for participating interfaces.
+   */
+  std::vector<ExportedNeighborEntry> ExportNeighborsStructured () const;
 
   /**
    * \brief Print interface areas.
@@ -946,6 +1054,7 @@ private:
   Ipv4Address m_routerId;
   Ipv4Mask m_areaMask; // Area masks
   NetDeviceContainer m_boundDevices;
+  std::vector<bool> m_participatingInterfaces;
   uint32_t m_areaId; // Only used for default value and for alt area and
   std::unordered_map<uint32_t, uint32_t> m_interfaceAreaOverrides; //!< Explicit per-interface area
   std::string m_logDir; //!< Log directory

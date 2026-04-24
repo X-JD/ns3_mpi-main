@@ -8,18 +8,27 @@
 #include "ns3/mpi-interface.h"
 #include "ns3/network-module.h"
 #include "ns3/nrm-module.h"
+#include "ns3/ospf-app-helper.h"
+#include "ns3/ospf-app.h"
+#include "ns3/ospf-probe-helper.h"
+#include "ns3/ospf-readonly-bridge-helper.h"
 #include "ns3/satellite-network-module.h"
 #include "ns3/simulator-parameter-module.h"
 #include "ns3/parameter-config.h"
 #include "ns3/mobility-module.h"
+#include "ns3/ipv4-static-routing-helper.h"
 
 #include <iostream>
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <filesystem>
 #include <iomanip>
 #include <map>
+#include <queue>
 #include <sstream>
 #include <set>
+#include <tuple>
 #include <unordered_set>
 #include <mpi.h>
 using namespace ns3;
@@ -33,6 +42,1048 @@ int orbitNum = 0;
 int orbitSat = 0;
 int phaseFactor = 0;
 int interOrbitLinkCount = 3;
+
+namespace
+{
+
+struct StaticRoutingProbe
+{
+    uint32_t totalSatellites{0};
+    uint32_t satellitesWithStatic{0};
+    std::vector<uint32_t> missingSatIds;
+};
+
+struct SatelliteFlowTableDumpStats
+{
+    uint32_t totalSatellites{0};
+    uint32_t nonEmptyFlowtableSatellites{0};
+    uint32_t emptyFlowtableSatellites{0};
+    uint32_t satellitesOnAnyBusinessPath{0};
+    uint32_t satellitesOnBusinessPathButEmpty{0};
+    uint32_t noFlowtableDeviceSatellites{0};
+    uint32_t dumpFailedSatellites{0};
+};
+
+struct BoundarySatelliteUsage
+{
+    uint32_t totalBusinesses{0};
+    uint32_t atPathStart{0};
+    uint32_t atPathEnd{0};
+    uint32_t inPathMiddle{0};
+    uint32_t adjacentGroundBefore{0};
+    uint32_t adjacentGroundAfter{0};
+    std::vector<int> businessIds;
+    std::vector<std::string> samplePaths;
+};
+
+struct GatewayAttachmentInfo
+{
+    uint32_t gatewayNodeId{0};
+    uint32_t satelliteNodeId{0};
+    Ipv4Address gatewayIp;
+    int outputPort{-1};
+};
+
+struct FullSatelliteFibBuildResult
+{
+    std::vector<std::vector<std::string>> satelliteFlowtables;
+    uint32_t totalSatellites{0};
+    uint32_t reachableSatellitePairs{0};
+    uint32_t unresolvedSatellitePairs{0};
+    uint32_t satelliteDestinationEntries{0};
+    uint32_t gatewayProjectionEntries{0};
+    uint32_t gatewayProjectionSkipped{0};
+};
+
+std::string
+TrimLocal(const std::string& input)
+{
+    const size_t start = input.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos)
+    {
+        return "";
+    }
+    const size_t end = input.find_last_not_of(" \t\r\n");
+    return input.substr(start, end - start + 1);
+}
+
+std::vector<std::string>
+SplitLocal(const std::string& input, char delimiter)
+{
+    std::vector<std::string> parts;
+    std::stringstream ss(input);
+    std::string part;
+    while (std::getline(ss, part, delimiter))
+    {
+        parts.push_back(TrimLocal(part));
+    }
+    return parts;
+}
+
+bool
+ParseSizedTokenLocal(const std::string& token, const std::string& expectedUnit, double& value)
+{
+    std::string trimmed = TrimLocal(token);
+    if (trimmed.empty())
+    {
+        return false;
+    }
+
+    size_t splitPos = 0;
+    while (splitPos < trimmed.size() &&
+           (std::isdigit(static_cast<unsigned char>(trimmed[splitPos])) || trimmed[splitPos] == '.'))
+    {
+        ++splitPos;
+    }
+    if (splitPos == 0 || splitPos == trimmed.size())
+    {
+        return false;
+    }
+
+    try
+    {
+        value = std::stod(trimmed.substr(0, splitPos));
+    }
+    catch (const std::exception&)
+    {
+        return false;
+    }
+
+    std::string unit = trimmed.substr(splitPos);
+    std::transform(unit.begin(),
+                   unit.end(),
+                   unit.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return unit == expectedUnit;
+}
+
+std::unordered_map<int, std::pair<double, double>>
+LoadRoutingBusinessWindows(const std::string& routingFilePath)
+{
+    std::unordered_map<int, std::pair<double, double>> businessWindows;
+    std::ifstream in(routingFilePath);
+    if (!in.is_open())
+    {
+        return businessWindows;
+    }
+
+    std::string line;
+    while (std::getline(in, line))
+    {
+        line = TrimLocal(line);
+        if (line.empty() || line[0] == '#')
+        {
+            continue;
+        }
+
+        const auto columns = SplitLocal(line, ';');
+        if (columns.size() < 6)
+        {
+            continue;
+        }
+
+        int businessId = -1;
+        double dataAmountMbit = 0.0;
+        double startTime = 0.0;
+        double rateMbps = 0.0;
+        try
+        {
+            businessId = std::stoi(columns[0]);
+            startTime = std::stod(columns[3]);
+        }
+        catch (const std::exception&)
+        {
+            continue;
+        }
+
+        if (businessId < 0 ||
+            !ParseSizedTokenLocal(columns[2], "mbit", dataAmountMbit) ||
+            !ParseSizedTokenLocal(columns[4], "mbps", rateMbps) ||
+            dataAmountMbit <= 0.0 || rateMbps <= 0.0)
+        {
+            continue;
+        }
+
+        businessWindows[businessId] = std::make_pair(startTime, startTime + dataAmountMbit / rateMbps);
+    }
+    return businessWindows;
+}
+
+bool
+ShiftClientApplicationWindows(const ApplicationContainer& clientApps,
+                              double offsetSeconds,
+                              const std::unordered_map<int, std::pair<double, double>>& businessWindows)
+{
+    for (uint32_t i = 0; i < clientApps.GetN(); ++i)
+    {
+        Ptr<MyUdpClient> client = DynamicCast<MyUdpClient>(clientApps.Get(i));
+        if (!client)
+        {
+            continue;
+        }
+
+        const int flowId = static_cast<int>(client->GetFlowId());
+        auto windowIt = businessWindows.find(flowId);
+        if (windowIt == businessWindows.end())
+        {
+            std::cerr << "未找到业务时间窗，flowId=" << flowId << std::endl;
+            return false;
+        }
+
+        client->SetStartTime(Seconds(windowIt->second.first + offsetSeconds));
+        client->SetStopTime(Seconds(windowIt->second.second + offsetSeconds));
+    }
+    return true;
+}
+
+Ptr<OspfApp>
+FindOspfApp(Ptr<Node> node)
+{
+    if (!node)
+    {
+        return nullptr;
+    }
+    for (uint32_t i = 0; i < node->GetNApplications(); ++i)
+    {
+        Ptr<OspfApp> app = DynamicCast<OspfApp>(node->GetApplication(i));
+        if (app)
+        {
+            return app;
+        }
+    }
+    return nullptr;
+}
+
+StaticRoutingProbe
+ProbeStaticRoutingAvailability(const NodeContainer& satellites)
+{
+    StaticRoutingProbe result;
+    result.totalSatellites = satellites.GetN();
+
+    Ipv4StaticRoutingHelper helper;
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> sat = satellites.Get(i);
+        Ptr<Ipv4> ipv4 = sat ? sat->GetObject<Ipv4>() : nullptr;
+        Ptr<Ipv4StaticRouting> routing = ipv4 ? helper.GetStaticRouting(ipv4) : nullptr;
+        if (routing)
+        {
+            ++result.satellitesWithStatic;
+        }
+        else if (sat)
+        {
+            result.missingSatIds.push_back(sat->GetId());
+        }
+    }
+    return result;
+}
+
+uint64_t
+HashRouteEntries(const std::vector<OspfApp::ExportedRouteEntry>& routes)
+{
+    std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool>> normalized;
+    normalized.reserve(routes.size());
+    for (const auto& route : routes)
+    {
+        normalized.emplace_back(route.dest.Get(),
+                                route.mask.Get(),
+                                route.gateway.Get(),
+                                route.interfaceIndex,
+                                route.metric,
+                                route.isHost,
+                                route.isGateway);
+    }
+    std::sort(normalized.begin(), normalized.end());
+
+    uint64_t hash = 1469598103934665603ULL;
+    for (const auto& item : normalized)
+    {
+        const uint64_t values[] = {
+            static_cast<uint64_t>(std::get<0>(item)),
+            static_cast<uint64_t>(std::get<1>(item)),
+            static_cast<uint64_t>(std::get<2>(item)),
+            static_cast<uint64_t>(std::get<3>(item)),
+            static_cast<uint64_t>(std::get<4>(item)),
+            static_cast<uint64_t>(std::get<5>(item)),
+            static_cast<uint64_t>(std::get<6>(item))};
+        for (uint64_t value : values)
+        {
+            hash ^= value;
+            hash *= 1099511628211ULL;
+        }
+    }
+    return hash;
+}
+
+void
+CaptureRouteSignatures(const NodeContainer& satellites,
+                       std::unordered_map<uint32_t, uint64_t>* out)
+{
+    if (!out)
+    {
+        return;
+    }
+    out->clear();
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> sat = satellites.Get(i);
+        Ptr<OspfApp> app = FindOspfApp(sat);
+        if (!app)
+        {
+            continue;
+        }
+        (*out)[sat->GetId()] = HashRouteEntries(app->ExportRoutes());
+    }
+}
+
+std::vector<std::vector<uint32_t>>
+BuildParticipatingIslInterfaces(
+    const NodeContainer& satellites,
+    const Graph& graph,
+    const OspfProbeHelper::NeighborMappingProbeResult& neighborProbe)
+{
+    std::vector<std::vector<uint32_t>> participatingIfs(satellites.GetN());
+    std::unordered_set<uint32_t> satelliteNodeIds;
+    satelliteNodeIds.reserve(satellites.GetN());
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> sat = satellites.Get(i);
+        if (sat)
+        {
+            satelliteNodeIds.insert(sat->GetId());
+        }
+    }
+
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> sat = satellites.Get(i);
+        if (!sat)
+        {
+            continue;
+        }
+
+        const uint32_t satId = sat->GetId();
+        std::unordered_set<uint32_t> effectiveSatNeighbors;
+        for (const auto& [neighborId, weight] : graph.getNeighbors(static_cast<int>(satId)))
+        {
+            (void)weight;
+            if (satelliteNodeIds.find(static_cast<uint32_t>(neighborId)) != satelliteNodeIds.end())
+            {
+                effectiveSatNeighbors.insert(static_cast<uint32_t>(neighborId));
+            }
+        }
+
+        auto ifMapIt = neighborProbe.satIfaceToNeighborSat.find(satId);
+        if (ifMapIt == neighborProbe.satIfaceToNeighborSat.end())
+        {
+            continue;
+        }
+
+        for (const auto& [ifIndex, neighborSatId] : ifMapIt->second)
+        {
+            if (effectiveSatNeighbors.find(neighborSatId) != effectiveSatNeighbors.end())
+            {
+                participatingIfs[i].push_back(ifIndex);
+            }
+        }
+        std::sort(participatingIfs[i].begin(), participatingIfs[i].end());
+    }
+
+    return participatingIfs;
+}
+
+OspfApp::MetricsAdjList
+BuildSatelliteMetricsFromRealTopology(const NodeContainer& satellites,
+                                      uint32_t islMetric,
+                                      uint32_t nonSatMetric)
+{
+    OspfApp::MetricsAdjList metrics(satellites.GetN());
+    std::unordered_set<uint32_t> satelliteNodeIds;
+    satelliteNodeIds.reserve(satellites.GetN());
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> sat = satellites.Get(i);
+        if (sat)
+        {
+            satelliteNodeIds.insert(sat->GetId());
+        }
+    }
+
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> sat = satellites.Get(i);
+        if (!sat)
+        {
+            continue;
+        }
+
+        const uint32_t satId = sat->GetId();
+        if (satId >= metrics.size())
+        {
+            NS_FATAL_ERROR("Satellite nodeId out of metrics range: nodeId="
+                           << satId << " metrics.size=" << metrics.size());
+        }
+
+        std::unordered_set<uint32_t> insertedNeighbors;
+        metrics[satId].push_back(std::make_pair(satId, nonSatMetric));
+        insertedNeighbors.insert(satId);
+
+        for (uint32_t d = 0; d < sat->GetNDevices(); ++d)
+        {
+            Ptr<NetDevice> localDev = sat->GetDevice(d);
+            if (!localDev || !localDev->IsPointToPoint())
+            {
+                continue;
+            }
+
+            Ptr<Channel> ch = localDev->GetChannel();
+            if (!ch)
+            {
+                continue;
+            }
+            for (uint32_t c = 0; c < ch->GetNDevices(); ++c)
+            {
+                Ptr<NetDevice> remoteDev = ch->GetDevice(c);
+                if (!remoteDev || remoteDev == localDev)
+                {
+                    continue;
+                }
+
+                Ptr<Node> remoteNode = remoteDev->GetNode();
+                if (!remoteNode)
+                {
+                    continue;
+                }
+
+                const uint32_t remoteId = remoteNode->GetId();
+                if (insertedNeighbors.find(remoteId) != insertedNeighbors.end())
+                {
+                    continue;
+                }
+
+                const bool isSatelliteNeighbor =
+                    satelliteNodeIds.find(remoteId) != satelliteNodeIds.end();
+                const uint32_t metric = isSatelliteNeighbor ? islMetric : nonSatMetric;
+                metrics[satId].push_back(std::make_pair(remoteId, metric));
+                insertedNeighbors.insert(remoteId);
+            }
+        }
+    }
+
+    return metrics;
+}
+
+void
+DumpSat0FlowTableSnapshot(const NodeContainer& satellites,
+                          const std::string& outputPath,
+                          double timeSeconds,
+                          bool& firstWriteFlag)
+{
+    try
+    {
+        std::filesystem::create_directories(std::filesystem::path(outputPath).parent_path());
+        if (satellites.GetN() == 0)
+        {
+            return;
+        }
+
+        Ptr<Node> sat0 = satellites.Get(0);
+        Ptr<NetDevice> satDev;
+        for (uint32_t d = 0; d < sat0->GetNDevices(); ++d)
+        {
+            Ptr<NetDevice> dev = sat0->GetDevice(d);
+            if (DynamicCast<satelliteNetDevice>(dev))
+            {
+                satDev = dev;
+                break;
+            }
+        }
+        if (!satDev)
+        {
+            return;
+        }
+
+        std::ios_base::openmode mode = firstWriteFlag ? std::ios::trunc : std::ios::app;
+        std::ofstream ofs(outputPath, mode);
+        if (!ofs.is_open())
+        {
+            return;
+        }
+        ofs << "=== 时间 " << timeSeconds << "s 的0号卫星流表 ===\n";
+        std::streambuf* oldBuf = std::cout.rdbuf(ofs.rdbuf());
+        DynamicCast<satelliteNetDevice>(satDev)->GetFlowtable();
+        std::cout.rdbuf(oldBuf);
+        ofs << "=== 结束 ===\n";
+        firstWriteFlag = false;
+    }
+    catch (const std::exception&)
+    {
+    }
+}
+
+uint32_t
+CountFlowtableEntriesInText(const std::string& flowtableText)
+{
+    uint32_t count = 0;
+    size_t pos = 0;
+    while ((pos = flowtableText.find("key=", pos)) != std::string::npos)
+    {
+        ++count;
+        pos += 4;
+    }
+    return count;
+}
+
+std::unordered_set<uint32_t>
+BuildSatellitesOnBusinessPaths(const NodeContainer& satellites,
+                               const std::unordered_map<int, std::vector<int>>& businessPaths)
+{
+    std::unordered_set<uint32_t> satelliteNodeIds;
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> node = satellites.Get(i);
+        if (node)
+        {
+            satelliteNodeIds.insert(node->GetId());
+        }
+    }
+
+    std::unordered_set<uint32_t> usedSatelliteIds;
+    for (const auto& [businessId, path] : businessPaths)
+    {
+        (void)businessId;
+        for (int nodeId : path)
+        {
+            if (nodeId < 0)
+            {
+                continue;
+            }
+            const uint32_t normalizedNodeId = static_cast<uint32_t>(nodeId);
+            if (satelliteNodeIds.find(normalizedNodeId) != satelliteNodeIds.end())
+            {
+                usedSatelliteIds.insert(normalizedNodeId);
+            }
+        }
+    }
+
+    return usedSatelliteIds;
+}
+
+std::string
+JoinPathForReport(const std::vector<int>& path)
+{
+    std::ostringstream oss;
+    for (size_t i = 0; i < path.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << "->";
+        }
+        oss << path[i];
+    }
+    return oss.str();
+}
+
+std::unordered_map<int, BoundarySatelliteUsage>
+AnalyzeBoundarySatelliteUsages(const std::unordered_map<int, std::vector<int>>& businessPaths,
+                               const std::vector<int>& targetSatellites,
+                               uint32_t satelliteCount)
+{
+    std::unordered_map<int, BoundarySatelliteUsage> usageBySatellite;
+    for (int satelliteId : targetSatellites)
+    {
+        usageBySatellite.emplace(satelliteId, BoundarySatelliteUsage{});
+    }
+
+    for (const auto& [businessId, path] : businessPaths)
+    {
+        for (size_t idx = 0; idx < path.size(); ++idx)
+        {
+            int nodeId = path[idx];
+            auto it = usageBySatellite.find(nodeId);
+            if (it == usageBySatellite.end())
+            {
+                continue;
+            }
+
+            BoundarySatelliteUsage& usage = it->second;
+            ++usage.totalBusinesses;
+            usage.businessIds.push_back(businessId);
+
+            if (idx == 0)
+            {
+                ++usage.atPathStart;
+            }
+            else if (idx + 1 == path.size())
+            {
+                ++usage.atPathEnd;
+            }
+            else
+            {
+                ++usage.inPathMiddle;
+            }
+
+            if (idx > 0 && path[idx - 1] >= static_cast<int>(satelliteCount))
+            {
+                ++usage.adjacentGroundBefore;
+            }
+            if (idx + 1 < path.size() && path[idx + 1] >= static_cast<int>(satelliteCount))
+            {
+                ++usage.adjacentGroundAfter;
+            }
+
+            if (usage.samplePaths.size() < 8)
+            {
+                std::ostringstream oss;
+                oss << "business=" << businessId << " position=" << idx
+                    << " path=" << JoinPathForReport(path);
+                usage.samplePaths.push_back(oss.str());
+            }
+        }
+    }
+
+    return usageBySatellite;
+}
+
+void
+WriteBoundaryEmptySatelliteExplanation(
+    const std::filesystem::path& outputPath,
+    const std::unordered_map<int, BoundarySatelliteUsage>& usageBySatellite)
+{
+    std::ofstream ofs(outputPath, std::ios::trunc);
+    if (!ofs.is_open())
+    {
+        return;
+    }
+
+    ofs << "[BoundaryEmptySatelliteExplanation]\n";
+    ofs << "installationRule=UpdateFlowTableFromExplicitRoutes installs entries only for path[i], "
+           "i in [0, path.size()-2]; path.back() receives no forwarding entry.\n";
+    ofs << "----\n";
+
+    std::vector<int> orderedIds;
+    orderedIds.reserve(usageBySatellite.size());
+    for (const auto& [satId, usage] : usageBySatellite)
+    {
+        (void)usage;
+        orderedIds.push_back(satId);
+    }
+    std::sort(orderedIds.begin(), orderedIds.end());
+
+    for (int satId : orderedIds)
+    {
+        const auto& usage = usageBySatellite.at(satId);
+        ofs << "satellite=" << satId << '\n';
+        ofs << "totalBusinesses=" << usage.totalBusinesses << '\n';
+        ofs << "atPathStart=" << usage.atPathStart << '\n';
+        ofs << "atPathEnd=" << usage.atPathEnd << '\n';
+        ofs << "inPathMiddle=" << usage.inPathMiddle << '\n';
+        ofs << "adjacentGroundBefore=" << usage.adjacentGroundBefore << '\n';
+        ofs << "adjacentGroundAfter=" << usage.adjacentGroundAfter << '\n';
+        ofs << "businessIds=";
+        for (size_t i = 0; i < usage.businessIds.size(); ++i)
+        {
+            if (i != 0)
+            {
+                ofs << ",";
+            }
+            ofs << usage.businessIds[i];
+        }
+        ofs << '\n';
+        for (const auto& sample : usage.samplePaths)
+        {
+            ofs << "  " << sample << '\n';
+        }
+        ofs << "----\n";
+    }
+}
+
+bool
+GetNodePrimaryIpv4(Ptr<Node> node, Ipv4Address& address)
+{
+    if (!node)
+    {
+        return false;
+    }
+    Ptr<Ipv4> ipv4 = node->GetObject<Ipv4>();
+    if (!ipv4 || ipv4->GetNInterfaces() <= 1 || ipv4->GetNAddresses(1) == 0)
+    {
+        return false;
+    }
+    address = ipv4->GetAddress(1, 0).GetLocal();
+    return true;
+}
+
+std::unordered_map<uint32_t, GatewayAttachmentInfo>
+BuildGatewayAttachmentInfo(const NodeContainer& gateways,
+                           const std::unordered_map<int, int>& gatewayToSatelliteMap)
+{
+    std::unordered_map<uint32_t, GatewayAttachmentInfo> attachments;
+
+    int nextGatewayPort = 4;
+    for (uint32_t i = 0; i < gateways.GetN(); ++i)
+    {
+        Ptr<Node> gateway = gateways.Get(i);
+        if (!gateway)
+        {
+            continue;
+        }
+
+        const uint32_t gatewayNodeId = gateway->GetId();
+        auto egressIt = gatewayToSatelliteMap.find(static_cast<int>(gatewayNodeId));
+        if (egressIt == gatewayToSatelliteMap.end())
+        {
+            continue;
+        }
+
+        Ipv4Address gatewayIp;
+        if (!GetNodePrimaryIpv4(gateway, gatewayIp))
+        {
+            continue;
+        }
+
+        GatewayAttachmentInfo info;
+        info.gatewayNodeId = gatewayNodeId;
+        info.satelliteNodeId = static_cast<uint32_t>(egressIt->second);
+        info.gatewayIp = gatewayIp;
+        info.outputPort = nextGatewayPort;
+        attachments[gatewayNodeId] = info;
+
+        nextGatewayPort = (nextGatewayPort == 4) ? 5 : 4;
+    }
+
+    return attachments;
+}
+
+FullSatelliteFibBuildResult
+BuildFullSatelliteFibFromBridgeTable(
+    const NodeContainer& satellites,
+    const NodeContainer& gateways,
+    const OspfReadonlyBridgeHelper::BridgeTable& bridgeTable,
+    const std::unordered_map<int, int>& gatewayToSatelliteMap,
+    const std::unordered_map<uint32_t, GatewayAttachmentInfo>& gatewayAttachments)
+{
+    FullSatelliteFibBuildResult result;
+    result.totalSatellites = satellites.GetN();
+    result.satelliteFlowtables.resize(satellites.GetN());
+
+    std::unordered_map<uint32_t, Ipv4Address> satellitePrimaryIps;
+    satellitePrimaryIps.reserve(satellites.GetN());
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> satellite = satellites.Get(i);
+        Ipv4Address primaryIp;
+        if (satellite && GetNodePrimaryIpv4(satellite, primaryIp))
+        {
+            satellitePrimaryIps[satellite->GetId()] = primaryIp;
+        }
+    }
+
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> sourceSat = satellites.Get(i);
+        if (!sourceSat)
+        {
+            continue;
+        }
+        const uint32_t sourceSatId = sourceSat->GetId();
+        auto srcIt = bridgeTable.byCurrentSatAndTargetRouter.find(sourceSatId);
+        if (srcIt == bridgeTable.byCurrentSatAndTargetRouter.end())
+        {
+            continue;
+        }
+
+        for (uint32_t j = 0; j < satellites.GetN(); ++j)
+        {
+            Ptr<Node> targetSat = satellites.Get(j);
+            if (!targetSat)
+            {
+                continue;
+            }
+            const uint32_t targetSatId = targetSat->GetId();
+            if (sourceSatId == targetSatId)
+            {
+                continue;
+            }
+
+            auto routerIt = bridgeTable.satIdToRouterId.find(targetSatId);
+            auto primaryIpIt = satellitePrimaryIps.find(targetSatId);
+            if (routerIt == bridgeTable.satIdToRouterId.end() ||
+                primaryIpIt == satellitePrimaryIps.end())
+            {
+                ++result.unresolvedSatellitePairs;
+                continue;
+            }
+
+            auto hopIt = srcIt->second.find(routerIt->second.Get());
+            if (hopIt == srcIt->second.end() || hopIt->second.outPort < 0)
+            {
+                ++result.unresolvedSatellitePairs;
+                continue;
+            }
+
+            const auto& hop = hopIt->second;
+            std::ostringstream oss;
+            oss << primaryIpIt->second << "," << hop.nextHopIp << ",0,forward," << hop.outPort
+                << "," << hop.nextHopNeighborSatId;
+            result.satelliteFlowtables[sourceSatId].push_back(oss.str());
+            ++result.reachableSatellitePairs;
+            ++result.satelliteDestinationEntries;
+        }
+
+        for (uint32_t g = 0; g < gateways.GetN(); ++g)
+        {
+            Ptr<Node> gateway = gateways.Get(g);
+            if (!gateway)
+            {
+                continue;
+            }
+
+            const uint32_t gatewayNodeId = gateway->GetId();
+            auto attachIt = gatewayAttachments.find(gatewayNodeId);
+            auto egressIt = gatewayToSatelliteMap.find(static_cast<int>(gatewayNodeId));
+            if (attachIt == gatewayAttachments.end() || egressIt == gatewayToSatelliteMap.end())
+            {
+                ++result.gatewayProjectionSkipped;
+                continue;
+            }
+
+            const GatewayAttachmentInfo& attachment = attachIt->second;
+            const uint32_t egressSatId = static_cast<uint32_t>(egressIt->second);
+
+            if (attachment.satelliteNodeId != egressSatId)
+            {
+                ++result.gatewayProjectionSkipped;
+                continue;
+            }
+
+            Ipv4Address gatewayIp = attachment.gatewayIp;
+            Ipv4Address nextHopIp;
+            int outPort = -1;
+            uint32_t outNodeIndex = gatewayNodeId;
+
+            if (sourceSatId == egressSatId)
+            {
+                nextHopIp = gatewayIp;
+                outPort = attachment.outputPort;
+            }
+            else
+            {
+                auto egressRouterIt = bridgeTable.satIdToRouterId.find(egressSatId);
+                if (egressRouterIt == bridgeTable.satIdToRouterId.end())
+                {
+                    ++result.gatewayProjectionSkipped;
+                    continue;
+                }
+
+                auto hopIt = srcIt->second.find(egressRouterIt->second.Get());
+                if (hopIt == srcIt->second.end() || hopIt->second.outPort < 0)
+                {
+                    ++result.gatewayProjectionSkipped;
+                    continue;
+                }
+
+                const auto& hop = hopIt->second;
+                nextHopIp = hop.nextHopIp;
+                outPort = hop.outPort;
+                outNodeIndex = hop.nextHopNeighborSatId;
+            }
+
+            std::ostringstream oss;
+            oss << gatewayIp << "," << nextHopIp << ",0,forward," << outPort << ","
+                << outNodeIndex;
+            result.satelliteFlowtables[sourceSatId].push_back(oss.str());
+            ++result.gatewayProjectionEntries;
+        }
+    }
+
+    return result;
+}
+
+void
+InstallFullSatelliteFib(const NetDeviceContainer& switches,
+                        uint32_t satelliteCount,
+                        const std::vector<std::vector<std::string>>& satelliteFlowtables)
+{
+    const uint32_t installCount =
+        std::min<uint32_t>(satelliteCount, static_cast<uint32_t>(satelliteFlowtables.size()));
+    for (uint32_t i = 0; i < installCount && i < switches.GetN(); ++i)
+    {
+        Ptr<satelliteNetDevice> switchDev = DynamicCast<satelliteNetDevice>(switches.Get(i));
+        if (!switchDev)
+        {
+            continue;
+        }
+        switchDev->SetFlowTable(satelliteFlowtables[i]);
+    }
+}
+
+SatelliteFlowTableDumpStats
+DumpSatelliteFlowTablesWithIndex(const NodeContainer& satellites,
+                                 const std::filesystem::path& dirName,
+                                 const std::unordered_map<int, std::vector<int>>& businessPaths,
+                                 double timeSeconds)
+{
+    SatelliteFlowTableDumpStats stats;
+    stats.totalSatellites = satellites.GetN();
+
+    try
+    {
+        const std::filesystem::path flowtableDir = dirName / "satellite_flowtables";
+        std::filesystem::create_directories(flowtableDir);
+        const std::filesystem::path indexPath = dirName / "satellite_flowtable_index.txt";
+        std::ofstream indexOut(indexPath, std::ios::trunc);
+        const std::unordered_set<uint32_t> satellitesOnBusinessPaths =
+            BuildSatellitesOnBusinessPaths(satellites, businessPaths);
+        stats.satellitesOnAnyBusinessPath = satellitesOnBusinessPaths.size();
+
+        if (indexOut.is_open())
+        {
+            indexOut << "[SatelliteFlowTableIndex]\n";
+            indexOut << "timeSeconds=" << timeSeconds << '\n';
+            indexOut << "totalSatellites=" << stats.totalSatellites << '\n';
+            indexOut << "satellitesOnAnyBusinessPath=" << stats.satellitesOnAnyBusinessPath
+                     << '\n';
+            indexOut << "----\n";
+        }
+
+        for (uint32_t i = 0; i < satellites.GetN(); ++i)
+        {
+            Ptr<Node> node = satellites.Get(i);
+            if (!node)
+            {
+                ++stats.dumpFailedSatellites;
+                continue;
+            }
+
+            const uint32_t nodeId = node->GetId();
+            const bool onBusinessPath = satellitesOnBusinessPaths.find(nodeId) !=
+                                        satellitesOnBusinessPaths.end();
+            std::ofstream ofs(flowtableDir / ("sat_" + std::to_string(nodeId) + "_flowtable.txt"),
+                              std::ios::trunc);
+            if (!ofs.is_open())
+            {
+                ++stats.dumpFailedSatellites;
+                if (indexOut.is_open())
+                {
+                    indexOut << "nodeId=" << nodeId
+                             << " empty=false entryCount=unknown onAnyBusinessPath="
+                             << (onBusinessPath ? "true" : "false")
+                             << " reason=dump_failed\n";
+                }
+                continue;
+            }
+
+            ofs << "nodeId: " << nodeId << "\n";
+            ofs << "timeSeconds: " << timeSeconds << "\n";
+            ofs << "onAnyBusinessPath: " << (onBusinessPath ? "true" : "false") << "\n";
+            ofs << "deviceCount: " << node->GetNDevices() << "\n";
+
+            bool hasFlowtableDevice = false;
+            uint32_t totalEntryCount = 0;
+            for (uint32_t d = 0; d < node->GetNDevices(); ++d)
+            {
+                Ptr<NetDevice> dev = node->GetDevice(d);
+                std::string deviceType;
+                if (DynamicCast<satelliteNetDevice>(dev))
+                {
+                    deviceType = "satelliteNetDevice";
+                }
+                else if (DynamicCast<groundNetDevice>(dev))
+                {
+                    deviceType = "groundNetDevice";
+                }
+                else
+                {
+                    continue;
+                }
+
+                hasFlowtableDevice = true;
+                ofs << "=== deviceIndex: " << d << " type: " << deviceType << " ===\n";
+
+                std::ostringstream capture;
+                std::streambuf* oldBuf = std::cout.rdbuf(capture.rdbuf());
+                if (deviceType == "satelliteNetDevice")
+                {
+                    DynamicCast<satelliteNetDevice>(dev)->GetFlowtable();
+                }
+                else
+                {
+                    DynamicCast<groundNetDevice>(dev)->GetFlowtable();
+                }
+                std::cout.rdbuf(oldBuf);
+
+                const std::string flowtableText = capture.str();
+                const uint32_t entryCount = CountFlowtableEntriesInText(flowtableText);
+                totalEntryCount += entryCount;
+                ofs << "entryCount: " << entryCount << "\n";
+                if (TrimLocal(flowtableText).empty())
+                {
+                    ofs << "Flowtable empty\n";
+                }
+                else
+                {
+                    ofs << flowtableText;
+                    if (flowtableText.back() != '\n')
+                    {
+                        ofs << '\n';
+                    }
+                    if (entryCount == 0)
+                    {
+                        ofs << "Flowtable contains no entries\n";
+                    }
+                }
+                ofs << "=== end device ===\n";
+            }
+
+            std::string reason;
+            if (!hasFlowtableDevice)
+            {
+                ofs << "No flowtable-capable device on this node\n";
+                ++stats.noFlowtableDeviceSatellites;
+                ++stats.emptyFlowtableSatellites;
+                reason = "has_no_flowtable_capable_device";
+            }
+            else if (totalEntryCount == 0)
+            {
+                ++stats.emptyFlowtableSatellites;
+                if (onBusinessPath)
+                {
+                    ++stats.satellitesOnBusinessPathButEmpty;
+                    reason = "empty_but_on_business_path";
+                }
+                else
+                {
+                    reason = "empty_because_not_on_any_business_path";
+                }
+            }
+            else
+            {
+                ++stats.nonEmptyFlowtableSatellites;
+                reason = "non_empty";
+            }
+
+            ofs << "summaryEntryCount: " << totalEntryCount << "\n";
+            ofs << "reason: " << reason << "\n";
+
+            if (indexOut.is_open())
+            {
+                indexOut << "nodeId=" << nodeId
+                         << " empty=" << (totalEntryCount == 0 ? "true" : "false")
+                         << " entryCount=" << totalEntryCount
+                         << " onAnyBusinessPath=" << (onBusinessPath ? "true" : "false")
+                         << " reason=" << reason << "\n";
+            }
+        }
+    }
+    catch (const std::exception&)
+    {
+    }
+
+    return stats;
+}
+
+} // namespace
 
 // 前向声明
 void UpdateState(NoccManagerHelper* noccMgr,
@@ -200,12 +1251,20 @@ main(int argc, char* argv[])
     // LogComponentEnable("UserManager", LOG_LEVEL_INFO);
     LogComponentEnable("NoccManagerHelper", LOG_LEVEL_INFO);
     double unifiedUpdateDelay = 0.5;
-    std::string businessFile = "scratch/routing_output.txt";
     CommandLine cmd;
-    cmd.AddValue("businessFile",
-                 "业务文件路径，格式: businessId;ignored;dataAmount;startTime;rate;route;...",
-                 businessFile);
     cmd.Parse(argc, argv);
+
+    // Create results folder
+    std::filesystem::path dirName = "results/single_DGM300-ospf";
+
+    try
+        {
+        std::filesystem::create_directories (dirName);
+        }
+    catch (const std::filesystem::filesystem_error &e)
+        {
+        std::cerr << "Error: " << e.what () << std::endl;
+        }
 
     // 1. 参数设置
     ConstellationConfig DGM;
@@ -363,30 +1422,22 @@ main(int argc, char* argv[])
     noccMgr.SetportMaps(&portMaps);
     noccMgr.SetNeighborPortMaps(&neighborPortMaps);
     noccMgr.m_droppacketcount.resize(10000);
-    NetDeviceContainer switches =  noccMgr.InitializeSwitch(gsl, isl, gnl, satellites, users, gateways, nocc);
-    noccMgr.SetRoutingProtocol(satellites, users, gateways, nocc);
     noccMgr.SetAllNodes(allNodes);
 
     /******* 创建业务 *******/
     BusinessManagerHelper bm;
     std::vector<BusinessExt> businessesExt;
-    std::unordered_map<int, std::vector<int>> businessPaths;
-    auto appContainers =
-        bm.CreateApplicationsFromRoutingFile(businessFile,
-                                             allNodes,
-                                             satellites,
-                                             users,
-                                             gateways,
-                                             &businessesExt,
-                                             &businessPaths,
-                                             9);
-    ApplicationContainer serverApps = appContainers.first;
-    ApplicationContainer clientApps = appContainers.second;
-    if (businessesExt.empty())
+    std::unordered_map<int, std::vector<int>> routingFilePaths;
+
+    ApplicationContainer serverApps;
+    ApplicationContainer clientApps;
+    if (clientApps.GetN() != businessesExt.size())
     {
-        std::cerr << "未从业务文件加载到有效业务: " << businessFile << std::endl;
+        std::cerr << "客户端应用数量与业务数量不一致: clientApps=" << clientApps.GetN()
+                  << " businesses=" << businessesExt.size() << std::endl;
         return 1;
     }
+    
     noccMgr.SetAllBusinesses(businessesExt);
     numBusinesses = businessesExt.size();
     BusinessCount = businessesExt.size();
@@ -399,7 +1450,6 @@ main(int argc, char* argv[])
         dropbusiness_map.insert({static_cast<uint32_t>(business.BusinessID), 0});
     }
     noccMgr.m_dropbusiness_map = &dropbusiness_map;
-    noccMgr.UpdateFlowTableFromExplicitRoutes(businessPaths);
     for (uint32_t i = 0; i < clientApps.GetN(); i++)
     {
         DynamicCast<MyUdpClient>(clientApps.Get(i))->m_dropbusiness_map = &dropbusiness_map;
@@ -422,6 +1472,53 @@ main(int argc, char* argv[])
                                         phaseFactor,
                                         interOrbitLinkCount);
     DumpFullGraphToFile(graph_init, "Statistics_874/output/dgm_full_graph_init.txt");
+    UserToSatelliteMap = graph_init.GetUserToSatelliteMap();
+    GatewayToSatelliteMap = graph_init.GetGatewayToSatelliteMap();
+
+    const auto physicalNeighborProbe = OspfProbeHelper::ProbeSatelliteNeighborMappings(satellites);
+    const auto participatingIfs =
+        BuildParticipatingIslInterfaces(satellites, graph_init, physicalNeighborProbe);
+
+    const double ospfWarmupSeconds = 30.0;
+    const double businessStartOffsetSeconds = ospfWarmupSeconds + 1.0;
+    
+
+    StaticRoutingProbe staticBeforeMyRouting = ProbeStaticRoutingAvailability(satellites);
+    OspfAppHelper ospfHelper;
+    ospfHelper.SetAttribute("HelloInterval", TimeValue(Seconds(1.0)));
+    ospfHelper.SetAttribute("RouterDeadInterval", TimeValue(Seconds(4.0)));
+    ospfHelper.SetAttribute("LSUInterval", TimeValue(Seconds(1.0)));
+
+    const uint32_t islMetric = 10;
+    const uint32_t nonSatMetric = 1000;
+    OspfApp::MetricsAdjList metrics =
+        BuildSatelliteMetricsFromRealTopology(satellites, islMetric, nonSatMetric);
+    ApplicationContainer ospfApps;
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        ospfApps.Add(ospfHelper.Install(satellites.Get(i), participatingIfs[i]));
+    }
+    OspfApp::UpdateAllNodesMetrices(ospfApps, satellites, &metrics);
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<OspfApp> app = FindOspfApp(satellites.Get(i));
+        if (!app)
+        {
+            continue;
+        }
+        const uint32_t areaId = static_cast<uint32_t>(i / static_cast<uint32_t>(orbitSat)) + 1;
+        app->SetArea(areaId);
+    }
+    ospfHelper.ConfigureInterfaceAreasFromPartitions(satellites);
+    ospfApps.Start(Seconds(1.0));
+    ospfApps.Stop(Seconds(ospfWarmupSeconds));
+
+    std::unordered_map<uint32_t, uint64_t> routeSigSnapshot1;
+    std::unordered_map<uint32_t, uint64_t> routeSigSnapshot2;
+    const double snap1 = std::max(2.0, ospfWarmupSeconds - 6.0);
+    const double snap2 = std::max(3.0, ospfWarmupSeconds - 1.0);
+    Simulator::Schedule(Seconds(snap1), &CaptureRouteSignatures, satellites, &routeSigSnapshot1);
+    Simulator::Schedule(Seconds(snap2), &CaptureRouteSignatures, satellites, &routeSigSnapshot2);
 
     // 在仿真开始前把 ISL 采样挂到 p2p 设备上。
     // 后面负载均衡能力评估直接使用这里累计的每窗口发送字节。
@@ -449,7 +1546,7 @@ main(int argc, char* argv[])
     collector.m_droppacketcount = &noccMgr.m_droppacketcount;
     collector.businessCount = BusinessCount;
     collector.ClearStatistics();
-    Simulator::Schedule(Seconds(1.1),
+    Simulator::Schedule(Seconds(businessStartOffsetSeconds + 1.1),
                         &UpdateStatistics_NoneZero,
                         collector,
                         bm,
@@ -457,25 +1554,210 @@ main(int argc, char* argv[])
     // // 启动0号卫星位置定时输出（每5秒）
     // Simulator::Schedule(Seconds(1.0), &PrintSat0Position, satellites);
 
-
-
-
     printtime();
 
-    // 在10秒时打印开始发包
-    Simulator::Schedule(Seconds(11.0), []() {
+    Simulator::Schedule(Seconds(businessStartOffsetSeconds), []() {
         std::cout << "开始发包" << std::endl;
     });
-
-    Simulator::Stop(Seconds(simulate_end + 20.0));
-    
-    // 在结束前打印结束发包
-    Simulator::Schedule(Seconds(simulate_end), []() {
+    Simulator::Schedule(Seconds(businessStartOffsetSeconds + simulate_end), []() {
         std::cout << "结束发包" << std::endl;
     });
-    
+
+    Simulator::Stop(Seconds(ospfWarmupSeconds));
     Simulator::Run();
-    // Simulator::Destroy();
+
+    bool routeSignaturesStable = true;
+    if (routeSigSnapshot1.size() != routeSigSnapshot2.size() || routeSigSnapshot1.empty())
+    {
+        routeSignaturesStable = false;
+    }
+    else
+    {
+        for (const auto& [satId, sig1] : routeSigSnapshot1)
+        {
+            auto it = routeSigSnapshot2.find(satId);
+            if (it == routeSigSnapshot2.end() || it->second != sig1)
+            {
+                routeSignaturesStable = false;
+                break;
+            }
+        }
+    }
+    if (!routeSignaturesStable)
+    {
+        std::cerr << "OSPF 初始收敛窗口内路由签名未稳定，停止主链接线。" << std::endl;
+        return 1;
+    }
+
+    const auto neighborProbe = OspfProbeHelper::ProbeSatelliteNeighborMappings(satellites);
+    const auto bridgeTable =
+        OspfReadonlyBridgeHelper::BuildBridgeTable(satellites, neighborProbe, neighborPortMaps);
+    std::unordered_map<int, std::vector<int>> ospfBusinessPaths;
+    const auto candidateSummary = OspfReadonlyBridgeHelper::BuildCandidateBusinessPaths(
+        businessesExt,
+        routingFilePaths,
+        bridgeTable,
+        UserToSatelliteMap,
+        GatewayToSatelliteMap,
+        satellites.GetN(),
+        users.GetN(),
+        gateways.GetN(),
+        &ospfBusinessPaths,
+        12);
+    if (candidateSummary.candidatePathCount != businessesExt.size() ||
+        ospfBusinessPaths.size() != businessesExt.size())
+    {
+        std::cerr << "OSPF 桥接路径数量不完整: candidatePathCount="
+                  << candidateSummary.candidatePathCount << " pathMap=" << ospfBusinessPaths.size()
+                  << " businesses=" << businessesExt.size() << std::endl;
+        return 1;
+    }
+
+    uint32_t unsupportedUserDestinations = 0;
+    uint32_t unsupportedGroundSources = 0;
+    for (const auto& business : businessesExt)
+    {
+        if (business.SourceUserID >= static_cast<int>(satellites.GetN()))
+        {
+            ++unsupportedGroundSources;
+        }
+        if (business.DestinationUserID >= static_cast<int>(satellites.GetN()) &&
+            business.DestinationUserID <
+                static_cast<int>(satellites.GetN() + users.GetN()))
+        {
+            ++unsupportedUserDestinations;
+        }
+    }
+    if (unsupportedUserDestinations != 0)
+    {
+        std::cerr << "当前 full satellite FIB 初始版本不覆盖用户目的节点，检测到 "
+                  << unsupportedUserDestinations << " 条用户目的业务。" << std::endl;
+        return 1;
+    }
+    if (unsupportedGroundSources != 0)
+    {
+        std::cerr << "当前 full satellite FIB 初始版本仅覆盖卫星源业务，检测到 "
+                  << unsupportedGroundSources << " 条地面源业务。" << std::endl;
+        return 1;
+    }
+
+    NetDeviceContainer switches =
+        noccMgr.InitializeSwitch(gsl, isl, gnl, satellites, users, gateways, nocc);
+    const auto gatewayAttachments = BuildGatewayAttachmentInfo(gateways, GatewayToSatelliteMap);
+    const auto fullFibResult = BuildFullSatelliteFibFromBridgeTable(
+        satellites, gateways, bridgeTable, GatewayToSatelliteMap, gatewayAttachments);
+    InstallFullSatelliteFib(switches, satellites.GetN(), fullFibResult.satelliteFlowtables);
+    noccMgr.SetRoutingProtocol(satellites, users, gateways, nocc);
+    StaticRoutingProbe staticAfterMyRouting = ProbeStaticRoutingAvailability(satellites);
+    if (staticAfterMyRouting.satellitesWithStatic != 0)
+    {
+        std::cout << "MyRouting 安装后仍可见 static routing 数量: "
+                  << staticAfterMyRouting.satellitesWithStatic << std::endl;
+    }
+
+    std::filesystem::create_directories("Statistics_874/output");
+    std::string wiringSummaryPath =
+        "Statistics_874/output/ospf_initial_mainline_wiring_" + algoForFile + "_" +
+        std::to_string(numBusinesses) + ".txt";
+    std::ofstream wiringOut(wiringSummaryPath, std::ios::trunc);
+    if (wiringOut.is_open())
+    {
+        wiringOut << "[InitialOspfMainline]" << std::endl;
+        wiringOut << "ospfWarmupSeconds=" << ospfWarmupSeconds << std::endl;
+        wiringOut << "routeSignaturesStable=" << (routeSignaturesStable ? "true" : "false")
+                  << " snapshot1Size=" << routeSigSnapshot1.size()
+                  << " snapshot2Size=" << routeSigSnapshot2.size() << std::endl;
+        wiringOut << "staticRoutingBeforeMyRouting="
+                  << staticBeforeMyRouting.satellitesWithStatic << "/"
+                  << staticBeforeMyRouting.totalSatellites << std::endl;
+        wiringOut << "staticRoutingAfterMyRouting="
+                  << staticAfterMyRouting.satellitesWithStatic << "/"
+                  << staticAfterMyRouting.totalSatellites << std::endl;
+        wiringOut << "fullFibKey=destination_node_primary_ip_without_flow_id" << std::endl;
+        wiringOut << "ospfBusinessPaths=" << ospfBusinessPaths.size() << std::endl;
+        wiringOut << "flowtableInitialDownloadMode=full_satellite_fib" << std::endl;
+        wiringOut << "flowtableInitialDownloadCount="
+                  << (fullFibResult.satelliteDestinationEntries + fullFibResult.gatewayProjectionEntries)
+                  << std::endl;
+        wiringOut << "fullFibSatelliteDestinationEntries="
+                  << fullFibResult.satelliteDestinationEntries << std::endl;
+        wiringOut << "fullFibGatewayProjectionEntries="
+                  << fullFibResult.gatewayProjectionEntries << std::endl;
+        wiringOut << "fullFibReachableSatellitePairs="
+                  << fullFibResult.reachableSatellitePairs << std::endl;
+        wiringOut << "fullFibUnresolvedSatellitePairs="
+                  << fullFibResult.unresolvedSatellitePairs << std::endl;
+        wiringOut << "fullFibGatewayProjectionSkipped="
+                  << fullFibResult.gatewayProjectionSkipped << std::endl;
+        OspfReadonlyBridgeHelper::WriteCandidateSummary(candidateSummary, wiringOut, 8);
+    }
+    DumpSat0FlowTableSnapshot(
+        satellites,
+        "Statistics_874/output/sat0_flowtable_" + algoForFile + "_" +
+            std::to_string(numBusinesses) + ".txt",
+        Simulator::Now().GetSeconds(),
+        firstFlowTableWrite);
+    const SatelliteFlowTableDumpStats satelliteFlowtableStats =
+        DumpSatelliteFlowTablesWithIndex(
+            satellites, dirName, ospfBusinessPaths, Simulator::Now().GetSeconds());
+    const std::vector<int> boundarySatellitesToExplain = {31, 256};
+    const auto boundaryUsage =
+        AnalyzeBoundarySatelliteUsages(ospfBusinessPaths, boundarySatellitesToExplain, satellites.GetN());
+    WriteBoundaryEmptySatelliteExplanation(
+        dirName / "boundary_empty_satellite_explanation.txt", boundaryUsage);
+    if (wiringOut.is_open())
+    {
+        wiringOut << "satelliteFlowtableDumpDir=" << (dirName / "satellite_flowtables").string()
+                  << std::endl;
+        wiringOut << "satelliteFlowtableIndexPath="
+                  << (dirName / "satellite_flowtable_index.txt").string() << std::endl;
+        wiringOut << "boundaryEmptySatelliteExplanationPath="
+                  << (dirName / "boundary_empty_satellite_explanation.txt").string()
+                  << std::endl;
+        wiringOut << "satelliteFlowtableTotalSatellites="
+                  << satelliteFlowtableStats.totalSatellites << std::endl;
+        wiringOut << "satelliteFlowtableNonEmptySatellites="
+                  << satelliteFlowtableStats.nonEmptyFlowtableSatellites << std::endl;
+        wiringOut << "satelliteFlowtableEmptySatellites="
+                  << satelliteFlowtableStats.emptyFlowtableSatellites << std::endl;
+        wiringOut << "satelliteFlowtableSatellitesOnAnyBusinessPath="
+                  << satelliteFlowtableStats.satellitesOnAnyBusinessPath << std::endl;
+        wiringOut << "satelliteFlowtableOnPathButEmpty="
+                  << satelliteFlowtableStats.satellitesOnBusinessPathButEmpty << std::endl;
+        wiringOut << "satelliteFlowtableNoDeviceSatellites="
+                  << satelliteFlowtableStats.noFlowtableDeviceSatellites << std::endl;
+        wiringOut << "satelliteFlowtableDumpFailedSatellites="
+                  << satelliteFlowtableStats.dumpFailedSatellites
+                  << std::endl;
+    }
+    std::cout << "OSPF 初始收敛完成时刻: " << Simulator::Now().GetSeconds() << "s" << std::endl;
+    std::cout << "OSPF 业务路径数量: " << ospfBusinessPaths.size() << std::endl;
+    std::cout << "初始下发模式: full_satellite_fib" << std::endl;
+    std::cout << "Full FIB 统计: satEntries=" << fullFibResult.satelliteDestinationEntries
+              << " gatewayEntries=" << fullFibResult.gatewayProjectionEntries
+              << " reachablePairs=" << fullFibResult.reachableSatellitePairs
+              << " unresolvedPairs=" << fullFibResult.unresolvedSatellitePairs
+              << " gatewaySkipped=" << fullFibResult.gatewayProjectionSkipped << std::endl;
+    std::cout << "卫星流表快照目录: " << (dirName / "satellite_flowtables").string()
+              << std::endl;
+    std::cout << "卫星流表索引文件: " << (dirName / "satellite_flowtable_index.txt").string()
+              << std::endl;
+    std::cout << "边界空表解释文件: "
+              << (dirName / "boundary_empty_satellite_explanation.txt").string()
+              << std::endl;
+    std::cout << "卫星流表导出统计: totalSatellites="
+              << satelliteFlowtableStats.totalSatellites
+              << " nonEmpty=" << satelliteFlowtableStats.nonEmptyFlowtableSatellites
+              << " empty=" << satelliteFlowtableStats.emptyFlowtableSatellites
+              << " onAnyBusinessPath=" << satelliteFlowtableStats.satellitesOnAnyBusinessPath
+              << " onPathButEmpty="
+              << satelliteFlowtableStats.satellitesOnBusinessPathButEmpty
+              << " noDevice=" << satelliteFlowtableStats.noFlowtableDeviceSatellites
+              << " dumpFailed=" << satelliteFlowtableStats.dumpFailedSatellites << std::endl;
+    std::cout << "初始流表下发完成，准备开始业务阶段。" << std::endl;
+
+    Simulator::Stop(Seconds(businessStartOffsetSeconds + simulate_end + 20.0));
+    Simulator::Run();
 
     std::cout << "仿真结束" << std::endl;
     uint64_t totalReceived = 0;

@@ -133,6 +133,12 @@ public:
     // 设置用户在各秩中的分布
     void SetUserInRank(std::vector<std::vector<uint32_t>>* user_in_rank);
 
+    // 生成满足距离约束的用户到用户业务对
+    void InstallApplicationsWithTimeRanges(const std::vector<BusinessExt>& businesses,
+                                           const std::vector<std::pair<double, double>>& timeRanges,
+                                           NodeContainer nodes,
+                                           uint16_t port);
+
 private:
     // 计算两个用户之间的距离（单位：米）
     double CalculateUserDistance(int user1Index, int user2Index) const;

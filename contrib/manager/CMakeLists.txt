@@ -23,6 +23,8 @@ build_lib(
                      helper/satellite-manager-helper.cc
                      helper/nocc-manager-helper.cc
                      helper/business-manager-helper.cc
+                     helper/ospf-probe-helper.cc
+                     helper/ospf-readonly-bridge-helper.cc
                      model/algorithm-data-structs.cc
                      model/statistics-collector.cc
                      model/interface.cc
@@ -34,6 +36,8 @@ build_lib(
                      helper/nocc-manager-helper.h
                      helper/my-udp-client-server-helper.h
                      helper/business-manager-helper.h
+                     helper/ospf-probe-helper.h
+                     helper/ospf-readonly-bridge-helper.h
                      model/my-udp-client.h
                      model/my-udp-server.h
                      model/my-udp-trace-client.h
@@ -50,6 +54,7 @@ build_lib(
                           ${libnetwork}
                           ${libdynamic}
                           ${libpoint-to-point}
+                          ${libospf}
                           ${libnrm}
     TEST_SOURCES test/manager-test-suite.cc
                  ${examples_as_tests_sources}

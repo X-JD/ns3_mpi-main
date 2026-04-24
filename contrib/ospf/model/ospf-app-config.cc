@@ -5,6 +5,7 @@
 #include "ns3/channel.h"
 #include "ns3/ipv4.h"
 #include "ns3/ipv4-interface-address.h"
+#include "ns3/ipv4-routing-table-entry.h"
 
 namespace ns3 {
 
@@ -65,6 +66,7 @@ OspfApp::SetBoundNetDevices (NetDeviceContainer devs)
 {
   NS_LOG_FUNCTION (this << devs.GetN ()); // 记录函数调用日志
   m_boundDevices = devs; // 设置绑定的网络设备
+  m_participatingInterfaces.assign (devs.GetN (), true);
   m_lastHelloReceived.resize (devs.GetN ()); // 调整最后接收Hello消息时间数组大小
   m_helloTimeouts.resize (devs.GetN ()); // 调整Hello超时事件数组大小
 
@@ -96,10 +98,16 @@ OspfApp::SetBoundNetDevices (NetDeviceContainer devs)
       // 设置默认路由
       if (m_boundDevices.Get (i)->IsPointToPoint ()) // 如果是点对点连接
         {
-
-          // 获取远程IP地址
           auto dev = m_boundDevices.Get (i);
           auto ch = DynamicCast<Channel> (dev->GetChannel ()); // 动态转换为通道对象
+          if (ch == nullptr)
+            {
+              ospfInterface->SetGateway (Ipv4Address::GetBroadcast ());
+              m_ospfInterfaces.emplace_back (ospfInterface);
+              continue;
+            }
+
+          // 获取远程IP地址
           Ptr<NetDevice> remoteDev; // 远程设备指针
           for (uint32_t j = 0; j < ch->GetNDevices (); j++) // 遍历通道上的所有设备
             {
@@ -121,6 +129,55 @@ OspfApp::SetBoundNetDevices (NetDeviceContainer devs)
         }
       m_ospfInterfaces.emplace_back (ospfInterface); // 将创建的接口添加到接口列表
     }
+}
+
+void
+OspfApp::SetParticipatingInterfaces (const std::vector<uint32_t>& ifIndices)
+{
+  if (m_boundDevices.GetN () == 0)
+    {
+      m_participatingInterfaces.clear ();
+      return;
+    }
+
+  m_participatingInterfaces.assign (m_boundDevices.GetN (), false);
+  m_participatingInterfaces[0] = true;
+  for (uint32_t ifIndex : ifIndices)
+    {
+      if (ifIndex == 0 || ifIndex >= m_participatingInterfaces.size ())
+        {
+          continue;
+        }
+      m_participatingInterfaces[ifIndex] = true;
+    }
+}
+
+bool
+OspfApp::IsInterfaceParticipating (uint32_t ifIndex) const
+{
+  if (m_participatingInterfaces.empty ())
+    {
+      return true;
+    }
+  if (ifIndex >= m_participatingInterfaces.size ())
+    {
+      return false;
+    }
+  return m_participatingInterfaces[ifIndex];
+}
+
+std::vector<uint32_t>
+OspfApp::GetParticipatingInterfaces () const
+{
+  std::vector<uint32_t> ifIndices;
+  for (uint32_t ifIndex = 1; ifIndex < m_participatingInterfaces.size (); ++ifIndex)
+    {
+      if (m_participatingInterfaces[ifIndex])
+        {
+          ifIndices.push_back (ifIndex);
+        }
+    }
+  return ifIndices;
 }
 
 /**
@@ -294,6 +351,11 @@ OspfApp::SyncInterfacesFromIpv4 ()
       m_helloTimeouts.resize (nIf); // 调整大小
       changed = true; // 标记为有变化
     }
+  if (m_participatingInterfaces.size () != nIf)
+    {
+      m_participatingInterfaces.resize (nIf, true);
+      changed = true;
+    }
 
   // 检查OSPF接口数组大小是否需要调整
   if (m_ospfInterfaces.size () != nIf)
@@ -409,6 +471,10 @@ OspfApp::SyncInterfacesFromIpv4 ()
   std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> reachable; // 可达地址列表
   for (uint32_t ifIndex = 1; ifIndex < m_boundDevices.GetN (); ++ifIndex) // 遍历所有接口（跳过回环）
     {
+      if (!IsInterfaceParticipating (ifIndex))
+        {
+          continue;
+        }
       Ptr<NetDevice> dev = m_boundDevices.Get (ifIndex); // 获取当前设备
       // 如果设备为空、不是点对点连接或接口未up，则跳过
       if (dev == nullptr || !dev->IsPointToPoint () || !ipv4->IsUp (ifIndex))
@@ -505,6 +571,10 @@ OspfApp::AddAllReachableAddresses (uint32_t ifIndex)
   Ptr<Ipv4> ipv4 = m_node->GetObject<Ipv4> (); // 获取节点的IPv4对象
   for (uint32_t i = 1; i < m_boundDevices.GetN (); i++) // 遍历所有接口（跳过回环接口）
     {
+      if (!IsInterfaceParticipating (i))
+        {
+          continue;
+        }
       if (ifIndex == i) // 如果是同一接口则跳过
         continue;
       // 添加从源接口到目标接口的可达地址
@@ -625,6 +695,10 @@ OspfApp::GetAttachedAreas () const
   std::set<uint32_t> attached; // 存储连接的区域ID
   for (uint32_t ifIndex = 1; ifIndex < m_ospfInterfaces.size (); ++ifIndex) // 遍历所有接口（跳过回环）
     {
+      if (!IsInterfaceParticipating (ifIndex))
+        {
+          continue;
+        }
       if (m_ospfInterfaces[ifIndex] == nullptr) // 如果接口不存在
         {
           continue; // 跳过
@@ -677,6 +751,10 @@ OspfApp::IsAbr () const
 
   for (uint32_t ifIndex = 1; ifIndex < m_ospfInterfaces.size (); ++ifIndex)
     {
+      if (!IsInterfaceParticipating (ifIndex))
+        {
+          continue;
+        }
       if (m_ospfInterfaces[ifIndex] == nullptr || ifIndex >= m_boundDevices.GetN () ||
           m_boundDevices.Get (ifIndex) == nullptr)
         {
@@ -822,6 +900,10 @@ ApplicationContainer OspfApp::SetAllNodesMetrices(
         // 遍历所有接口（跳过回环接口）
         for (uint32_t ifIndex = 1; ifIndex < app->m_ospfInterfaces.size (); ifIndex++)
         {
+            if (!app->IsInterfaceParticipating (ifIndex))
+            {
+                continue;
+            }
             if (ifIndex >= app->m_boundDevices.GetN ()) // 如果接口索引超出设备范围
             {
                 NS_LOG_WARN ("ifIndex " << ifIndex << " out of bound devices range for node "
@@ -911,6 +993,10 @@ ApplicationContainer OspfApp::SetAllNodesMetrices(
         // 遍历所有绑定设备
         for (uint32_t ifIndex = 1; ifIndex < app->m_boundDevices.GetN (); ++ifIndex)
         {
+            if (!app->IsInterfaceParticipating (ifIndex))
+            {
+                continue;
+            }
             Ptr<NetDevice> dev = app->m_boundDevices.Get (ifIndex); // 获取当前设备
             if (dev == nullptr || !dev->IsPointToPoint ()) // 如果不是点对点连接
             {
@@ -1044,6 +1130,10 @@ ApplicationContainer OspfApp::SetAllNodesMetrices(
         // 遍历所有接口（跳过回环接口）
         for (uint32_t ifIndex = 1; ifIndex < app->m_ospfInterfaces.size (); ifIndex++)
         {
+            if (!app->IsInterfaceParticipating (ifIndex))
+            {
+                continue;
+            }
             if (ifIndex >= app->m_boundDevices.GetN ()) // 如果接口索引超出设备范围
             {
                 NS_LOG_WARN ("ifIndex " << ifIndex << " out of bound devices range for node "
@@ -1133,6 +1223,10 @@ ApplicationContainer OspfApp::SetAllNodesMetrices(
         // 遍历所有绑定设备
         for (uint32_t ifIndex = 1; ifIndex < app->m_boundDevices.GetN (); ++ifIndex)
         {
+            if (!app->IsInterfaceParticipating (ifIndex))
+            {
+                continue;
+            }
             Ptr<NetDevice> dev = app->m_boundDevices.Get (ifIndex); // 获取当前设备
             if (dev == nullptr || !dev->IsPointToPoint ()) // 如果不是点对点连接
             {
@@ -1469,6 +1563,326 @@ OspfApp::PrintRouting (std::filesystem::path dirName, std::string filename)
     {
       std::cerr << "Error: " << e.what () << std::endl; // 输出错误信息
     }
+}
+
+std::vector<OspfApp::ExportedRouteEntry>
+OspfApp::ExportRoutes () const
+{
+  std::vector<ExportedRouteEntry> routes;
+  if (m_routing == nullptr)
+    {
+      return routes;
+    }
+
+  const uint32_t routeCount = m_routing->GetNRoutes ();
+  routes.reserve (routeCount);
+  for (uint32_t i = 0; i < routeCount; ++i)
+    {
+      const auto route = m_routing->GetRoute (i);
+      ExportedRouteEntry entry;
+      entry.isHost = route.IsHost ();
+      entry.isGateway = route.IsGateway ();
+      entry.gateway = route.GetGateway ();
+      entry.interfaceIndex = route.GetInterface ();
+      entry.metric = m_routing->GetMetric (i);
+      if (entry.isHost)
+        {
+          entry.dest = route.GetDest ();
+          entry.mask = Ipv4Mask::GetOnes ();
+        }
+      else
+        {
+          entry.dest = route.GetDestNetwork ();
+          entry.mask = route.GetDestNetworkMask ();
+        }
+      routes.push_back (entry);
+    }
+  return routes;
+}
+
+std::vector<OspfApp::ExportedRouterNextHop>
+OspfApp::ExportRouterNextHops () const
+{
+  std::vector<ExportedRouterNextHop> nextHops;
+  nextHops.reserve (m_l1NextHop.size ());
+  for (const auto& [routerIdRaw, nextHop] : m_l1NextHop)
+    {
+      if (nextHop.ifIndex == 0 || !IsInterfaceParticipating (nextHop.ifIndex))
+        {
+          continue;
+        }
+      ExportedRouterNextHop entry;
+      entry.routerId = Ipv4Address (routerIdRaw);
+      entry.gateway = nextHop.ipAddress;
+      entry.interfaceIndex = nextHop.ifIndex;
+      entry.metric = nextHop.metric;
+      nextHops.push_back (entry);
+    }
+  std::sort (nextHops.begin (),
+             nextHops.end (),
+             [] (const ExportedRouterNextHop& a, const ExportedRouterNextHop& b) {
+               return std::tie (a.routerId, a.interfaceIndex, a.gateway, a.metric) <
+                      std::tie (b.routerId, b.interfaceIndex, b.gateway, b.metric);
+             });
+  return nextHops;
+}
+
+std::vector<OspfApp::ExportedResolvedFirstHop>
+OspfApp::ExportResolvedRouterFirstHops (const std::vector<Ipv4Address>& targetRouterIds) const
+{
+  std::vector<ResolvedFirstHopTarget> targets;
+  targets.reserve (targetRouterIds.size ());
+  for (const auto& routerId : targetRouterIds)
+    {
+      targets.push_back (ResolvedFirstHopTarget{routerId, 0});
+    }
+  return ExportResolvedRouterFirstHops (targets);
+}
+
+std::vector<OspfApp::ExportedResolvedFirstHop>
+OspfApp::ExportResolvedRouterFirstHops (const std::vector<ResolvedFirstHopTarget>& targets) const
+{
+  std::vector<ExportedResolvedFirstHop> firstHops;
+  firstHops.reserve (targets.size ());
+  if (m_routing == nullptr)
+    {
+      return firstHops;
+    }
+
+  auto prefixLength = [] (Ipv4Mask mask) -> uint32_t {
+    return static_cast<uint32_t> (__builtin_popcount (mask.Get ()));
+  };
+
+  auto findDirectAreaNextHop = [this] (uint32_t areaId, NextHop& nextHop) -> bool {
+    auto areaIt = m_nextHopToShortestBorderRouter.find (areaId);
+    if (areaIt != m_nextHopToShortestBorderRouter.end () && areaIt->second.second.ifIndex != 0 &&
+        IsInterfaceParticipating (areaIt->second.second.ifIndex))
+      {
+        nextHop = areaIt->second.second;
+        return true;
+      }
+
+    for (uint32_t i = 1; i < m_ospfInterfaces.size (); ++i)
+      {
+        if (!IsInterfaceParticipating (i) || m_ospfInterfaces[i] == nullptr)
+          {
+            continue;
+          }
+        for (auto neighbor : m_ospfInterfaces[i]->GetNeighbors ())
+          {
+            if (neighbor->GetState () < OspfNeighbor::TwoWay || neighbor->GetArea () != areaId)
+              {
+                continue;
+              }
+            nextHop = NextHop (i, neighbor->GetIpAddress (), m_ospfInterfaces[i]->GetMetric ());
+            return true;
+          }
+      }
+    return false;
+  };
+
+  std::unordered_map<uint32_t, uint32_t> firstAreaCache;
+  auto resolveFirstArea = [this, &firstAreaCache] (uint32_t targetArea) -> uint32_t {
+    if (targetArea == 0 || targetArea == m_areaId)
+      {
+        return 0;
+      }
+    auto cached = firstAreaCache.find (targetArea);
+    if (cached != firstAreaCache.end ())
+      {
+        return cached->second;
+      }
+
+    std::unordered_map<uint32_t, uint32_t> distanceTo;
+    std::unordered_map<uint32_t, uint32_t> prevArea;
+    std::priority_queue<std::pair<uint32_t, uint32_t>,
+                        std::vector<std::pair<uint32_t, uint32_t>>,
+                        std::greater<std::pair<uint32_t, uint32_t>>>
+        pq;
+    distanceTo[m_areaId] = 0;
+    pq.emplace (0, m_areaId);
+
+    while (!pq.empty ())
+      {
+        auto [distance, areaId] = pq.top ();
+        pq.pop ();
+        auto lsaIt = m_areaLsdb.find (areaId);
+        if (lsaIt == m_areaLsdb.end ())
+          {
+            continue;
+          }
+        for (const auto& link : lsaIt->second.second->GetLinks ())
+          {
+            const uint32_t nextArea = link.m_areaId;
+            const uint32_t nextDistance = distance + link.m_metric;
+            if (distanceTo.find (nextArea) == distanceTo.end () ||
+                nextDistance < distanceTo[nextArea])
+              {
+                distanceTo[nextArea] = nextDistance;
+                prevArea[nextArea] = areaId;
+                pq.emplace (nextDistance, nextArea);
+              }
+          }
+      }
+
+    if (distanceTo.find (targetArea) == distanceTo.end ())
+      {
+        firstAreaCache[targetArea] = 0;
+        return 0;
+      }
+
+    uint32_t firstArea = targetArea;
+    while (prevArea.find (firstArea) != prevArea.end () && prevArea[firstArea] != m_areaId)
+      {
+        firstArea = prevArea[firstArea];
+      }
+    if (prevArea.find (firstArea) == prevArea.end () && firstArea != targetArea)
+      {
+        firstAreaCache[targetArea] = 0;
+        return 0;
+      }
+    firstAreaCache[targetArea] = firstArea;
+    return firstArea;
+  };
+
+  for (const auto& target : targets)
+    {
+      const Ipv4Address targetRouterId = target.routerId;
+      if (targetRouterId == m_routerId)
+        {
+          continue;
+        }
+
+      auto exactIt = m_l1NextHop.find (targetRouterId.Get ());
+      if (exactIt != m_l1NextHop.end () && exactIt->second.ifIndex != 0 &&
+          IsInterfaceParticipating (exactIt->second.ifIndex))
+        {
+          ExportedResolvedFirstHop entry;
+          entry.currentNodeId = GetNode () != nullptr ? GetNode ()->GetId () : 0;
+          entry.currentRouterId = m_routerId;
+          entry.targetRouterId = targetRouterId;
+          entry.targetArea = target.area;
+          entry.gateway = exactIt->second.ipAddress;
+          entry.interfaceIndex = exactIt->second.ifIndex;
+          entry.metric = exactIt->second.metric;
+          entry.matchedDest = targetRouterId;
+          entry.matchedMask = Ipv4Mask::GetOnes ();
+          entry.exactRouterNextHop = true;
+          firstHops.push_back (entry);
+          continue;
+        }
+
+      const uint32_t firstArea = resolveFirstArea (target.area);
+      NextHop areaNextHop;
+      if (firstArea != 0 && findDirectAreaNextHop (firstArea, areaNextHop))
+        {
+          ExportedResolvedFirstHop entry;
+          entry.currentNodeId = GetNode () != nullptr ? GetNode ()->GetId () : 0;
+          entry.currentRouterId = m_routerId;
+          entry.targetRouterId = targetRouterId;
+          entry.targetArea = target.area;
+          entry.gateway = areaNextHop.ipAddress;
+          entry.interfaceIndex = areaNextHop.ifIndex;
+          entry.metric = areaNextHop.metric;
+          entry.matchedDest = targetRouterId;
+          entry.matchedMask = Ipv4Mask::GetOnes ();
+          entry.areaResolvedNextHop = true;
+          firstHops.push_back (entry);
+          continue;
+        }
+
+      bool found = false;
+      ExportedResolvedFirstHop best;
+      uint32_t bestPrefixLength = 0;
+      const uint32_t routeCount = m_routing->GetNRoutes ();
+      for (uint32_t i = 0; i < routeCount; ++i)
+        {
+          const auto route = m_routing->GetRoute (i);
+          const bool isHost = route.IsHost ();
+          const Ipv4Mask mask = isHost ? Ipv4Mask::GetOnes () : route.GetDestNetworkMask ();
+          const Ipv4Address dest = isHost ? route.GetDest () : route.GetDestNetwork ();
+          if (targetRouterId.CombineMask (mask) != dest.CombineMask (mask))
+            {
+              continue;
+            }
+          const uint32_t ifIndex = route.GetInterface ();
+          if (ifIndex == 0 || !IsInterfaceParticipating (ifIndex))
+            {
+              continue;
+            }
+          const Ipv4Address gateway = route.GetGateway ();
+          if (gateway == Ipv4Address::GetZero ())
+            {
+              continue;
+            }
+
+          const uint32_t currentPrefixLength = prefixLength (mask);
+          const uint32_t metric = m_routing->GetMetric (i);
+          if (!found || currentPrefixLength > bestPrefixLength ||
+              (currentPrefixLength == bestPrefixLength && metric < best.metric))
+            {
+              best.currentNodeId = GetNode () != nullptr ? GetNode ()->GetId () : 0;
+              best.currentRouterId = m_routerId;
+              best.targetRouterId = targetRouterId;
+              best.targetArea = target.area;
+              best.gateway = gateway;
+              best.interfaceIndex = ifIndex;
+              best.metric = metric;
+              best.matchedDest = dest.CombineMask (mask);
+              best.matchedMask = mask;
+              best.exactRouterNextHop = false;
+              bestPrefixLength = currentPrefixLength;
+              found = true;
+            }
+        }
+
+      if (found)
+        {
+          firstHops.push_back (best);
+        }
+    }
+
+  std::sort (firstHops.begin (),
+             firstHops.end (),
+             [] (const ExportedResolvedFirstHop& a, const ExportedResolvedFirstHop& b) {
+               return std::tie (a.targetRouterId, a.interfaceIndex, a.gateway, a.metric) <
+                      std::tie (b.targetRouterId, b.interfaceIndex, b.gateway, b.metric);
+             });
+  return firstHops;
+}
+
+std::vector<OspfApp::ExportedNeighborEntry>
+OspfApp::ExportNeighborsStructured () const
+{
+  std::vector<ExportedNeighborEntry> neighbors;
+  for (uint32_t ifIndex = 1; ifIndex < m_ospfInterfaces.size (); ++ifIndex)
+    {
+      if (!IsInterfaceParticipating (ifIndex) || m_ospfInterfaces[ifIndex] == nullptr)
+        {
+          continue;
+        }
+      for (const auto& neighbor : m_ospfInterfaces[ifIndex]->GetNeighbors ())
+        {
+          if (neighbor == nullptr)
+            {
+              continue;
+            }
+          ExportedNeighborEntry entry;
+          entry.interfaceIndex = ifIndex;
+          entry.routerId = neighbor->GetRouterId ();
+          entry.ipAddress = neighbor->GetIpAddress ();
+          entry.area = neighbor->GetArea ();
+          entry.state = static_cast<uint32_t> (neighbor->GetState ());
+          neighbors.push_back (entry);
+        }
+    }
+  std::sort (neighbors.begin (),
+             neighbors.end (),
+             [] (const ExportedNeighborEntry& a, const ExportedNeighborEntry& b) {
+               return std::tie (a.interfaceIndex, a.routerId, a.ipAddress, a.area, a.state) <
+                      std::tie (b.interfaceIndex, b.routerId, b.ipAddress, b.area, b.state);
+             });
+  return neighbors;
 }
 
 /**

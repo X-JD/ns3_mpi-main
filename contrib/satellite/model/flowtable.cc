@@ -1,10 +1,44 @@
 #include "flowtable.h"
 #include "ns3/log.h"
+#include <algorithm>
+#include <iostream>
 #include <utility>
+#include <vector>
 
 NS_LOG_COMPONENT_DEFINE("FlowTable");
 
 namespace ns3 {
+
+namespace
+{
+
+void
+PrintEntryMap(std::ostream& os,
+              const std::string& label,
+              const std::unordered_map<uint32_t, FlowEntry>& table)
+{
+    os << label << " size=" << table.size() << '\n';
+    if (table.empty())
+    {
+        os << "(empty)\n";
+        return;
+    }
+
+    std::vector<std::pair<uint32_t, FlowEntry>> orderedEntries(table.begin(), table.end());
+    std::sort(orderedEntries.begin(),
+              orderedEntries.end(),
+              [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+
+    for (const auto& [key, entry] : orderedEntries)
+    {
+        os << "key=" << key << " dst=" << entry.dstIp << " gw=" << entry.gwIp
+           << " priority=" << entry.priority << " action=" << entry.action
+           << " outputPort=" << entry.outputPort << " outNodeIndex=" << entry.outNodeIndex
+           << " flowId=" << entry.flowId << '\n';
+    }
+}
+
+} // namespace
 
 FlowTable::FlowTable()
 {
@@ -157,7 +191,8 @@ FlowTable::MatchFlowForSatellite(Ipv4Address dstIp, uint32_t flowId)
 void
 FlowTable::PrintFlowTable()
 {
-    // Suppress verbose per-packet flow table dumps during normal simulation runs.
+    PrintEntryMap(std::cout, "[newFlowEntries]", m_newFlowEntries);
+    PrintEntryMap(std::cout, "[oldFlowEntries]", m_oldFlowEntries);
 }
 
 void

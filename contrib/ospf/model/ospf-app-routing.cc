@@ -23,6 +23,10 @@ OspfApp::UpdateRouting ()
   // This avoids forwarding loops to own disconnected point-to-point subnets.
   for (uint32_t i = 1; i < m_ospfInterfaces.size (); ++i)
     {
+      if (!IsInterfaceParticipating (i))
+        {
+          continue;
+        }
       auto interface = m_ospfInterfaces[i];
       if (interface == nullptr)
         {
