@@ -145,7 +145,7 @@ OspfAppSockets::ScheduleTransmitHello (Time dt)
       return;
     }
   m_app.m_helloEvent =
-      Simulator::Schedule (dt + MilliSeconds (m_app.m_jitterRv->GetValue ()), &OspfApp::SendHello, &m_app);
+      Simulator::Schedule (dt, &OspfApp::SendHello, &m_app);
 }
 
 } // namespace ns3

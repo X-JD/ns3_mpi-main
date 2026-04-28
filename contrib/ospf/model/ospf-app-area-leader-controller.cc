@@ -33,7 +33,7 @@ OspfAreaLeaderController::ScheduleInitialLeadershipAttempt ()
   //                         避免竞争条件（race condition）
   // Simulator::Schedule：NS-3 核心调度器，注册未来某时刻执行的回调函数
   m_app.m_areaLeaderBeginTimer =
-  Simulator::Schedule (m_app.m_routerDeadInterval + MilliSeconds (m_app.m_jitterRv->GetValue ()),
+  Simulator::Schedule (m_app.m_routerDeadInterval ,
                            &OspfApp::AreaLeaderBegin, &m_app);
   // 返回值（EventId）保存在 m_areaLeaderBeginTimer，供后续取消或检查定时器状态使用
 }
@@ -57,7 +57,7 @@ OspfAreaLeaderController::UpdateLeadershipEligibility ()
           // 重新调度 AreaLeaderBegin 事件（逻辑与初始调度相同）
           // 使用 routerDeadInterval + 随机抖动，确保等待足够时间后再宣布自己为领导者
           m_app.m_areaLeaderBeginTimer = Simulator::Schedule (
-              m_app.m_routerDeadInterval + MilliSeconds (m_app.m_jitterRv->GetValue ()),
+              m_app.m_routerDeadInterval ,
               &OspfApp::AreaLeaderBegin, &m_app);
         }
       // 若定时器已在运行（即已有待执行的选举事件），则不做任何操作，等待其自然触发

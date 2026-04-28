@@ -610,7 +610,7 @@ OspfAppIo::FloodLsu (uint32_t inputIfIndex, Ptr<LsUpdate> lsu)
                   " lsaId=" + std::to_string (floodedHeader.GetLsId ()) +
                   " adv=" + std::to_string (floodedHeader.GetAdvertisingRouter ()));
           m_app.SendToNeighborKeyedInterval (
-              m_app.m_rxmtInterval + MilliSeconds (m_app.m_jitterRv->GetValue ()), // 重传间隔加抖动
+              m_app.m_rxmtInterval , // 重传间隔加抖动
               i, // 接口索引
               packet, // 数据包
               neighbor, // 邻居

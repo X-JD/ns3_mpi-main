@@ -535,8 +535,7 @@ OspfNeighborFsm::RefreshHelloTimeout (uint32_t ifIndex, Ptr<OspfNeighbor> neighb
     }
   // 设置新的Hello超时定时器，调度时间为路由器死亡间隔加上随机抖动
   m_app.m_helloTimeouts[ifIndex][remoteIp] =
-      Simulator::Schedule (MilliSeconds (m_app.m_ospfInterfaces[ifIndex]->GetRouterDeadInterval ()) +
-                   MilliSeconds (m_app.m_jitterRv->GetValue ()),
+      Simulator::Schedule (MilliSeconds (m_app.m_ospfInterfaces[ifIndex]->GetRouterDeadInterval ()) ,
                            &OspfApp::HelloTimeout, &m_app, ifIndex, neighbor);
 }
 
@@ -629,7 +628,7 @@ OspfNeighborFsm::NegotiateDbd (uint32_t ifIndex, Ptr<OspfNeighbor> neighbor, boo
       NS_LOG_INFO ("Router started advertising as master");
       // 以重传间隔定期向邻居发送DBD
       m_app.SendToNeighborInterval (
-          m_app.m_rxmtInterval + MilliSeconds (m_app.m_jitterRv->GetValue ()), ifIndex,
+          m_app.m_rxmtInterval , ifIndex,
           packet, neighbor);
     }
   else
@@ -689,7 +688,7 @@ OspfNeighborFsm::PollMasterDbd (uint32_t ifIndex, Ptr<OspfNeighbor> neighbor) //
   NS_LOG_INFO ("Master start polling for DBD with LSAs");
   // 以重传间隔定期向邻居发送DBD
   m_app.SendToNeighborInterval (
-      m_app.m_rxmtInterval + MilliSeconds (m_app.m_jitterRv->GetValue ()), ifIndex, packet,
+      m_app.m_rxmtInterval , ifIndex, packet,
       neighbor);
 }
 
@@ -821,7 +820,7 @@ OspfNeighborFsm::SendNextLsr (uint32_t ifIndex, Ptr<OspfNeighbor> neighbor) // �
           " outstandingAfter=" + std::to_string (outstandingAfter));
   // 以重传间隔定期向邻居发送LSR
   m_app.SendToNeighborInterval (
-      m_app.m_rxmtInterval + MilliSeconds (m_app.m_jitterRv->GetValue ()), ifIndex, packet,
+      m_app.m_rxmtInterval , ifIndex, packet,
       neighbor);
 }
 
