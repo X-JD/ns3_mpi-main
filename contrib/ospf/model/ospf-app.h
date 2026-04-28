@@ -26,6 +26,7 @@
 #include "ns3/ptr.h"
 #include "ns3/address.h"
 #include "ns3/traced-callback.h"
+#include "ns3/ipv4-routing-table-entry.h"
 #include "ns3/ipv4-static-routing-helper.h"
 #include "ns3/random-variable-stream.h"
 #include "ns3/ospf-header.h"
@@ -107,6 +108,19 @@ public:
    */
   void SetRouting (Ptr<Ipv4StaticRouting> ipv4Routing);
 
+  /**
+   * \brief Lookup best matching network route for a destination host address.
+   *
+   * Selection rule follows OSPF tests:
+   * longest prefix first, then lower metric as tie-breaker.
+   *
+   * \param destination destination host address to lookup
+   * \param route output route entry (destination network/mask, next-hop, interface)
+   * \param metric output route metric
+   * \return true when a matching route is found
+   */
+  bool LookupRoute (Ipv4Address destination, Ipv4RoutingTableEntry& route, uint32_t& metric) const;
+  
   /**
    * \brief Register network devices as OSPF interfaces.Abs
    * 

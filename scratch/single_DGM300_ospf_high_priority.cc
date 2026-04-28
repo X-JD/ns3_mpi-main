@@ -1291,9 +1291,6 @@ main(int argc, char* argv[])
     slot_duration, slot_time, simulate_end, algo_type,
     orbitNum, orbitSat);
 
-    // 本文件固定只添加100个高优先级业务，不再使用配置文件中的业务数量。
-    numBusinesses = 100;
-
     phaseFactor = DGM.phaseFactor;
     interOrbitLinkCount = static_cast<int>(DGM.interOrbitLinkCount);
     // 将星座参数添加到vector中
@@ -1464,8 +1461,8 @@ main(int argc, char* argv[])
         const int destinationGatewayIndex =
             static_cast<int>(gatewayStartIndex + (i % gatewayCount));
 
-        // 高优先级业务带宽使用40~60Mbps的确定性分布，便于复现实验。
-        const double requiredBandwidthMbps = 40.0 + static_cast<double>(i % 21);
+        // 高优先级业务带宽使用50Mbps的确定性分布，便于复现实验。
+        const double requiredBandwidthMbps = 50;
 
         BusinessExt businessItem = {static_cast<int>(i),
                                     static_cast<int>(i),
@@ -1660,7 +1657,7 @@ main(int argc, char* argv[])
         users.GetN(),
         gateways.GetN(),
         &ospfBusinessPaths,
-        12);
+        businessesExt.size());
     if (candidateSummary.candidatePathCount != businessesExt.size() ||
         ospfBusinessPaths.size() != businessesExt.size())
     {
@@ -1746,7 +1743,7 @@ main(int argc, char* argv[])
                   << fullFibResult.unresolvedSatellitePairs << std::endl;
         wiringOut << "fullFibGatewayProjectionSkipped="
                   << fullFibResult.gatewayProjectionSkipped << std::endl;
-        OspfReadonlyBridgeHelper::WriteCandidateSummary(candidateSummary, wiringOut, 8);
+        OspfReadonlyBridgeHelper::WriteCandidateSummary(candidateSummary, wiringOut,businessesExt.size());
     }
     DumpSat0FlowTableSnapshot(
         satellites,

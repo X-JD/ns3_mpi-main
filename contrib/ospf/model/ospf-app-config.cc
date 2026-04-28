@@ -7,6 +7,8 @@
 #include "ns3/ipv4-interface-address.h"
 #include "ns3/ipv4-routing-table-entry.h"
 
+#include <limits>
+
 namespace ns3 {
 
 namespace
@@ -55,6 +57,55 @@ void
 OspfApp::SetRouting (Ptr<Ipv4StaticRouting> routing)
 {
   m_routing = routing; // 将传入的路由表赋值给成员变量m_routing
+}
+
+bool
+OspfApp::LookupRoute (Ipv4Address destination, Ipv4RoutingTableEntry& route, uint32_t& metric) const
+{
+  if (m_routing == nullptr)
+    {
+      return false;
+    }
+
+  bool foundMatch = false;
+  uint16_t bestMaskLen = 0;
+  uint32_t bestMetric = std::numeric_limits<uint32_t>::max ();
+  Ipv4RoutingTableEntry bestEntry;
+
+  for (uint32_t i = 0; i < m_routing->GetNRoutes (); ++i)
+    {
+      Ipv4RoutingTableEntry entry = m_routing->GetRoute (i);
+      if (!entry.IsNetwork ())
+        {
+          continue;
+        }
+
+      const Ipv4Address network = entry.GetDestNetwork ();
+      const Ipv4Mask mask = entry.GetDestNetworkMask ();
+      if (!mask.IsMatch (destination, network))
+        {
+          continue;
+        }
+
+      const uint16_t maskLen = mask.GetPrefixLength ();
+      const uint32_t entryMetric = m_routing->GetMetric (i);
+      if (!foundMatch || maskLen > bestMaskLen || (maskLen == bestMaskLen && entryMetric < bestMetric))
+        {
+          foundMatch = true;
+          bestMaskLen = maskLen;
+          bestMetric = entryMetric;
+          bestEntry = entry;
+        }
+    }
+
+  if (!foundMatch)
+    {
+      return false;
+    }
+
+  route = bestEntry;
+  metric = bestMetric;
+  return true;
 }
 
 /**

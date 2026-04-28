@@ -1279,7 +1279,7 @@ BusinessManagerHelper::CreateApplicationsWithTimeRanges(
 
         Ipv4Address destAddress = destIpv4->GetAddress(1, 0).GetLocal();
         MyUdpClientHelper client(destAddress, port);
-        client.SetAttribute("MaxPackets", UintegerValue(0));
+        client.SetAttribute("MaxPackets", UintegerValue(100));
         double intervalMicroSeconds = 8.0 * 1024.0 / business.RequiredBandwidth;
         client.SetAttribute("Interval", TimeValue(MicroSeconds(intervalMicroSeconds)));
         client.SetAttribute("PacketSize", UintegerValue(1024));
