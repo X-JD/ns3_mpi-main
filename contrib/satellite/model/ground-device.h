@@ -26,14 +26,43 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <cstdint>
+#include <functional>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace ns3
 {
 class groundNetDevice : public NetDevice
 {
   public:
+    struct ForwardDecisionTrace
+    {
+        double timeSeconds{0.0};
+        uint64_t packetUid{0};
+        uint32_t flowId{9999999};
+        bool hasFlowTag{false};
+        uint32_t sequence{0};
+        bool hasSequence{false};
+        uint32_t currentNodeId{UINT32_MAX};
+        Ipv4Address srcIp;
+        Ipv4Address dstIp;
+        bool matched{false};
+        bool matchedByFlowId{false};
+        bool matchedFromOldTable{false};
+        bool blockedOldSatelliteDownlink{false};
+        uint32_t matchedKey{0};
+        std::string action;
+        int outputPort{-100};
+        int outNodeIndex{-1};
+        Ipv4Address nextHopIp;
+        std::string reason;
+    };
+    using ForwardTraceCallback = std::function<void(const ForwardDecisionTrace&)>;
+
     static TypeId GetTypeId();
+    static void SetForwardTraceCallback(ForwardTraceCallback callback);
 
     groundNetDevice();
     ~groundNetDevice() override;
@@ -84,6 +113,8 @@ class groundNetDevice : public NetDevice
     void handledata(std::string data);
     void GetFlowtable();
     void SetFlowTable(std::vector<std::string> flowtable);
+    std::vector<std::pair<uint32_t, FlowEntry>> ExportFlowTableEntries() const;
+    std::vector<std::pair<uint32_t, FlowEntry>> ExportOldFlowTableEntries() const;
   protected:
     void DoDispose() override;
 
@@ -125,6 +156,7 @@ class groundNetDevice : public NetDevice
     mutable std::unordered_map<uint32_t, Mac48Address> m_ip2macCache;
     mutable bool m_ip2macCacheValid = false;
     std::unordered_map<const NetDevice*, size_t> m_portIndexCache;
+    static ForwardTraceCallback m_forwardTraceCallback;
 };
 
 } // namespace ns3

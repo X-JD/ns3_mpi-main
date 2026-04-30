@@ -5,6 +5,9 @@
 #include "ns3/ipv4-header.h"
 #include "ns3/node.h"
 #include "ns3/packet.h"
+#include "ns3/seq-ts-header.h"
+#include "ns3/udp-header.h"
+#include "ns3/udp-l4-protocol.h"
 
 namespace ns3
 {
@@ -60,6 +63,50 @@ inline uint32_t
 GetPacketFlowId(Ptr<Packet> packet)
 {
     return GetPacketFlowId(Ptr<const Packet>(packet));
+}
+
+inline bool
+TryGetPacketSequence(Ptr<const Packet> packet, uint32_t& sequence)
+{
+    if (!packet)
+    {
+        return false;
+    }
+
+    Ptr<Packet> copy = packet->Copy();
+    Ipv4Header ipHeader;
+    if (copy->GetSize() < ipHeader.GetSerializedSize())
+    {
+        return false;
+    }
+    copy->RemoveHeader(ipHeader);
+
+    if (ipHeader.GetProtocol() != UdpL4Protocol::PROT_NUMBER)
+    {
+        return false;
+    }
+
+    UdpHeader udpHeader;
+    if (copy->GetSize() < udpHeader.GetSerializedSize())
+    {
+        return false;
+    }
+    copy->RemoveHeader(udpHeader);
+
+    SeqTsHeader seqTsHeader;
+    if (copy->GetSize() < seqTsHeader.GetSerializedSize())
+    {
+        return false;
+    }
+    copy->PeekHeader(seqTsHeader);
+    sequence = seqTsHeader.GetSeq();
+    return true;
+}
+
+inline bool
+TryGetPacketSequence(Ptr<Packet> packet, uint32_t& sequence)
+{
+    return TryGetPacketSequence(Ptr<const Packet>(packet), sequence);
 }
 
 } // namespace ns3

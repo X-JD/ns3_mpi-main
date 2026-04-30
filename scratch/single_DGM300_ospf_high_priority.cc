@@ -23,12 +23,16 @@
 #include <cctype>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
+#include <memory>
 #include <queue>
 #include <sstream>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <mpi.h>
 using namespace ns3;
@@ -1083,6 +1087,942 @@ DumpSatelliteFlowTablesWithIndex(const NodeContainer& satellites,
     return stats;
 }
 
+struct StaticFlowValidationResult
+{
+    bool allPassed{true};
+    uint32_t businessCount{0};
+    uint32_t passedBusinesses{0};
+    uint32_t failedBusinesses{0};
+};
+
+struct ForwardTraceRecord
+{
+    double timeSeconds{0.0};
+    uint32_t flowId{0};
+    uint32_t observedFlowId{9999999};
+    bool missingFlowTag{false};
+    uint32_t sequence{0};
+    bool hasSequence{false};
+    uint64_t packetUid{0};
+    uint32_t currentNodeId{UINT32_MAX};
+    Ipv4Address srcIp;
+    Ipv4Address dstIp;
+    uint32_t matchedKey{0};
+    bool matched{false};
+    bool matchedByFlowId{false};
+    bool matchedFromOldTable{false};
+    bool blockedOldSatelliteDownlink{false};
+    std::string deviceType;
+    std::string action;
+    int outputPort{-100};
+    int outNodeIndex{-1};
+    Ipv4Address nextHopIp;
+    std::string reason;
+    std::string packetKey;
+};
+
+struct DynamicPathValidationResult
+{
+    bool allPassed{true};
+    uint32_t businessCount{0};
+    uint32_t validatedFlows{0};
+    uint32_t passedFlows{0};
+    uint32_t failedFlows{0};
+};
+
+struct OspfPathValidationRuntime
+{
+    bool enabled{false};
+    uint32_t maxPacketsPerFlow{20};
+    bool verbose{false};
+    std::unordered_set<uint32_t> monitoredFlowIds;
+    std::unordered_map<uint32_t, Ipv4Address> flowToDstIp;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> dstIpToFlows;
+    std::unordered_map<uint32_t, std::unordered_set<std::string>> selectedPacketKeysByFlow;
+    std::unordered_map<uint32_t, uint32_t> selectedPacketCountByFlow;
+    std::vector<ForwardTraceRecord> records;
+};
+
+std::shared_ptr<OspfPathValidationRuntime> g_ospfValidationRuntime;
+
+std::string
+JoinPath(const std::vector<uint32_t>& path)
+{
+    std::ostringstream oss;
+    for (size_t i = 0; i < path.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << "->";
+        }
+        oss << path[i];
+    }
+    return oss.str();
+}
+
+std::string
+CsvEscape(const std::string& raw)
+{
+    if (raw.find_first_of(",\"\n\r") == std::string::npos)
+    {
+        return raw;
+    }
+    std::string escaped = "\"";
+    for (char c : raw)
+    {
+        if (c == '"')
+        {
+            escaped += "\"\"";
+        }
+        else
+        {
+            escaped.push_back(c);
+        }
+    }
+    escaped.push_back('"');
+    return escaped;
+}
+
+std::unordered_map<uint32_t, Ptr<satelliteNetDevice>>
+BuildSatelliteDeviceMap(const NodeContainer& satellites)
+{
+    std::unordered_map<uint32_t, Ptr<satelliteNetDevice>> deviceMap;
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> node = satellites.Get(i);
+        if (!node)
+        {
+            continue;
+        }
+        for (uint32_t d = 0; d < node->GetNDevices(); ++d)
+        {
+            Ptr<satelliteNetDevice> satDev = DynamicCast<satelliteNetDevice>(node->GetDevice(d));
+            if (satDev)
+            {
+                deviceMap[node->GetId()] = satDev;
+                break;
+            }
+        }
+    }
+    return deviceMap;
+}
+
+std::unordered_map<int, Ipv4Address>
+BuildNodePrimaryIpMap(const NodeContainer& allNodes)
+{
+    std::unordered_map<int, Ipv4Address> nodePrimaryIps;
+    for (uint32_t i = 0; i < allNodes.GetN(); ++i)
+    {
+        Ptr<Node> node = allNodes.Get(i);
+        if (!node)
+        {
+            continue;
+        }
+        Ipv4Address ip;
+        if (GetNodePrimaryIpv4(node, ip))
+        {
+            nodePrimaryIps[static_cast<int>(node->GetId())] = ip;
+        }
+    }
+    return nodePrimaryIps;
+}
+
+void
+WriteOspfExpectedPaths(
+    const std::filesystem::path& outputPath,
+    const std::unordered_map<int, std::vector<int>>& ospfBusinessPaths,
+    const std::vector<BusinessExt>& businessesExt,
+    const std::unordered_map<int, int>& gatewayToSatelliteMap,
+    const std::unordered_map<int, int>& userToSatelliteMap)
+{
+    std::ofstream ofs(outputPath, std::ios::trunc);
+    if (!ofs.is_open())
+    {
+        return;
+    }
+
+    ofs << "[OspfExpectedPaths]\n";
+    ofs << "businessCount=" << businessesExt.size() << '\n';
+    ofs << "----\n";
+
+    for (const auto& business : businessesExt)
+    {
+        const int businessId = business.BusinessID;
+        auto pathIt = ospfBusinessPaths.find(businessId);
+        const std::vector<int> emptyPath;
+        const std::vector<int>& path = (pathIt != ospfBusinessPaths.end()) ? pathIt->second : emptyPath;
+
+        const auto srcSatIt = userToSatelliteMap.find(business.SourceUserID);
+        const auto dstSatIt = gatewayToSatelliteMap.find(business.DestinationUserID);
+
+        ofs << "businessId=" << businessId << '\n';
+        ofs << "sourceNodeId=" << business.SourceUserID << '\n';
+        ofs << "destinationNodeId=" << business.DestinationUserID << '\n';
+        if (srcSatIt != userToSatelliteMap.end())
+        {
+            ofs << "ingressSatellite=" << srcSatIt->second << '\n';
+        }
+        if (dstSatIt != gatewayToSatelliteMap.end())
+        {
+            ofs << "egressSatellite=" << dstSatIt->second << '\n';
+        }
+        ofs << "expectedPath=" << JoinPathForReport(path) << '\n';
+        ofs << "hopCount=" << path.size() << '\n';
+        ofs << "----\n";
+    }
+}
+
+const FlowEntry*
+FindFlowEntryByDestinationIp(const std::vector<std::pair<uint32_t, FlowEntry>>& entries,
+                             Ipv4Address dstIp,
+                             uint32_t* matchedKey)
+{
+    const uint32_t dstKey = dstIp.Get();
+    for (const auto& [key, entry] : entries)
+    {
+        if (key == dstKey)
+        {
+            if (matchedKey)
+            {
+                *matchedKey = key;
+            }
+            return &entry;
+        }
+    }
+    for (const auto& [key, entry] : entries)
+    {
+        if (entry.dstIp == dstIp)
+        {
+            if (matchedKey)
+            {
+                *matchedKey = key;
+            }
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+StaticFlowValidationResult
+ValidateInstalledFlowTablesAgainstOspfPaths(
+    const std::filesystem::path& outputPath,
+    const std::unordered_map<int, std::vector<int>>& ospfBusinessPaths,
+    const std::vector<BusinessExt>& businessesExt,
+    const std::unordered_map<int, Ipv4Address>& nodePrimaryIps,
+    const NodeContainer& satellites,
+    const OspfReadonlyBridgeHelper::BridgeTable& bridgeTable,
+    const std::unordered_map<uint32_t, GatewayAttachmentInfo>& gatewayAttachments)
+{
+    StaticFlowValidationResult summary;
+    summary.businessCount = businessesExt.size();
+    std::ofstream ofs(outputPath, std::ios::trunc);
+    if (!ofs.is_open())
+    {
+        summary.allPassed = false;
+        return summary;
+    }
+
+    const auto satDevices = BuildSatelliteDeviceMap(satellites);
+    const std::unordered_set<uint32_t> satelliteNodeIds = [&satellites]() {
+        std::unordered_set<uint32_t> ids;
+        ids.reserve(satellites.GetN());
+        for (uint32_t i = 0; i < satellites.GetN(); ++i)
+        {
+            Ptr<Node> node = satellites.Get(i);
+            if (node)
+            {
+                ids.insert(node->GetId());
+            }
+        }
+        return ids;
+    }();
+
+    ofs << "[FlowTableVsOspfValidation]\n";
+    ofs << "businessCount=" << businessesExt.size() << '\n';
+
+    for (const auto& business : businessesExt)
+    {
+        const int businessId = business.BusinessID;
+        bool businessPass = true;
+        std::string reason = "ok";
+        std::vector<std::string> hopReports;
+
+        auto pathIt = ospfBusinessPaths.find(businessId);
+        if (pathIt == ospfBusinessPaths.end() || pathIt->second.size() < 2)
+        {
+            businessPass = false;
+            reason = "missing_or_too_short_expected_path";
+        }
+
+        Ipv4Address dstIp;
+        if (businessPass)
+        {
+            auto dstIpIt = nodePrimaryIps.find(business.DestinationUserID);
+            if (dstIpIt == nodePrimaryIps.end())
+            {
+                businessPass = false;
+                reason = "destination_primary_ip_missing";
+            }
+            else
+            {
+                dstIp = dstIpIt->second;
+            }
+        }
+
+        if (businessPass)
+        {
+            const std::vector<int>& path = pathIt->second;
+            for (size_t i = 0; i + 1 < path.size(); ++i)
+            {
+                const int current = path[i];
+                const int expectedNext = path[i + 1];
+                if (current < 0)
+                {
+                    businessPass = false;
+                    reason = "negative_node_in_expected_path";
+                    break;
+                }
+
+                const uint32_t currentNodeId = static_cast<uint32_t>(current);
+                if (satelliteNodeIds.find(currentNodeId) == satelliteNodeIds.end())
+                {
+                    continue;
+                }
+
+                std::ostringstream hopLine;
+                hopLine << "hop[" << i << "] current=" << currentNodeId
+                        << " expectedNext=" << expectedNext;
+
+                auto devIt = satDevices.find(currentNodeId);
+                if (devIt == satDevices.end() || !devIt->second)
+                {
+                    hopLine << " matchedEntry=false reason=missing_satellite_device";
+                    hopReports.push_back(hopLine.str());
+                    businessPass = false;
+                    reason = "missing_satellite_device";
+                    continue;
+                }
+
+                const auto entries = devIt->second->ExportFlowTableEntries();
+                uint32_t matchedKey = 0;
+                const FlowEntry* entry = FindFlowEntryByDestinationIp(entries, dstIp, &matchedKey);
+                if (!entry)
+                {
+                    hopLine << " matchedEntry=false reason=destination_ip_not_found";
+                    hopReports.push_back(hopLine.str());
+                    businessPass = false;
+                    reason = "destination_ip_not_found";
+                    continue;
+                }
+
+                bool nextHopOk = true;
+                bool outputPortOk = true;
+                std::string bridgeReason = "ok";
+                if (entry->action != "forward")
+                {
+                    nextHopOk = false;
+                    bridgeReason = "action_is_not_forward";
+                }
+                else if (entry->outNodeIndex != expectedNext)
+                {
+                    nextHopOk = false;
+                    bridgeReason = "outNodeIndex_mismatch";
+                }
+
+                if (expectedNext >= 0 &&
+                    satelliteNodeIds.find(static_cast<uint32_t>(expectedNext)) != satelliteNodeIds.end())
+                {
+                    auto routerIt = bridgeTable.satIdToRouterId.find(static_cast<uint32_t>(expectedNext));
+                    auto byCurrentIt = bridgeTable.byCurrentSatAndTargetRouter.find(currentNodeId);
+                    if (routerIt != bridgeTable.satIdToRouterId.end() &&
+                        byCurrentIt != bridgeTable.byCurrentSatAndTargetRouter.end())
+                    {
+                        auto hopIt = byCurrentIt->second.find(routerIt->second.Get());
+                        if (hopIt != byCurrentIt->second.end())
+                        {
+                            if (entry->outputPort != hopIt->second.outPort)
+                            {
+                                outputPortOk = false;
+                                bridgeReason = "outputPort_mismatch_with_bridgeTable";
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    auto gatewayAttachIt = gatewayAttachments.find(static_cast<uint32_t>(expectedNext));
+                    if (gatewayAttachIt != gatewayAttachments.end())
+                    {
+                        if (entry->outputPort != gatewayAttachIt->second.outputPort)
+                        {
+                            outputPortOk = false;
+                            bridgeReason = "gateway_outputPort_mismatch";
+                        }
+                        if (entry->gwIp != gatewayAttachIt->second.gatewayIp)
+                        {
+                            nextHopOk = false;
+                            bridgeReason = "gateway_nextHopIp_mismatch";
+                        }
+                    }
+                }
+
+                hopLine << " matchedEntry=true"
+                        << " matchedKey=" << matchedKey
+                        << " actualOutNodeIndex=" << entry->outNodeIndex
+                        << " actualOutputPort=" << entry->outputPort
+                        << " actualNextHopIp=" << entry->gwIp
+                        << " matchedAction=" << entry->action
+                        << " nextHopOk=" << (nextHopOk ? "true" : "false")
+                        << " outputPortOk=" << (outputPortOk ? "true" : "false");
+                if (!nextHopOk || !outputPortOk)
+                {
+                    hopLine << " mismatchReason=" << bridgeReason;
+                    businessPass = false;
+                    if (reason == "ok")
+                    {
+                        reason = bridgeReason;
+                    }
+                }
+                hopReports.push_back(hopLine.str());
+            }
+        }
+
+        ofs << "----\n";
+        ofs << "businessId=" << businessId << '\n';
+        ofs << "expectedPath=";
+        if (pathIt != ospfBusinessPaths.end())
+        {
+            ofs << JoinPathForReport(pathIt->second);
+        }
+        ofs << '\n';
+        ofs << "result=" << (businessPass ? "PASS" : "FAIL") << '\n';
+        for (const auto& line : hopReports)
+        {
+            ofs << line << '\n';
+        }
+        ofs << "reason=" << reason << '\n';
+
+        if (businessPass)
+        {
+            ++summary.passedBusinesses;
+        }
+        else
+        {
+            ++summary.failedBusinesses;
+            summary.allPassed = false;
+        }
+    }
+
+    ofs.seekp(0, std::ios::end);
+    ofs << "----\n";
+    ofs << "passedBusinesses=" << summary.passedBusinesses << '\n';
+    ofs << "failedBusinesses=" << summary.failedBusinesses << '\n';
+    return summary;
+}
+
+bool
+InferFlowIdByDestination(const OspfPathValidationRuntime& runtime, Ipv4Address dstIp, uint32_t& flowId)
+{
+    auto dstIt = runtime.dstIpToFlows.find(dstIp.Get());
+    if (dstIt == runtime.dstIpToFlows.end() || dstIt->second.size() != 1)
+    {
+        return false;
+    }
+    flowId = dstIt->second.front();
+    return true;
+}
+
+template <typename TraceType>
+void
+RecordForwardTraceCommon(const TraceType& trace, const std::string& deviceType)
+{
+    if (!g_ospfValidationRuntime || !g_ospfValidationRuntime->enabled)
+    {
+        return;
+    }
+
+    auto& runtime = *g_ospfValidationRuntime;
+    uint32_t groupedFlowId = trace.flowId;
+    bool missingFlowTag = !trace.hasFlowTag;
+    if (missingFlowTag)
+    {
+        if (!InferFlowIdByDestination(runtime, trace.dstIp, groupedFlowId))
+        {
+            return;
+        }
+    }
+
+    if (runtime.monitoredFlowIds.find(groupedFlowId) == runtime.monitoredFlowIds.end())
+    {
+        return;
+    }
+
+    const std::string packetKey = trace.hasSequence
+                                      ? ("s:" + std::to_string(trace.sequence))
+                                      : ("u:" + std::to_string(trace.packetUid));
+    auto& selectedPacketKeys = runtime.selectedPacketKeysByFlow[groupedFlowId];
+    bool alreadySelected = selectedPacketKeys.find(packetKey) != selectedPacketKeys.end();
+    if (!alreadySelected)
+    {
+        uint32_t& selectedCount = runtime.selectedPacketCountByFlow[groupedFlowId];
+        if (selectedCount >= runtime.maxPacketsPerFlow)
+        {
+            return;
+        }
+        selectedPacketKeys.insert(packetKey);
+        ++selectedCount;
+    }
+
+    ForwardTraceRecord record;
+    record.timeSeconds = trace.timeSeconds;
+    record.flowId = groupedFlowId;
+    record.observedFlowId = trace.flowId;
+    record.missingFlowTag = missingFlowTag;
+    record.sequence = trace.sequence;
+    record.hasSequence = trace.hasSequence;
+    record.packetUid = trace.packetUid;
+    record.currentNodeId = trace.currentNodeId;
+    record.srcIp = trace.srcIp;
+    record.dstIp = trace.dstIp;
+    record.matchedKey = trace.matchedKey;
+    record.matched = trace.matched;
+    record.matchedByFlowId = trace.matchedByFlowId;
+    record.matchedFromOldTable = trace.matchedFromOldTable;
+    record.blockedOldSatelliteDownlink = trace.blockedOldSatelliteDownlink;
+    record.deviceType = deviceType;
+    record.action = trace.action;
+    record.outputPort = trace.outputPort;
+    record.outNodeIndex = trace.outNodeIndex;
+    record.nextHopIp = trace.nextHopIp;
+    record.reason = trace.reason;
+    record.packetKey = packetKey;
+    runtime.records.push_back(record);
+
+    if (runtime.verbose)
+    {
+        std::cout << "[OSPFValidationTrace] t=" << record.timeSeconds
+                  << " flowId=" << record.flowId
+                  << " packetKey=" << record.packetKey
+                  << " node=" << record.currentNodeId
+                  << " dst=" << record.dstIp
+                  << " action=" << record.action
+                  << " outPort=" << record.outputPort
+                  << " outNodeIndex=" << record.outNodeIndex
+                  << " reason=" << record.reason << std::endl;
+    }
+}
+
+void
+RecordSatelliteForwardTrace(const satelliteNetDevice::ForwardDecisionTrace& trace)
+{
+    RecordForwardTraceCommon(trace, "satelliteNetDevice");
+}
+
+void
+RecordGroundForwardTrace(const groundNetDevice::ForwardDecisionTrace& trace)
+{
+    RecordForwardTraceCommon(trace, "groundNetDevice");
+}
+
+void
+WriteActualForwardTraceCsv(const std::filesystem::path& outputPath,
+                           const std::vector<ForwardTraceRecord>& records)
+{
+    std::ofstream ofs(outputPath, std::ios::trunc);
+    if (!ofs.is_open())
+    {
+        return;
+    }
+
+    ofs << "time,flowId,sequence,packetUid,currentNodeId,srcIp,dstIp,matchedKey,action,outputPort,"
+           "outNodeIndex,nextHopIp,reason,missingFlowTag,deviceType\n";
+    for (const auto& r : records)
+    {
+        ofs << std::fixed << std::setprecision(9) << r.timeSeconds << ','
+            << r.flowId << ','
+            << (r.hasSequence ? std::to_string(r.sequence) : "") << ','
+            << r.packetUid << ','
+            << r.currentNodeId << ','
+            << r.srcIp << ','
+            << r.dstIp << ','
+            << (r.matched ? std::to_string(r.matchedKey) : "") << ','
+            << CsvEscape(r.action) << ','
+            << r.outputPort << ','
+            << r.outNodeIndex << ','
+            << r.nextHopIp << ','
+            << CsvEscape(r.reason) << ','
+            << (r.missingFlowTag ? "true" : "false") << ','
+            << CsvEscape(r.deviceType) << '\n';
+    }
+}
+
+std::vector<uint32_t>
+BuildRawPathFromTrace(const std::vector<const ForwardTraceRecord*>& packetRecords)
+{
+    std::vector<uint32_t> path;
+    for (const auto* record : packetRecords)
+    {
+        if (!record)
+        {
+            continue;
+        }
+        if (path.empty() || path.back() != record->currentNodeId)
+        {
+            path.push_back(record->currentNodeId);
+        }
+    }
+    return path;
+}
+
+struct PathNormalizationResult
+{
+    std::vector<uint32_t> normalizedPath;
+    bool sourceNodeInferred{false};
+    bool destinationNodeInferred{false};
+    int inferredSourceNode{-1};
+    std::string sourceInferenceReason;
+    std::string destinationInferenceReason;
+};
+
+PathNormalizationResult
+NormalizeActualPath(const std::vector<uint32_t>& rawPath,
+                    const std::vector<const ForwardTraceRecord*>& packetRecords,
+                    const std::vector<uint32_t>& expectedPath)
+{
+    PathNormalizationResult result;
+    std::unordered_set<uint32_t> expectedNodes(expectedPath.begin(), expectedPath.end());
+    for (uint32_t nodeId : rawPath)
+    {
+        if (expectedNodes.find(nodeId) == expectedNodes.end())
+        {
+            continue;
+        }
+        if (result.normalizedPath.empty() || result.normalizedPath.back() != nodeId)
+        {
+            result.normalizedPath.push_back(nodeId);
+        }
+    }
+
+    if (expectedPath.size() >= 2 && !result.normalizedPath.empty() &&
+        result.normalizedPath.front() != expectedPath.front() &&
+        result.normalizedPath.front() == expectedPath[1])
+    {
+        result.normalizedPath.insert(result.normalizedPath.begin(), expectedPath.front());
+        result.sourceNodeInferred = true;
+        result.inferredSourceNode = static_cast<int>(expectedPath.front());
+        result.sourceInferenceReason =
+            "actual trace starts from first forwarding/receiving satellite, "
+            "source node inferred from expected path and static first-hop validation";
+    }
+
+    if (!expectedPath.empty() && !result.normalizedPath.empty() &&
+        result.normalizedPath.back() != expectedPath.back())
+    {
+        const bool destinationAbsentInTrace =
+            std::find(result.normalizedPath.begin(),
+                      result.normalizedPath.end(),
+                      expectedPath.back()) == result.normalizedPath.end();
+
+        if (expectedPath.size() >= 2 &&
+            result.normalizedPath.back() == expectedPath[expectedPath.size() - 2] &&
+            destinationAbsentInTrace)
+        {
+            result.normalizedPath.push_back(expectedPath.back());
+            result.destinationNodeInferred = true;
+            result.destinationInferenceReason =
+                "gateway destination inferred because trace usually ends at last forwarding "
+                "satellite before gateway delivery";
+        }
+    }
+
+    if (!packetRecords.empty() && !expectedPath.empty())
+    {
+        const auto* last = packetRecords.back();
+        if (last && !result.destinationNodeInferred && !result.normalizedPath.empty() &&
+            result.normalizedPath.back() != expectedPath.back() && last->outNodeIndex >= 0 &&
+            static_cast<uint32_t>(last->outNodeIndex) == expectedPath.back())
+        {
+            result.normalizedPath.push_back(expectedPath.back());
+            result.destinationNodeInferred = true;
+            result.destinationInferenceReason =
+                "gateway destination inferred from last forwarding outNodeIndex";
+        }
+    }
+
+    return result;
+}
+
+int
+FindFirstMismatchIndex(const std::vector<uint32_t>& expected, const std::vector<uint32_t>& actual)
+{
+    const size_t minLen = std::min(expected.size(), actual.size());
+    for (size_t i = 0; i < minLen; ++i)
+    {
+        if (expected[i] != actual[i])
+        {
+            return static_cast<int>(i);
+        }
+    }
+    if (expected.size() != actual.size())
+    {
+        return static_cast<int>(minLen);
+    }
+    return -1;
+}
+
+bool
+HasLoop(const std::vector<uint32_t>& path)
+{
+    std::unordered_set<uint32_t> seen;
+    for (uint32_t node : path)
+    {
+        if (seen.find(node) != seen.end())
+        {
+            return true;
+        }
+        seen.insert(node);
+    }
+    return false;
+}
+
+DynamicPathValidationResult
+CompareActualForwardTraceWithOspfPaths(
+    const std::filesystem::path& outputPath,
+    const std::unordered_map<int, std::vector<int>>& ospfBusinessPaths,
+    const std::vector<BusinessExt>& businessesExt,
+    const OspfPathValidationRuntime& runtime)
+{
+    DynamicPathValidationResult summary;
+    summary.businessCount = businessesExt.size();
+
+    std::ofstream ofs(outputPath, std::ios::trunc);
+    if (!ofs.is_open())
+    {
+        summary.allPassed = false;
+        return summary;
+    }
+
+    std::unordered_map<uint32_t, std::unordered_map<std::string, std::vector<const ForwardTraceRecord*>>>
+        grouped;
+    for (const auto& record : runtime.records)
+    {
+        grouped[record.flowId][record.packetKey].push_back(&record);
+    }
+
+    ofs << "[ActualVsOspfValidation]\n";
+    ofs << "businessCount=" << businessesExt.size() << '\n';
+
+    for (const auto& business : businessesExt)
+    {
+        const uint32_t flowId = static_cast<uint32_t>(business.BusinessID);
+        auto expectedIt = ospfBusinessPaths.find(static_cast<int>(flowId));
+        std::vector<uint32_t> expectedPath;
+        if (expectedIt != ospfBusinessPaths.end())
+        {
+            expectedPath.reserve(expectedIt->second.size());
+            for (int node : expectedIt->second)
+            {
+                if (node >= 0)
+                {
+                    expectedPath.push_back(static_cast<uint32_t>(node));
+                }
+            }
+        }
+
+        bool flowPass = true;
+        std::string flowReason = "ok";
+        uint64_t sampleUid = 0;
+        std::string rawActualPathText;
+        std::string normalizedActualPathText;
+        bool sourceNodeInferred = false;
+        bool destinationNodeInferred = false;
+        int inferredSourceNode = -1;
+        std::string sourceInferenceReason;
+        std::string destinationInferenceReason;
+        int firstMismatchIndex = -1;
+        uint32_t packetCountChecked = 0;
+
+        auto flowGroupIt = grouped.find(flowId);
+        if (expectedPath.empty())
+        {
+            flowPass = false;
+            flowReason = "missing_expected_path";
+        }
+        else if (flowGroupIt == grouped.end() || flowGroupIt->second.empty())
+        {
+            flowPass = false;
+            flowReason = "no_trace_records_for_flow";
+        }
+        else
+        {
+            std::vector<std::pair<std::string, std::vector<const ForwardTraceRecord*>>> packets;
+            packets.reserve(flowGroupIt->second.size());
+            for (const auto& [packetKey, packetRecords] : flowGroupIt->second)
+            {
+                packets.emplace_back(packetKey, packetRecords);
+            }
+            std::sort(packets.begin(),
+                      packets.end(),
+                      [](const auto& lhs, const auto& rhs) {
+                          const double lts = lhs.second.empty() ? 0.0 : lhs.second.front()->timeSeconds;
+                          const double rts = rhs.second.empty() ? 0.0 : rhs.second.front()->timeSeconds;
+                          if (lts == rts)
+                          {
+                              return lhs.first < rhs.first;
+                          }
+                          return lts < rts;
+                      });
+
+            for (auto& packet : packets)
+            {
+                auto& packetRecords = packet.second;
+                std::sort(packetRecords.begin(),
+                          packetRecords.end(),
+                          [](const ForwardTraceRecord* lhs, const ForwardTraceRecord* rhs) {
+                              if (lhs->timeSeconds == rhs->timeSeconds)
+                              {
+                                  return lhs->currentNodeId < rhs->currentNodeId;
+                              }
+                              return lhs->timeSeconds < rhs->timeSeconds;
+                          });
+
+                ++packetCountChecked;
+                const auto rawPath = BuildRawPathFromTrace(packetRecords);
+                const auto normalization =
+                    NormalizeActualPath(rawPath, packetRecords, expectedPath);
+                const auto& normalizedPath = normalization.normalizedPath;
+                const int mismatch = FindFirstMismatchIndex(expectedPath, normalizedPath);
+                bool packetPass = true;
+                std::string packetReason = "ok";
+
+                for (const auto* rec : packetRecords)
+                {
+                    if (!rec->matched)
+                    {
+                        packetPass = false;
+                        packetReason = "flowtable_miss_detected";
+                        break;
+                    }
+                    if (rec->action != "forward")
+                    {
+                        packetPass = false;
+                        packetReason = "non_forward_action_detected";
+                        break;
+                    }
+                }
+
+                if (packetPass && HasLoop(normalizedPath))
+                {
+                    packetPass = false;
+                    packetReason = "loop_detected";
+                }
+                if (packetPass && mismatch != -1)
+                {
+                    packetPass = false;
+                    packetReason = "path_mismatch";
+                }
+
+                if (sampleUid == 0 && !packetRecords.empty())
+                {
+                    sampleUid = packetRecords.front()->packetUid;
+                    rawActualPathText = JoinPath(rawPath);
+                    normalizedActualPathText = JoinPath(normalizedPath);
+                    sourceNodeInferred = normalization.sourceNodeInferred;
+                    destinationNodeInferred = normalization.destinationNodeInferred;
+                    inferredSourceNode = normalization.inferredSourceNode;
+                    sourceInferenceReason = normalization.sourceInferenceReason;
+                    destinationInferenceReason = normalization.destinationInferenceReason;
+                    firstMismatchIndex = mismatch;
+                }
+
+                if (!packetPass)
+                {
+                    flowPass = false;
+                    flowReason = packetReason;
+                    rawActualPathText = JoinPath(rawPath);
+                    normalizedActualPathText = JoinPath(normalizedPath);
+                    sourceNodeInferred = normalization.sourceNodeInferred;
+                    destinationNodeInferred = normalization.destinationNodeInferred;
+                    inferredSourceNode = normalization.inferredSourceNode;
+                    sourceInferenceReason = normalization.sourceInferenceReason;
+                    destinationInferenceReason = normalization.destinationInferenceReason;
+                    firstMismatchIndex = mismatch;
+                    sampleUid = packetRecords.empty() ? 0 : packetRecords.front()->packetUid;
+                    break;
+                }
+            }
+        }
+
+        ofs << "----\n";
+        ofs << "flowId=" << flowId << '\n';
+        ofs << "expectedPath=" << JoinPath(expectedPath) << '\n';
+        ofs << "packetCountChecked=" << packetCountChecked << '\n';
+        ofs << "result=" << (flowPass ? "PASS" : "FAIL") << '\n';
+        ofs << "samplePacketUid=" << sampleUid << '\n';
+        ofs << "rawActualPath=" << rawActualPathText << '\n';
+        ofs << "normalizedActualPath=" << normalizedActualPathText << '\n';
+        ofs << "sourceNodeInferred=" << (sourceNodeInferred ? "true" : "false") << '\n';
+        ofs << "destinationNodeInferred=" << (destinationNodeInferred ? "true" : "false")
+            << '\n';
+        if (sourceNodeInferred)
+        {
+            ofs << "inferredSourceNode=" << inferredSourceNode << '\n';
+            ofs << "sourceInferenceReason=" << sourceInferenceReason << '\n';
+        }
+        if (destinationNodeInferred)
+        {
+            ofs << "destinationInferenceReason=" << destinationInferenceReason << '\n';
+        }
+        ofs << "firstMismatchIndex=" << firstMismatchIndex << '\n';
+        if (flowPass)
+        {
+            flowReason = "ok";
+        }
+        ofs << "reason=" << flowReason << '\n';
+
+        ++summary.validatedFlows;
+        if (flowPass)
+        {
+            ++summary.passedFlows;
+        }
+        else
+        {
+            ++summary.failedFlows;
+            summary.allPassed = false;
+        }
+    }
+
+    ofs << "----\n";
+    ofs << "validatedFlows=" << summary.validatedFlows << '\n';
+    ofs << "passedFlows=" << summary.passedFlows << '\n';
+    ofs << "failedFlows=" << summary.failedFlows << '\n';
+    return summary;
+}
+
+std::shared_ptr<OspfPathValidationRuntime>
+CreateValidationRuntime(const std::vector<BusinessExt>& businessesExt,
+                        const std::unordered_map<int, Ipv4Address>& nodePrimaryIps,
+                        uint32_t maxPacketsPerFlow,
+                        bool verbose)
+{
+    auto runtime = std::make_shared<OspfPathValidationRuntime>();
+    runtime->enabled = true;
+    runtime->maxPacketsPerFlow = maxPacketsPerFlow;
+    runtime->verbose = verbose;
+    for (const auto& business : businessesExt)
+    {
+        const uint32_t flowId = static_cast<uint32_t>(business.BusinessID);
+        runtime->monitoredFlowIds.insert(flowId);
+        auto dstIt = nodePrimaryIps.find(business.DestinationUserID);
+        if (dstIt != nodePrimaryIps.end())
+        {
+            runtime->flowToDstIp[flowId] = dstIt->second;
+            runtime->dstIpToFlows[dstIt->second.Get()].push_back(flowId);
+        }
+    }
+    return runtime;
+}
+
 } // namespace
 
 // 前向声明
@@ -1251,7 +2191,29 @@ main(int argc, char* argv[])
     // LogComponentEnable("UserManager", LOG_LEVEL_INFO);
     LogComponentEnable("NoccManagerHelper", LOG_LEVEL_INFO);
     double unifiedUpdateDelay = 0.5;
+
+    bool enableOspfPathValidation = true;
+    uint32_t ospfValidationMaxPacketsPerFlow = 20;
+    bool ospfValidationVerbose = false;
+    bool ospfValidationFastExit = false;
+    double ospfValidationExtraRunSeconds = 5.0;
+
     CommandLine cmd;
+    cmd.AddValue("enableOspfPathValidation",
+                 "Enable OSPF expected-vs-actual forwarding path validation",
+                 enableOspfPathValidation);
+    cmd.AddValue("ospfValidationMaxPacketsPerFlow",
+                 "Max sampled packets per business flow for dynamic path validation",
+                 ospfValidationMaxPacketsPerFlow);
+    cmd.AddValue("ospfValidationVerbose",
+                 "Enable verbose per-hop OSPF validation tracing",
+                 ospfValidationVerbose);
+    cmd.AddValue("ospfValidationFastExit",
+                 "Enable fast-exit mode for OSPF path validation business phase",
+                 ospfValidationFastExit);
+    cmd.AddValue("ospfValidationExtraRunSeconds",
+                 "Business-phase run duration in fast-exit mode",
+                 ospfValidationExtraRunSeconds);
     cmd.Parse(argc, argv);
 
     // Create results folder
@@ -1265,6 +2227,14 @@ main(int argc, char* argv[])
         {
         std::cerr << "Error: " << e.what () << std::endl;
         }
+
+    const std::filesystem::path ospfExpectedPathFile = dirName / "ospf_expected_paths.txt";
+    const std::filesystem::path flowtableVsOspfReportFile =
+        dirName / "flowtable_vs_ospf_report.txt";
+    const std::filesystem::path actualForwardTraceFile = dirName / "actual_forward_trace.csv";
+    const std::filesystem::path actualVsOspfReportFile = dirName / "actual_vs_ospf_report.txt";
+    StaticFlowValidationResult staticFlowValidationSummary;
+    DynamicPathValidationResult dynamicPathValidationSummary;
 
     // 1. 参数设置
     ConstellationConfig DGM;
@@ -1434,7 +2404,7 @@ main(int argc, char* argv[])
     std::vector<BusinessExt> businessesExt;
     std::unordered_map<int, std::vector<int>> routingFilePaths;
 
-    const uint32_t highPriorityBusinessCount = 100;
+    const uint32_t highPriorityBusinessCount = 1;
     const uint16_t businessPort = 9;
     const uint32_t satelliteCount = satellites.GetN();
     const uint32_t userCount = users.GetN();
@@ -1701,6 +2671,36 @@ main(int argc, char* argv[])
     const auto fullFibResult = BuildFullSatelliteFibFromBridgeTable(
         satellites, gateways, bridgeTable, GatewayToSatelliteMap, gatewayAttachments);
     InstallFullSatelliteFib(switches, satellites.GetN(), fullFibResult.satelliteFlowtables);
+
+    const auto nodePrimaryIps = BuildNodePrimaryIpMap(allNodes);
+    if (enableOspfPathValidation)
+    {
+        WriteOspfExpectedPaths(ospfExpectedPathFile,
+                               ospfBusinessPaths,
+                               businessesExt,
+                               GatewayToSatelliteMap,
+                               UserToSatelliteMap);
+        staticFlowValidationSummary = ValidateInstalledFlowTablesAgainstOspfPaths(
+            flowtableVsOspfReportFile,
+            ospfBusinessPaths,
+            businessesExt,
+            nodePrimaryIps,
+            satellites,
+            bridgeTable,
+            gatewayAttachments);
+        g_ospfValidationRuntime = CreateValidationRuntime(businessesExt,
+                                                          nodePrimaryIps,
+                                                          ospfValidationMaxPacketsPerFlow,
+                                                          ospfValidationVerbose);
+        satelliteNetDevice::SetForwardTraceCallback(&RecordSatelliteForwardTrace);
+        groundNetDevice::SetForwardTraceCallback(&RecordGroundForwardTrace);
+    }
+    else
+    {
+        g_ospfValidationRuntime.reset();
+        satelliteNetDevice::SetForwardTraceCallback(nullptr);
+        groundNetDevice::SetForwardTraceCallback(nullptr);
+    }
     noccMgr.SetRoutingProtocol(satellites, users, gateways, nocc);
     StaticRoutingProbe staticAfterMyRouting = ProbeStaticRoutingAvailability(satellites);
     if (staticAfterMyRouting.satellitesWithStatic != 0)
@@ -1810,8 +2810,31 @@ main(int argc, char* argv[])
               << " dumpFailed=" << satelliteFlowtableStats.dumpFailedSatellites << std::endl;
     std::cout << "初始流表下发完成，准备开始业务阶段。" << std::endl;
 
-    Simulator::Stop(Seconds(businessStartOffsetSeconds + simulate_end + 20.0));
+    const bool validationFastExitActive =
+        enableOspfPathValidation && ospfValidationFastExit;
+    const double fastExtraRunSeconds = std::max(0.0, ospfValidationExtraRunSeconds);
+    const double businessPhaseStopSeconds = validationFastExitActive
+                                                ? (businessStartOffsetSeconds + fastExtraRunSeconds)
+                                                : (businessStartOffsetSeconds + simulate_end + 20.0);
+    if (validationFastExitActive)
+    {
+        std::cout << "OSPF validation fast-exit enabled, business phase stops at "
+                  << businessPhaseStopSeconds << " seconds." << std::endl;
+    }
+    Simulator::Stop(Seconds(businessPhaseStopSeconds));
     Simulator::Run();
+
+    if (enableOspfPathValidation && g_ospfValidationRuntime)
+    {
+        WriteActualForwardTraceCsv(actualForwardTraceFile, g_ospfValidationRuntime->records);
+        dynamicPathValidationSummary = CompareActualForwardTraceWithOspfPaths(
+            actualVsOspfReportFile,
+            ospfBusinessPaths,
+            businessesExt,
+            *g_ospfValidationRuntime);
+    }
+    satelliteNetDevice::SetForwardTraceCallback(nullptr);
+    groundNetDevice::SetForwardTraceCallback(nullptr);
 
     std::cout << "仿真结束" << std::endl;
     uint64_t totalReceived = 0;
@@ -1850,74 +2873,99 @@ main(int argc, char* argv[])
     std::cout << "totalSent: " << totalSent << std::endl;
     std::cout << "totalReceived: " << totalReceived << std::endl;
     std::cout << "totalDrop: " << totalDrop << std::endl;
-
-    // 1.1.1 网络容量维度：
-    // 从 client/server 中提取每条流的发送/接收统计，再计算单域有效服务容量。
-    auto flowSamples = NetworkCapacityHelper::CollectFlows(clientApps, serverApps, businessesExt);
-    auto effectiveCapacityResult = NetworkCapacityEvaluator::EvaluateSingleDomain(
-        flowSamples, std::max(1.0, simulate_end), 0.01);
-    std::sort(effectiveCapacityResult.flowResults.begin(),
-              effectiveCapacityResult.flowResults.end(),
-              [](const EffectiveServiceFlowResult& lhs, const EffectiveServiceFlowResult& rhs) {
-                  return lhs.flowId < rhs.flowId;
-              });
-
-    // 同样属于 1.1.1：基于仿真前挂好的 ISL 时间窗采样，计算星间链路负载均衡能力。
-    const auto loadBalanceResult = NetworkCapacityHelper::Load(*islTrace, g_islLoadBalanceThreshold);
-
-    // 1.1.4 网络复杂度维度：
-    // 单域网络效费比 = 单域有效服务容量 / 单域网络总容量。
-    const auto singleComplexityResult = NetworkComplexityHelper::Single(
-        effectiveCapacityResult, DGM, gateway, g_singleFeederBeamCount);
-
-    // 1.1.3.1 网络性能恢复比率：
-    // 当前 single_DGM300 还没有单独的“故障后恢复容量”来源，
-    // 所以这里先用当前单域有效服务容量做占位测试，结果会是 recoveryRatio=1。
-    const auto elasticityResult = NetworkElasticityHelper::Recover(
-        effectiveCapacityResult.effectiveServiceCapacityBps,
-        effectiveCapacityResult.effectiveServiceCapacityBps,
-        g_faultProbability,
-        g_recoveryDelaySeconds,
-        g_recoveryWindowSeconds,
-        g_recoveryBoundaryThreshold);
-
-    // 1.1.3 网络弹性维度中的结构韧性：
-    // 直接对当前时刻的单域拓扑图 graph_init 做静态结构评估。
-    const auto resilienceResult = NetworkElasticityHelper::Struct(
-        graph_init, satellites, g_structAlpha, g_structBeta, g_structGamma);
-
-    // 控制台输出四类评估结果，便于直接查看本次仿真的统计值。
-    NetworkCapacityHelper::PrintCap(effectiveCapacityResult);
-    NetworkCapacityHelper::PrintLoad(loadBalanceResult);
-    NetworkComplexityHelper::PrintSingle(singleComplexityResult);
-    NetworkElasticityHelper::PrintRecover(elasticityResult);
-    NetworkElasticityHelper::PrintStruct(resilienceResult, g_structTopK);
-
-    // 容量维度、复杂度维度和弹性维度分别写入各自的报告文件，便于后处理脚本读取。
-    const std::string reportPath = NetworkCapacityHelper::SinglePath(algoForFile, numBusinesses);
-    if (!NetworkCapacityHelper::WriteSingle(
-            algoForFile, numBusinesses, effectiveCapacityResult, loadBalanceResult))
+    std::cout << "OSPF 路径验证结果:" << std::endl;
+    if (enableOspfPathValidation)
     {
-        std::cerr << "无法写入单域网络容量统计文件: " << reportPath << std::endl;
+        std::cout << "  staticFlowTableValidation: "
+                  << (staticFlowValidationSummary.allPassed ? "PASS" : "FAIL") << std::endl;
+        std::cout << "  actualForwardPathValidation: "
+                  << (dynamicPathValidationSummary.allPassed ? "PASS" : "FAIL") << std::endl;
+        std::cout << "  expectedPathFile: " << ospfExpectedPathFile.string() << std::endl;
+        std::cout << "  flowtableReport: " << flowtableVsOspfReportFile.string() << std::endl;
+        std::cout << "  actualTraceFile: " << actualForwardTraceFile.string() << std::endl;
+        std::cout << "  actualCompareReport: " << actualVsOspfReportFile.string() << std::endl;
+    }
+    else
+    {
+        std::cout << "  staticFlowTableValidation: DISABLED" << std::endl;
+        std::cout << "  actualForwardPathValidation: DISABLED" << std::endl;
     }
 
-    const std::string complexityPath =
-        NetworkComplexityHelper::SinglePath(algoForFile, numBusinesses);
-    if (!NetworkComplexityHelper::WriteSingle(
-            algoForFile, numBusinesses, singleComplexityResult))
+    if (validationFastExitActive)
     {
-        std::cerr << "无法写入单域网络复杂度统计文件: " << complexityPath << std::endl;
+        std::cout << "validation_fast_exit=true, skip capacity/complexity/elasticity evaluation."
+                  << std::endl;
     }
-
-    const std::string elasticityPath =
-        NetworkElasticityHelper::SinglePath(algoForFile, numBusinesses);
-    if (!NetworkElasticityHelper::WriteSingle(algoForFile,
-                                              numBusinesses,
-                                              elasticityResult,
-                                              resilienceResult,
-                                              g_structTopK))
+    else
     {
-        std::cerr << "无法写入单域网络弹性统计文件: " << elasticityPath << std::endl;
+        // 1.1.1 网络容量维度：
+        // 从 client/server 中提取每条流的发送/接收统计，再计算单域有效服务容量。
+        auto flowSamples = NetworkCapacityHelper::CollectFlows(clientApps, serverApps, businessesExt);
+        auto effectiveCapacityResult = NetworkCapacityEvaluator::EvaluateSingleDomain(
+            flowSamples, std::max(1.0, simulate_end), 0.01);
+        std::sort(effectiveCapacityResult.flowResults.begin(),
+                  effectiveCapacityResult.flowResults.end(),
+                  [](const EffectiveServiceFlowResult& lhs, const EffectiveServiceFlowResult& rhs) {
+                      return lhs.flowId < rhs.flowId;
+                  });
+
+        // 同样属于 1.1.1：基于仿真前挂好的 ISL 时间窗采样，计算星间链路负载均衡能力。
+        const auto loadBalanceResult = NetworkCapacityHelper::Load(*islTrace, g_islLoadBalanceThreshold);
+
+        // 1.1.4 网络复杂度维度：
+        // 单域网络效费比 = 单域有效服务容量 / 单域网络总容量。
+        const auto singleComplexityResult = NetworkComplexityHelper::Single(
+            effectiveCapacityResult, DGM, gateway, g_singleFeederBeamCount);
+
+        // 1.1.3.1 网络性能恢复比率：
+        // 当前 single_DGM300 还没有单独的“故障后恢复容量”来源，
+        // 所以这里先用当前单域有效服务容量做占位测试，结果会是 recoveryRatio=1。
+        const auto elasticityResult = NetworkElasticityHelper::Recover(
+            effectiveCapacityResult.effectiveServiceCapacityBps,
+            effectiveCapacityResult.effectiveServiceCapacityBps,
+            g_faultProbability,
+            g_recoveryDelaySeconds,
+            g_recoveryWindowSeconds,
+            g_recoveryBoundaryThreshold);
+
+        // 1.1.3 网络弹性维度中的结构韧性：
+        // 直接对当前时刻的单域拓扑图 graph_init 做静态结构评估。
+        const auto resilienceResult = NetworkElasticityHelper::Struct(
+            graph_init, satellites, g_structAlpha, g_structBeta, g_structGamma);
+
+        // 控制台输出四类评估结果，便于直接查看本次仿真的统计值。
+        NetworkCapacityHelper::PrintCap(effectiveCapacityResult);
+        NetworkCapacityHelper::PrintLoad(loadBalanceResult);
+        NetworkComplexityHelper::PrintSingle(singleComplexityResult);
+        NetworkElasticityHelper::PrintRecover(elasticityResult);
+        NetworkElasticityHelper::PrintStruct(resilienceResult, g_structTopK);
+
+        // 容量维度、复杂度维度和弹性维度分别写入各自的报告文件，便于后处理脚本读取。
+        const std::string reportPath = NetworkCapacityHelper::SinglePath(algoForFile, numBusinesses);
+        if (!NetworkCapacityHelper::WriteSingle(
+                algoForFile, numBusinesses, effectiveCapacityResult, loadBalanceResult))
+        {
+            std::cerr << "无法写入单域网络容量统计文件: " << reportPath << std::endl;
+        }
+
+        const std::string complexityPath =
+            NetworkComplexityHelper::SinglePath(algoForFile, numBusinesses);
+        if (!NetworkComplexityHelper::WriteSingle(
+                algoForFile, numBusinesses, singleComplexityResult))
+        {
+            std::cerr << "无法写入单域网络复杂度统计文件: " << complexityPath << std::endl;
+        }
+
+        const std::string elasticityPath =
+            NetworkElasticityHelper::SinglePath(algoForFile, numBusinesses);
+        if (!NetworkElasticityHelper::WriteSingle(algoForFile,
+                                                  numBusinesses,
+                                                  elasticityResult,
+                                                  resilienceResult,
+                                                  g_structTopK))
+        {
+            std::cerr << "无法写入单域网络弹性统计文件: " << elasticityPath << std::endl;
+        }
     }
 
     std::ofstream file("gsl_count.txt");

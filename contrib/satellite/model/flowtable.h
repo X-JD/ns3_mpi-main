@@ -5,6 +5,7 @@
 #include "ns3/ipv4-header.h"
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace ns3 {
 
@@ -42,6 +43,16 @@ struct FlowEntry
 class FlowTable
 {
 public:
+    struct DebugMatchResult
+    {
+        bool matched{false};
+        bool fromOldTable{false};
+        bool matchedByFlowId{false};
+        bool blockedOldSatelliteDownlink{false};
+        uint32_t matchedKey{0};
+        FlowEntry entry;
+    };
+
     FlowTable();
 
     void AddFlowEntry(FlowEntry entry); // 添加流表条目
@@ -49,11 +60,19 @@ public:
     std::pair<int, Ipv4Address> MatchFlowForSatellite(Ipv4Address dstIp, uint32_t flowId);
     void PrintFlowTable();
     void ClearFlowTable();
+    std::vector<std::pair<uint32_t, FlowEntry>> ExportNewFlowEntries() const;
+    std::vector<std::pair<uint32_t, FlowEntry>> ExportOldFlowEntries() const;
+    DebugMatchResult LookupFlowForDebug(Ipv4Address dstIp, uint32_t flowId, bool forSatellite) const;
 
 private:
     const FlowEntry* FindEntryInTable(const std::unordered_map<uint32_t, FlowEntry>& table,
                                       Ipv4Address dstIp,
                                       uint32_t flowId) const;
+    const std::pair<const uint32_t, FlowEntry>*
+    FindEntryWithKeyInTable(const std::unordered_map<uint32_t, FlowEntry>& table,
+                            Ipv4Address dstIp,
+                            uint32_t flowId,
+                            bool* matchedByFlowId) const;
     std::pair<int, Ipv4Address> MatchInTable(const std::unordered_map<uint32_t, FlowEntry>& table,
                                              Ipv4Address dstIp,
                                              uint32_t flowId) const;
