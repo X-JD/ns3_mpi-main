@@ -7,6 +7,8 @@ namespace ns3 {
 void
 OspfApp::UpdateRouting ()
 {
+  ++m_debugUpdateRoutingCallCount;
+
   while (m_routing->GetNRoutes () > m_boundDevices.GetN ())
     {
       m_routing->RemoveRoute (m_boundDevices.GetN ());

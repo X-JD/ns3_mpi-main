@@ -10,6 +10,7 @@
 #include "ns3/ptr.h"
 #include "ns3/socket.h"
 
+#include <atomic>
 #include <list>
 #include <stdint.h>
 #include <utility>
@@ -30,7 +31,17 @@ class flowtable;
 class MyRoutingProtocol : public Ipv4RoutingProtocol
 {
     public:
+    struct OspfIoCounters
+    {
+        uint64_t ospfRouteOutputCalled{0};
+        uint64_t ospfRouteOutputSuccess{0};
+        uint64_t ospfRouteOutputFailed{0};
+        uint64_t ospfRouteInputDelivered{0};
+        uint64_t ospfRouteInputDropped{0};
+    };
+
     static TypeId GetTypeId();  
+    static OspfIoCounters GetOspfIoCounters();
     MyRoutingProtocol();
 
     Ptr<Ipv4Route> RouteOutput(Ptr<Packet> p,
@@ -56,6 +67,12 @@ class MyRoutingProtocol : public Ipv4RoutingProtocol
     
     private:
     Ptr<Ipv4> m_ipv4;
+    static bool IsOspfControlPacket(const Ipv4Header& header);
+    static std::atomic<uint64_t> s_ospfRouteOutputCalled;
+    static std::atomic<uint64_t> s_ospfRouteOutputSuccess;
+    static std::atomic<uint64_t> s_ospfRouteOutputFailed;
+    static std::atomic<uint64_t> s_ospfRouteInputDelivered;
+    static std::atomic<uint64_t> s_ospfRouteInputDropped;
 
 };
 

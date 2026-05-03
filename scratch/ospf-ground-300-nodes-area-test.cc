@@ -177,8 +177,9 @@ main (int argc, char *argv[])
   ospfAppHelper.SetAttribute ("HelloInterval", TimeValue (Seconds (5)));
   ospfAppHelper.SetAttribute ("HelloAddress", Ipv4AddressValue (ospfHelloAddress));
   ospfAppHelper.SetAttribute ("RouterDeadInterval", TimeValue (Seconds (10)));
-  ospfAppHelper.SetAttribute ("LSUInterval", TimeValue (Seconds (2.5)));
-
+  ospfAppHelper.SetAttribute ("LSUInterval", TimeValue (Seconds (1)));
+  ospfAppHelper.SetAttribute ("ShortestPathUpdateDelay", TimeValue (MilliSeconds (0)));
+  
   ApplicationContainer ospfApp = OspfApp::SetAllNodesMetrices(ospfAppHelper, ospf_c, &metrices);
   ospfApp.Start (Seconds (1.0));
   ospfApp.Stop (Seconds (SIM_SECONDS));

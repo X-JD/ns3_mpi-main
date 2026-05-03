@@ -39,12 +39,27 @@
 #include "ns3/router-lsa.h"
 #include "ospf-neighbor.h"
 #include "algorithm"
+#include <cstdint>
 
 namespace ns3 {
 
 class OspfInterface : public Object
 {
 public:
+  struct OspfInterfaceDebugSnapshot
+  {
+    uint32_t interfaceIndex{0};
+    uint32_t areaId{0};
+    bool active{false};
+    uint32_t metric{0};
+    uint32_t neighborCount{0};
+    uint32_t fullNeighborCount{0};
+    uint32_t nonFullNeighborCount{0};
+    uint32_t activeRouterLinkCount{0};
+    uint64_t neighborStateHash{0};
+    uint64_t activeRouterLinkHash{0};
+  };
+
   OspfInterface ();
   OspfInterface (Ipv4Address ipAddress, Ipv4Mask ipMask, uint16_t helloInterval,
                  uint32_t routerDeadInterval, uint32_t area, uint32_t metric, uint32_t mtu);
@@ -93,10 +108,19 @@ public:
 
   void ClearNeighbors ();
 
+  std::vector<RouterLink> GetLiveRouterLinks () const;
+
   //  Vector of <neighbor's routerIds, its own interface ipAddress>
   std::vector<RouterLink> GetActiveRouterLinks ();
 
+  std::vector<RouterLink> GetActiveOrLastFullRouterLinks (bool allowSnapshot,
+                                                           bool* usedSnapshot = nullptr);
+  std::vector<RouterLink> GetLastFullRouterLinks () const;
+  OspfInterfaceDebugSnapshot GetDebugSnapshot () const;
+
 private:
+  std::vector<RouterLink> BuildCurrentMetricLinks (const std::vector<RouterLink>& links) const;
+
   Ipv4Address m_ipAddress;
   Ipv4Address m_gateway;
   Ipv4Mask m_ipMask;
@@ -106,6 +130,7 @@ private:
   uint32_t m_metric;
   uint32_t m_mtu;
   std::vector<Ptr<OspfNeighbor>> m_neighbors;
+  std::vector<RouterLink> m_lastFullRouterLinks;
 
   bool m_isUp = true;
 };

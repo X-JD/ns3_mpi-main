@@ -97,7 +97,7 @@ main (int argc, char *argv[])
   NS_LOG_INFO ("Create channels.");
   PointToPointHelper p2p;
   p2p.SetDeviceAttribute ("DataRate", StringValue ("100Mbps")); //原来为5
-  p2p.SetChannelAttribute ("Delay", StringValue ("2ms"));
+  p2p.SetChannelAttribute ("Delay", StringValue ("10ms"));
   
   // 辅助函数：获取网格中节点的索引
   // (row, col) -> index
@@ -113,7 +113,7 @@ main (int argc, char *argv[])
   // 连接OSPF层
   // 水平环形连接
   //RID_WIDTH=15 ，GRID_HEIGHT=20，15*20=300，上下左右全连接
-  for (uint32_t row = 0; row < GRID_HEIGHT; row++)
+  for (uint32_t row = 0; row < 1; row++)
   {
     for (uint32_t col = 0; col < GRID_WIDTH; col++)
     {
@@ -166,10 +166,10 @@ main (int argc, char *argv[])
   // 为OSPF层配置默认路由
   NS_LOG_INFO ("Configuring OSPF routes.");
   OspfAppHelper ospfAppHelper;
-  ospfAppHelper.SetAttribute ("HelloInterval", TimeValue (Seconds (10)));
-  ospfAppHelper.SetAttribute ("HelloAddress", Ipv4AddressValue (ospfHelloAddress)); //Ipv4Address ospfHelloAddress ("224.0.0.5");
-  ospfAppHelper.SetAttribute ("RouterDeadInterval", TimeValue (Seconds (30)));
-  ospfAppHelper.SetAttribute ("LSUInterval", TimeValue (Seconds (5)));
+  ospfAppHelper.SetAttribute ("HelloInterval", TimeValue (Seconds (5)));
+  ospfAppHelper.SetAttribute ("HelloAddress", Ipv4AddressValue (ospfHelloAddress));
+  ospfAppHelper.SetAttribute ("RouterDeadInterval", TimeValue (Seconds (10)));
+  ospfAppHelper.SetAttribute ("LSUInterval", TimeValue (Seconds (1)));
   ospfAppHelper.SetAttribute ("ShortestPathUpdateDelay", TimeValue (MilliSeconds (0)));
 
   ApplicationContainer ospfApp = OspfApp::SetAllNodesMetrices(ospfAppHelper, ospf_c, &metrices);

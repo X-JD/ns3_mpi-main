@@ -49,10 +49,21 @@
 #include <memory>
 #include <map>
 #include <set>
+#include <cstdint>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#ifndef NS3_OSPF_ENABLE_INTERNAL_PROBE
+#define NS3_OSPF_ENABLE_INTERNAL_PROBE 0
+#endif
+
+#if NS3_OSPF_ENABLE_INTERNAL_PROBE
+#define NS3_OSPF_DEBUG_HASH_FIELD(name) uint64_t name{0};
+#else
+#define NS3_OSPF_DEBUG_HASH_FIELD(name) uint64_t name{0};
+#endif
 
 namespace ns3 {
 class OspfAppIo;
@@ -585,6 +596,123 @@ public:
    */
   void ResetLsaThrottleStats ();
 
+  struct OspfDebugSnapshot
+  {
+    uint32_t nodeId{0};
+    uint32_t routerId{0};
+
+    uint32_t localLsaLinkCount{0};
+    uint32_t routerLsaLinkCount{0};
+    uint32_t routerLsaType1LinkCount{0};
+    uint32_t routerLsaTypeOtherLinkCount{0};
+    uint32_t routerLsaType1ResolvableLinkCount{0};
+    uint32_t routerLsaType1UnresolvedLinkCount{0};
+    uint32_t routerLsaSkippedByAreaCount{0};
+    uint32_t interfaceCount{0};
+    uint32_t activeInterfaceCount{0};
+    uint32_t neighborCount{0};
+    uint32_t fullNeighborCount{0};
+    uint32_t nonFullNeighborCount{0};
+    uint32_t routerLinksFromLiveNeighborsCount{0};
+    uint32_t routerLinksFromSnapshotCount{0};
+
+    // Hash fields always available for live metric probe
+    uint64_t localMetricHash{0};
+    uint64_t routerLsaType1MetricHash{0};
+    uint64_t lsdbHash{0};
+    uint64_t l1DistanceMetricHash{0};
+    uint64_t routingHash{0};
+
+#if NS3_OSPF_ENABLE_INTERNAL_PROBE
+    uint32_t localMetricNeighborCount{0};
+    uint32_t lsdbRouterCount{0};
+    uint32_t exportedRouteCount{0};
+    uint32_t l1SpfNodeCount{0};
+    uint32_t l2SpfNodeCount{0};
+    uint32_t routingEntryCount{0};
+    uint32_t interfacesUsingSnapshotFallbackCount{0};
+    uint32_t usedSnapshotRouterLinksCount{0};
+    uint32_t usedLiveRouterLinksCount{0};
+
+    uint64_t localLsaHash{0};
+    uint64_t exportedRouteHash{0};
+    uint64_t l1SpfHash{0};
+    uint64_t l1DistanceHash{0};
+    uint64_t l1NextHopOnlyHash{0};
+    uint64_t l2SpfHash{0};
+    uint64_t routerLsaType1LinkHash{0};
+    uint64_t spfCandidateEdgeHash{0};
+    uint64_t spfCandidateEdgeMetricHash{0};
+    uint64_t neighborStateHash{0};
+    uint64_t liveRouterLinksHash{0};
+    uint64_t snapshotRouterLinksHash{0};
+
+    uint32_t l1DistanceCount{0};
+    uint32_t l1DistanceMetricSum{0};
+    uint32_t l1DistanceMetricMin{0};
+    uint32_t l1DistanceMetricMax{0};
+    uint32_t spfCandidateEdgeMetricSum{0};
+    uint32_t spfCandidateEdgeMetricMin{0};
+    uint32_t spfCandidateEdgeMetricMax{0};
+
+    uint64_t routingMetricSum{0};
+    uint32_t routingMetricMin{0};
+    uint32_t routingMetricMax{0};
+
+    uint32_t updateRoutingCallCount{0};
+    uint32_t updateL1SpfCallCount{0};
+    uint32_t updateL2SpfCallCount{0};
+    uint32_t lastL1SpfConsideredLinks{0};
+    uint32_t lastL1SpfUsedLinks{0};
+    uint32_t lastL1SpfSkippedNonType1{0};
+    uint32_t lastL1SpfSkippedUnresolvedLinkId{0};
+    uint32_t lastL1SpfSkippedAreaMismatch{0};
+    uint32_t lastL1SpfSkippedOther{0};
+#endif
+  };
+
+  /**
+   * \brief Export a lightweight internal OSPF state snapshot for diagnostics.
+   *
+   * This method is read-only and does not recompute LSAs, SPF state, or routes.
+   */
+  OspfDebugSnapshot GetDebugSnapshot () const;
+
+  /**
+   * \brief Append detailed routing/SPF diagnostic state to a file.
+   *
+   * This method is read-only and intended for small-node probe dumps.
+   */
+  bool DumpRoutingDebug (const std::filesystem::path& path, const std::string& tag) const;
+
+  /**
+   * \brief Append Router-LSA link and L1-SPF candidate-edge diagnostics to a file.
+   *
+   * This method is read-only and intended for small-node probe dumps.
+   */
+  bool DumpRouterLsaLinkDebug (const std::string& path,
+                               const std::string& tag,
+                               uint32_t maxLsdbRouters = 20) const;
+  bool DumpNeighborDebug (const std::string& path, const std::string& tag) const;
+
+  /**
+   * \brief Explicitly refresh control-plane state after dynamic metric changes.
+   *
+   * This recomputes local LSAs, reruns SPF, and refreshes the Ipv4StaticRouting
+   * table used by ExportRoutes(). It does not touch any external data-plane flow
+   * tables.
+   */
+  bool RefreshRoutesAfterMetricChange (bool allowNeighborSnapshotFallback = false);
+
+  /**
+   * \brief Force a synchronous control-plane route rebuild after metric changes.
+   *
+   * This cancels pending SPF update events, recomputes local LSAs, recomputes SPF
+   * results, and rebuilds the routing table used by ExportRoutes(). It does not
+   * touch external data-plane flow tables.
+   */
+  bool ForceRebuildRoutesAfterMetricChange (bool allowNeighborSnapshotFallback = false);
+
   
   /**
    * \brief Handle Lower Layer Down (LLDown) event - indication from lower protocols
@@ -843,6 +971,12 @@ private:
    * \return Router-LSA for this router
    */
   Ptr<RouterLsa> GetRouterLsa ();
+  Ptr<RouterLsa> GetRouterLsa (bool allowLastFullNeighborSnapshot,
+                               uint32_t* usedLiveRouterLinksCount = nullptr,
+                               uint32_t* usedSnapshotRouterLinksCount = nullptr,
+                               uint32_t* interfacesUsingSnapshotCount = nullptr,
+                               uint64_t* liveRouterLinksHash = nullptr,
+                               uint64_t* snapshotRouterLinksHash = nullptr);
   /**
    * \brief Generate local Area-LSA based on L2 adjacencies (Full)
    * \return Router-LSA for this router
@@ -863,6 +997,7 @@ private:
    * \brief Recompute local Router-LSA, increment its Sequence Number, and inject to Router LSDB
    */
   void RecomputeRouterLsa ();
+  void RecomputeRouterLsaWithNeighborSnapshotFallback (bool allowLastFullNeighborSnapshot);
   /**
    * \brief Throttled version of RecomputeRouterLsa that respects MinLsInterval
    */
@@ -1113,6 +1248,26 @@ private:
   std::unordered_map<uint32_t, std::vector<uint32_t>> m_l1Addresses; //!< Addresses for L1 routers
   Time m_shortestPathUpdateDelay; // !< Shortest path before shortest path calculation
   std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> m_externalRoutes;
+  uint32_t m_debugUpdateRoutingCallCount{0};
+  uint32_t m_debugUpdateL1SpfCallCount{0};
+  uint32_t m_debugUpdateL2SpfCallCount{0};
+  uint32_t m_debugLastL1SpfConsideredLinks{0};
+  uint32_t m_debugLastL1SpfUsedLinks{0};
+  uint32_t m_debugLastL1SpfSkippedNonType1{0};
+  uint32_t m_debugLastL1SpfSkippedUnresolvedLinkId{0};
+  uint32_t m_debugLastL1SpfSkippedAreaMismatch{0};
+  uint32_t m_debugLastL1SpfSkippedOther{0};
+  uint32_t m_debugLastUsedSnapshotRouterLinksCount{0};
+  uint32_t m_debugLastUsedLiveRouterLinksCount{0};
+  uint32_t m_debugLastInterfacesUsingSnapshotFallbackCount{0};
+  uint32_t m_debugLastRouterLinksFromLiveNeighborsCount{0};
+  uint32_t m_debugLastRouterLinksFromSnapshotCount{0};
+  uint64_t m_debugLastLiveRouterLinksHash{0};
+  uint64_t m_debugLastSnapshotRouterLinksHash{0};
+  std::map<uint32_t, uint32_t> m_debugLastL1Distance;
+  std::map<uint32_t, uint32_t> m_debugLastL1Parent;
+  std::map<uint32_t, uint32_t> m_debugLastL1NextHop;
+  std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> m_debugLastSpfCandidateEdges;
 
   // Area
   std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>>
