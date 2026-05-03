@@ -40,6 +40,22 @@ namespace ns3 {
 
 NS_LOG_COMPONENT_DEFINE ("OspfInterface");
 
+namespace
+{
+void
+Fnv1aMix (uint64_t& hash, uint64_t value)
+{
+  hash ^= value;
+  hash *= 1099511628211ULL;
+}
+
+uint64_t
+Fnv1aSeed ()
+{
+  return 1469598103934665603ULL;
+}
+} // namespace
+
 OspfInterface::OspfInterface ()
 {
   m_ipAddress = Ipv4Address::GetAny ();
@@ -245,33 +261,125 @@ OspfInterface::ClearNeighbors ()
   m_neighbors.clear ();
 }
 
+std::vector<RouterLink>
+OspfInterface::BuildCurrentMetricLinks (const std::vector<RouterLink>& links) const
+{
+  std::vector<RouterLink> rewritten = links;
+  for (auto& link : rewritten)
+    {
+      link.m_metric = static_cast<uint16_t> (m_metric);
+    }
+  return rewritten;
+}
+
+std::vector<RouterLink>
+OspfInterface::GetLiveRouterLinks () const
+{
+  std::vector<RouterLink> links;
+  for (const auto& n : m_neighbors)
+    {
+      if (n == nullptr)
+        {
+          continue;
+        }
+      if (n->GetState () != OspfNeighbor::Full)
+        {
+          continue;
+        }
+      if (n->GetArea () == m_area)
+        {
+          links.emplace_back (RouterLink (n->GetRouterId ().Get (),
+                                          m_ipAddress.Get (),
+                                          1,
+                                          static_cast<uint16_t> (m_metric)));
+        }
+      else
+        {
+          links.emplace_back (RouterLink (n->GetArea (),
+                                          m_ipAddress.Get (),
+                                          5,
+                                          static_cast<uint16_t> (m_metric)));
+        }
+    }
+  return links;
+}
+
 // Get a list of <neighbor's router ID, router's IP address, neighbor's areaId>
 std::vector<RouterLink>
 OspfInterface::GetActiveRouterLinks ()
 {
-  std::vector<RouterLink> links;
-  auto neighbors = GetNeighbors ();
-  // NS_LOG_INFO("# neighbors: " << neighbors.size());
-  for (auto n : neighbors)
+  std::vector<RouterLink> links = GetLiveRouterLinks ();
+  if (!links.empty ())
     {
-      // Only aggregate neighbors that is at least in ExStart
-      // NS_LOG_INFO("  (" << n->GetRouterId().Get() << ", " << m_ipAddress.Get() << ")");
-      if (n->GetState () == OspfNeighbor::Full)
-        {
-          if (n->GetArea () == m_area)
-            {
-              // Type 1 link
-              links.emplace_back (
-                  RouterLink (n->GetRouterId ().Get (), m_ipAddress.Get (), 1, m_metric));
-            }
-          else
-            {
-              // Type 5 link (Inter-Area)
-              links.emplace_back (RouterLink (n->GetArea (), m_ipAddress.Get (), 5, m_metric));
-            }
-        }
+      m_lastFullRouterLinks = links;
     }
   return links;
+}
+
+std::vector<RouterLink>
+OspfInterface::GetActiveOrLastFullRouterLinks (bool allowSnapshot, bool* usedSnapshot)
+{
+  (void)allowSnapshot;
+  if (usedSnapshot != nullptr)
+    {
+      *usedSnapshot = false;
+    }
+  return GetActiveRouterLinks ();
+}
+
+std::vector<RouterLink>
+OspfInterface::GetLastFullRouterLinks () const
+{
+  return {};
+}
+
+OspfInterface::OspfInterfaceDebugSnapshot
+OspfInterface::GetDebugSnapshot () const
+{
+  OspfInterfaceDebugSnapshot snapshot;
+  snapshot.areaId = m_area;
+  snapshot.active = m_isUp;
+  snapshot.metric = m_metric;
+
+  uint64_t neighborStateHash = Fnv1aSeed ();
+  for (const auto& neighbor : m_neighbors)
+    {
+      if (neighbor == nullptr)
+        {
+          continue;
+        }
+      ++snapshot.neighborCount;
+      if (neighbor->GetState () == OspfNeighbor::Full)
+        {
+          ++snapshot.fullNeighborCount;
+        }
+      else
+        {
+          ++snapshot.nonFullNeighborCount;
+        }
+      Fnv1aMix (neighborStateHash, neighbor->GetRouterId ().Get ());
+      Fnv1aMix (neighborStateHash, neighbor->GetIpAddress ().Get ());
+      Fnv1aMix (neighborStateHash, neighbor->GetArea ());
+      Fnv1aMix (neighborStateHash, static_cast<uint32_t> (neighbor->GetState ()));
+      Fnv1aMix (neighborStateHash, m_area);
+      Fnv1aMix (neighborStateHash, m_metric);
+    }
+  snapshot.neighborStateHash = neighborStateHash;
+
+  const std::vector<RouterLink> links = GetLiveRouterLinks ();
+  snapshot.activeRouterLinkCount = links.size ();
+  uint64_t linkHash = Fnv1aSeed ();
+  for (const auto& link : links)
+    {
+      Fnv1aMix (linkHash, link.m_linkId);
+      Fnv1aMix (linkHash, link.m_linkData);
+      Fnv1aMix (linkHash, link.m_type);
+      Fnv1aMix (linkHash, link.m_metric);
+      Fnv1aMix (linkHash, m_area);
+      Fnv1aMix (linkHash, m_metric);
+    }
+  snapshot.activeRouterLinkHash = linkHash;
+  return snapshot;
 }
 
 } // namespace ns3

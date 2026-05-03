@@ -12,6 +12,7 @@
 #include "ns3/simulator.h"
 
 #include <iomanip>
+#include <limits>
 
 using std::make_pair;
 
@@ -20,6 +21,13 @@ namespace ns3
     
 NS_LOG_COMPONENT_DEFINE("MyRoutingProtocol");
 NS_OBJECT_ENSURE_REGISTERED(MyRoutingProtocol);
+
+std::atomic<uint64_t> MyRoutingProtocol::s_ospfRouteOutputCalled{0};
+std::atomic<uint64_t> MyRoutingProtocol::s_ospfRouteOutputSuccess{0};
+std::atomic<uint64_t> MyRoutingProtocol::s_ospfRouteOutputFailed{0};
+std::atomic<uint64_t> MyRoutingProtocol::s_ospfRouteInputDelivered{0};
+std::atomic<uint64_t> MyRoutingProtocol::s_ospfRouteInputDropped{0};
+
 TypeId MyRoutingProtocol::GetTypeId()
 {
     static TypeId tid = TypeId("ns3::MyRoutingProtocol")
@@ -27,6 +35,26 @@ TypeId MyRoutingProtocol::GetTypeId()
                             .SetGroupName("satellite")
                             .AddConstructor<MyRoutingProtocol>();
     return tid;
+}
+
+MyRoutingProtocol::OspfIoCounters
+MyRoutingProtocol::GetOspfIoCounters()
+{
+    OspfIoCounters counters;
+    counters.ospfRouteOutputCalled = s_ospfRouteOutputCalled.load();
+    counters.ospfRouteOutputSuccess = s_ospfRouteOutputSuccess.load();
+    counters.ospfRouteOutputFailed = s_ospfRouteOutputFailed.load();
+    counters.ospfRouteInputDelivered = s_ospfRouteInputDelivered.load();
+    counters.ospfRouteInputDropped = s_ospfRouteInputDropped.load();
+    return counters;
+}
+
+bool
+MyRoutingProtocol::IsOspfControlPacket(const Ipv4Header& header)
+{
+    const Ipv4Address destination = header.GetDestination();
+    return header.GetProtocol() == 89 || destination.IsMulticast() ||
+           destination == Ipv4Address("224.0.0.5") || destination == Ipv4Address("224.0.0.6");
 }
 
 MyRoutingProtocol::MyRoutingProtocol()
@@ -40,6 +68,84 @@ MyRoutingProtocol::RouteOutput(Ptr<Packet> p, const Ipv4Header& header, Ptr<NetD
                                Socket::SocketErrno& sockerr)
 {
     NS_LOG_FUNCTION(this << header << oif);
+    sockerr = Socket::ERROR_NOTERROR;
+
+    if (IsOspfControlPacket(header))
+    {
+        s_ospfRouteOutputCalled.fetch_add(1);
+        Ptr<Node> node = m_ipv4 ? m_ipv4->GetObject<Node>() : nullptr;
+        const uint32_t nodeId = node ? node->GetId() : std::numeric_limits<uint32_t>::max();
+
+        Ptr<Ipv4Route> route = Create<Ipv4Route>();
+        route->SetDestination(header.GetDestination());
+        route->SetGateway(header.GetDestination());
+        route->SetSource(Ipv4Address::GetAny());
+
+        Ptr<NetDevice> outDev = oif;
+        if (!outDev)
+        {
+            int32_t ifIndexFromSrc = -1;
+            if (header.GetSource() != Ipv4Address::GetAny())
+            {
+                ifIndexFromSrc = m_ipv4->GetInterfaceForAddress(header.GetSource());
+            }
+            if (ifIndexFromSrc >= 0)
+            {
+                outDev = m_ipv4->GetNetDevice(static_cast<uint32_t>(ifIndexFromSrc));
+            }
+        }
+        if (!outDev)
+        {
+            NS_LOG_WARN("MyRoutingProtocol::RouteOutput OSPF control packet missing oif/src binding: nodeId="
+                        << nodeId << " src=" << header.GetSource() << " dst=" << header.GetDestination()
+                        << " proto=" << uint32_t(header.GetProtocol()));
+            s_ospfRouteOutputFailed.fetch_add(1);
+            sockerr = Socket::ERROR_NOROUTETOHOST;
+            return nullptr;
+        }
+
+        const int32_t ifIndex = m_ipv4->GetInterfaceForDevice(outDev);
+        if (ifIndex < 0 || m_ipv4->GetNAddresses(static_cast<uint32_t>(ifIndex)) == 0)
+        {
+            NS_LOG_WARN("MyRoutingProtocol::RouteOutput OSPF control packet cannot resolve interface/source: nodeId="
+                        << nodeId << " src=" << header.GetSource() << " dst=" << header.GetDestination()
+                        << " proto=" << uint32_t(header.GetProtocol()) << " oif=" << oif
+                        << " outDev=" << outDev);
+            s_ospfRouteOutputFailed.fetch_add(1);
+            sockerr = Socket::ERROR_NOROUTETOHOST;
+            return nullptr;
+        }
+
+        Ipv4Address source = m_ipv4->GetAddress(static_cast<uint32_t>(ifIndex), 0).GetLocal();
+        // Keep OSPF control packets sourced from the selected output interface.
+        // This avoids emitting Hello/LSU on one interface with another interface's source IP.
+        if (header.GetSource() != Ipv4Address::GetAny())
+        {
+            const int32_t srcIf = m_ipv4->GetInterfaceForAddress(header.GetSource());
+            if (srcIf == ifIndex)
+            {
+                source = header.GetSource();
+            }
+            else if (!oif && srcIf >= 0)
+            {
+                // No explicit output device was provided, so follow the source-address binding.
+                source = header.GetSource();
+            }
+            else if (oif && srcIf >= 0 && srcIf != ifIndex)
+            {
+                NS_LOG_WARN("MyRoutingProtocol::RouteOutput adjusted OSPF source to match oif: nodeId="
+                            << nodeId << " src=" << header.GetSource()
+                            << " dst=" << header.GetDestination()
+                            << " proto=" << uint32_t(header.GetProtocol())
+                            << " oifIfIndex=" << ifIndex << " srcIfIndex=" << srcIf);
+            }
+        }
+        route->SetOutputDevice(outDev);
+        route->SetSource(source);
+        s_ospfRouteOutputSuccess.fetch_add(1);
+        return route;
+    }
+
     // Ipv4Address destination = header.GetDestination();
     // std::cout << "MyRoutingProtocol::RouteOutput" << std::endl;
     Ptr<Ipv4Route> rtentry = nullptr;
@@ -92,24 +198,64 @@ MyRoutingProtocol::RouteInput(Ptr<const Packet> p,
     // Check if input device supports IP
     NS_ASSERT(m_ipv4->GetInterfaceForDevice(idev) >= 0);//GetInterfaceForDevice()函数，如果设备支持IP，则返回设备对应的接口索引，否则返回-1。
     uint32_t iif = m_ipv4->GetInterfaceForDevice(idev);//获取设备对应的接口索引
+    const Ipv4Address destination = ipHeader.GetDestination();
+    const bool isOspfControlPacket = (ipHeader.GetProtocol() == 89);
+    const bool isOspfMulticastAddress =
+        (destination == Ipv4Address("224.0.0.5") || destination == Ipv4Address("224.0.0.6"));
+    // Keep OSPF control packets on the local stack path so Hello/LSU are not disrupted
+    // by data-plane flowtable routing decisions.
+    const bool shouldForceLocalDeliver =
+        isOspfControlPacket || isOspfMulticastAddress || destination.IsMulticast();
+
     // std::cout << ipHeader.GetDestination() << std::endl;
     // std::cout << m_ipv4->GetAddress(iif, 0).GetLocal() << std::endl;
-    if (m_ipv4->IsDestinationAddress(ipHeader.GetDestination(), iif))//IsDestinationAddress()函数用于判断目标地址是否在本地网络中。
+    if (m_ipv4->IsDestinationAddress(destination, iif))//IsDestinationAddress()函数用于判断目标地址是否在本地网络中。
     {
         if (!lcb.IsNull())
         {
-            NS_LOG_LOGIC("Local delivery to " << ipHeader.GetDestination());
+            NS_LOG_LOGIC("Local delivery to " << destination);
             // std::cout << ipHeader.GetDestination() << std::endl;
             lcb(p, ipHeader, iif);
+            if (isOspfControlPacket)
+            {
+                s_ospfRouteInputDelivered.fetch_add(1);
+            }
             return true;
         }
         else
         {
+            if (isOspfControlPacket)
+            {
+                s_ospfRouteInputDropped.fetch_add(1);
+            }
             return false;
         }
-    }  
-    else  
-        return true;//如果目标地址不在本地网络中，则返回true，表示需要继续路由。
+    }
+    if (shouldForceLocalDeliver && !lcb.IsNull())
+    {
+        NS_LOG_LOGIC("Force local delivery for control/multicast packet to " << destination
+                                                                              << " proto="
+                                                                              << uint32_t(ipHeader.GetProtocol()));
+        lcb(p, ipHeader, iif);
+        if (isOspfControlPacket)
+        {
+            s_ospfRouteInputDelivered.fetch_add(1);
+        }
+        return true;
+    }
+
+    if (isOspfControlPacket || destination.IsMulticast())
+    {
+        if (isOspfControlPacket)
+        {
+            s_ospfRouteInputDropped.fetch_add(1);
+        }
+        NS_LOG_WARN("MyRoutingProtocol intercepted packet without local delivery: src="
+                    << ipHeader.GetSource() << " dst=" << destination
+                    << " proto=" << uint32_t(ipHeader.GetProtocol())
+                    << " iif=" << iif);
+    }
+    return true;//如果目标地址不在本地网络中，则返回true，表示需要继续路由。
 }
 
 void

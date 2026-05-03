@@ -3,6 +3,21 @@
 #include "ospf-app-private.h"
 
 namespace ns3 {
+namespace
+{
+void
+Fnv1aMixLocal (uint64_t& hash, uint64_t value)
+{
+  hash ^= value;
+  hash *= 1099511628211ULL;
+}
+
+uint64_t
+Fnv1aSeedLocal ()
+{
+  return 1469598103934665603ULL;
+}
+} // namespace
 // 获取L1摘要LSA（Level 1 Summary Link State Advertisement）的方法
 Ptr<L1SummaryLsa>
 OspfApp::GetL1SummaryLsa ()
@@ -30,19 +45,82 @@ OspfApp::GetL1SummaryLsa ()
 Ptr<RouterLsa>
 OspfApp::GetRouterLsa ()
 {
+  return GetRouterLsa (false, nullptr, nullptr, nullptr, nullptr, nullptr);
+}
+
+Ptr<RouterLsa>
+OspfApp::GetRouterLsa (bool allowLastFullNeighborSnapshot,
+                       uint32_t* usedLiveRouterLinksCount,
+                       uint32_t* usedSnapshotRouterLinksCount,
+                       uint32_t* interfacesUsingSnapshotCount,
+                       uint64_t* liveRouterLinksHash,
+                       uint64_t* snapshotRouterLinksHash)
+{
+  (void)allowLastFullNeighborSnapshot;
   // 创建一个向量来存储所有的路由器链路信息
   std::vector<RouterLink> allLinks;
+  uint32_t liveCount = 0;
+  uint32_t snapshotCount = 0;
+  uint32_t snapshotIfaceCount = 0;
+  uint64_t liveHash = Fnv1aSeedLocal ();
+  uint64_t snapshotHash = Fnv1aSeedLocal ();
   // 遍历所有OSPF接口（从索引1开始，因为通常索引0保留）
   for (uint32_t i = 1; i < m_ospfInterfaces.size (); i++)
     {
-      // 从当前接口获取活跃的路由器链路信息
-      std::vector<RouterLink> links = m_ospfInterfaces[i]->GetActiveRouterLinks ();
+      Ptr<OspfInterface> ospfIf = m_ospfInterfaces[i];
+      if (ospfIf == nullptr)
+        {
+          continue;
+        }
+      bool usedSnapshot = false;
+      std::vector<RouterLink> links =
+          ospfIf->GetActiveOrLastFullRouterLinks (false, &usedSnapshot);
+      if (usedSnapshot)
+        {
+          ++snapshotIfaceCount;
+        }
       // 将当前接口的所有链路信息添加到总链路集合中
       for (auto l : links)
         {
+          if (usedSnapshot)
+            {
+              ++snapshotCount;
+              Fnv1aMixLocal (snapshotHash, l.m_linkId);
+              Fnv1aMixLocal (snapshotHash, l.m_linkData);
+              Fnv1aMixLocal (snapshotHash, l.m_type);
+              Fnv1aMixLocal (snapshotHash, l.m_metric);
+            }
+          else
+            {
+              ++liveCount;
+              Fnv1aMixLocal (liveHash, l.m_linkId);
+              Fnv1aMixLocal (liveHash, l.m_linkData);
+              Fnv1aMixLocal (liveHash, l.m_type);
+              Fnv1aMixLocal (liveHash, l.m_metric);
+            }
           // 在向量末尾就地构造链路对象，避免不必要的拷贝
           allLinks.emplace_back (l);
         }
+    }
+  if (usedLiveRouterLinksCount != nullptr)
+    {
+      *usedLiveRouterLinksCount = liveCount;
+    }
+  if (usedSnapshotRouterLinksCount != nullptr)
+    {
+      *usedSnapshotRouterLinksCount = snapshotCount;
+    }
+  if (interfacesUsingSnapshotCount != nullptr)
+    {
+      *interfacesUsingSnapshotCount = snapshotIfaceCount;
+    }
+  if (liveRouterLinksHash != nullptr)
+    {
+      *liveRouterLinksHash = liveHash;
+    }
+  if (snapshotRouterLinksHash != nullptr)
+    {
+      *snapshotRouterLinksHash = snapshotHash;
     }
   // 记录日志，显示创建的路由器LSA中包含的活跃链路数量
   NS_LOG_INFO ("Router-LSA Created with " << allLinks.size () << " active links");
@@ -78,6 +156,13 @@ OspfApp::GetAreaLsa ()
 void
 OspfApp::RecomputeRouterLsa ()
 {
+  RecomputeRouterLsaWithNeighborSnapshotFallback (false);
+}
+
+void
+OspfApp::RecomputeRouterLsaWithNeighborSnapshotFallback (bool allowLastFullNeighborSnapshot)
+{
+  (void)allowLastFullNeighborSnapshot;
   // NS_LOG_FUNCTION宏用于记录函数调用信息，便于调试
   NS_LOG_FUNCTION (this);
 
@@ -100,8 +185,26 @@ OspfApp::RecomputeRouterLsa ()
   // 递增LSA序列号，用于标识LSA的新旧版本
   m_seqNumbers[lsaKey]++;
 
+  uint32_t usedLiveRouterLinksCount = 0;
+  uint32_t usedSnapshotRouterLinksCount = 0;
+  uint32_t interfacesUsingSnapshotCount = 0;
+  uint64_t liveRouterLinksHash = Fnv1aSeedLocal ();
+  uint64_t snapshotRouterLinksHash = Fnv1aSeedLocal ();
   // 获取新的路由器LSA
-  Ptr<RouterLsa> routerLsa = GetRouterLsa ();
+  Ptr<RouterLsa> routerLsa =
+      GetRouterLsa (false,
+                    &usedLiveRouterLinksCount,
+                    &usedSnapshotRouterLinksCount,
+                    &interfacesUsingSnapshotCount,
+                    &liveRouterLinksHash,
+                    &snapshotRouterLinksHash);
+  m_debugLastUsedLiveRouterLinksCount = usedLiveRouterLinksCount;
+  m_debugLastUsedSnapshotRouterLinksCount = usedSnapshotRouterLinksCount;
+  m_debugLastInterfacesUsingSnapshotFallbackCount = interfacesUsingSnapshotCount;
+  m_debugLastRouterLinksFromLiveNeighborsCount = usedLiveRouterLinksCount;
+  m_debugLastRouterLinksFromSnapshotCount = usedSnapshotRouterLinksCount;
+  m_debugLastLiveRouterLinksHash = liveRouterLinksHash;
+  m_debugLastSnapshotRouterLinksHash = snapshotRouterLinksHash;
 
   // 创建LSA头部，使用之前构建的键值
   LsaHeader lsaHeader (lsaKey);

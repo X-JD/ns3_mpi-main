@@ -47,6 +47,244 @@ LookupAdjMetric (const OspfApp::MetricsAdjList* metrics, uint32_t nodeId, uint32
     }
   return 0; // 如果未找到对应邻居，返回默认度量值0
 }
+
+void
+Fnv1aMix (uint64_t& hash, uint64_t value)
+{
+  hash ^= value;
+  hash *= 1099511628211ULL;
+}
+
+uint64_t
+Fnv1aSeed ()
+{
+  return 1469598103934665603ULL;
+}
+
+void
+HashRouterLsaLinks (uint64_t& hash, Ptr<RouterLsa> routerLsa)
+{
+  if (routerLsa == nullptr)
+    {
+      return;
+    }
+
+  std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> links;
+  links.reserve (routerLsa->GetNLink ());
+  for (uint32_t i = 0; i < routerLsa->GetNLink (); ++i)
+    {
+      const auto link = routerLsa->GetLink (i);
+      links.emplace_back (link.m_linkId,
+                          link.m_linkData,
+                          static_cast<uint32_t> (link.m_type),
+                          static_cast<uint32_t> (link.m_metric));
+    }
+  std::sort (links.begin (), links.end ());
+
+  for (const auto& [linkId, linkData, type, metric] : links)
+    {
+      Fnv1aMix (hash, linkId);
+      Fnv1aMix (hash, linkData);
+      Fnv1aMix (hash, type);
+      Fnv1aMix (hash, metric);
+    }
+}
+
+uint64_t
+HashL1NextHops (const std::unordered_map<uint32_t, NextHop>& nextHops)
+{
+  uint64_t hash = Fnv1aSeed ();
+  std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> entries;
+  entries.reserve (nextHops.size ());
+  for (const auto& [routerId, nextHop] : nextHops)
+    {
+      entries.emplace_back (routerId, nextHop.ifIndex, nextHop.ipAddress.Get (), nextHop.metric);
+    }
+  std::sort (entries.begin (), entries.end ());
+  for (const auto& [routerId, ifIndex, ipAddress, metric] : entries)
+    {
+      Fnv1aMix (hash, routerId);
+      Fnv1aMix (hash, ifIndex);
+      Fnv1aMix (hash, ipAddress);
+      Fnv1aMix (hash, metric);
+    }
+  return hash;
+}
+
+uint64_t
+HashL2NextHops (const std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>>& nextHops)
+{
+  uint64_t hash = Fnv1aSeed ();
+  std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> entries;
+  entries.reserve (nextHops.size ());
+  for (const auto& [areaId, nextHop] : nextHops)
+    {
+      entries.emplace_back (areaId, nextHop.first, nextHop.second);
+    }
+  std::sort (entries.begin (), entries.end ());
+  for (const auto& [areaId, firstHopArea, metric] : entries)
+    {
+      Fnv1aMix (hash, areaId);
+      Fnv1aMix (hash, firstHopArea);
+      Fnv1aMix (hash, metric);
+    }
+  return hash;
+}
+
+uint64_t
+HashRoutingTable (Ptr<Ipv4StaticRouting> routing,
+                  uint64_t* metricSum,
+                  uint32_t* metricMin,
+                  uint32_t* metricMax)
+{
+  uint64_t hash = Fnv1aSeed ();
+  if (metricSum != nullptr)
+    {
+      *metricSum = 0;
+    }
+  if (metricMin != nullptr)
+    {
+      *metricMin = 0;
+    }
+  if (metricMax != nullptr)
+    {
+      *metricMax = 0;
+    }
+  if (routing == nullptr)
+    {
+      return hash;
+    }
+
+  std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool>> routes;
+  routes.reserve (routing->GetNRoutes ());
+  uint64_t sum = 0;
+  uint32_t minMetric = std::numeric_limits<uint32_t>::max ();
+  uint32_t maxMetric = 0;
+  for (uint32_t i = 0; i < routing->GetNRoutes (); ++i)
+    {
+      const auto route = routing->GetRoute (i);
+      const bool isHost = route.IsHost ();
+      const bool isGateway = route.IsGateway ();
+      const uint32_t dest = isHost ? route.GetDest ().Get () : route.GetDestNetwork ().Get ();
+      const uint32_t mask = isHost ? Ipv4Mask::GetOnes ().Get () : route.GetDestNetworkMask ().Get ();
+      const uint32_t metric = routing->GetMetric (i);
+      routes.emplace_back (dest,
+                           mask,
+                           route.GetGateway ().Get (),
+                           route.GetInterface (),
+                           metric,
+                           isHost,
+                           isGateway);
+      sum += metric;
+      minMetric = std::min (minMetric, metric);
+      maxMetric = std::max (maxMetric, metric);
+    }
+  std::sort (routes.begin (), routes.end ());
+  for (const auto& [dest, mask, gateway, ifIndex, metric, isHost, isGateway] : routes)
+    {
+      Fnv1aMix (hash, dest);
+      Fnv1aMix (hash, mask);
+      Fnv1aMix (hash, gateway);
+      Fnv1aMix (hash, ifIndex);
+      Fnv1aMix (hash, metric);
+      Fnv1aMix (hash, isHost ? 1 : 0);
+      Fnv1aMix (hash, isGateway ? 1 : 0);
+    }
+
+  if (metricSum != nullptr)
+    {
+      *metricSum = sum;
+    }
+  if (metricMin != nullptr)
+    {
+      *metricMin = routes.empty () ? 0 : minMetric;
+    }
+  if (metricMax != nullptr)
+    {
+      *metricMax = routes.empty () ? 0 : maxMetric;
+    }
+  return hash;
+}
+
+struct RouterLsaLinkDebugStats
+{
+  uint32_t linkCount{0};
+  uint32_t type1LinkCount{0};
+  uint32_t typeOtherLinkCount{0};
+  uint32_t type1ResolvableLinkCount{0};
+  uint32_t type1UnresolvedLinkCount{0};
+  uint32_t skippedByAreaCount{0};
+  uint64_t type1LinkHash{Fnv1aSeed ()};
+  uint64_t type1MetricHash{Fnv1aSeed ()};
+  uint64_t spfCandidateEdgeHash{Fnv1aSeed ()};
+};
+
+RouterLsaLinkDebugStats
+ComputeLocalRouterLsaLinkDebugStats (
+    uint32_t localRouterId,
+    const std::map<uint32_t, std::pair<LsaHeader, Ptr<RouterLsa>>>& routerLsdb)
+{
+  RouterLsaLinkDebugStats stats;
+  auto localIt = routerLsdb.find (localRouterId);
+  if (localIt == routerLsdb.end () || localIt->second.second == nullptr)
+    {
+      return stats;
+    }
+
+  Ptr<RouterLsa> routerLsa = localIt->second.second;
+  stats.linkCount = routerLsa->GetNLink ();
+
+  std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> type1Links;
+  std::vector<std::pair<uint32_t, uint32_t>> type1Metrics;
+  std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> spfCandidateEdges;
+  for (uint32_t i = 0; i < routerLsa->GetNLink (); ++i)
+    {
+      const auto link = routerLsa->GetLink (i);
+      if (link.m_type != 1)
+        {
+          ++stats.typeOtherLinkCount;
+          continue;
+        }
+
+      ++stats.type1LinkCount;
+      type1Links.emplace_back (link.m_linkId, link.m_linkData, link.m_metric);
+      type1Metrics.emplace_back (link.m_linkId, link.m_metric);
+      if (routerLsdb.find (link.m_linkId) != routerLsdb.end ())
+        {
+          ++stats.type1ResolvableLinkCount;
+          spfCandidateEdges.emplace_back (localRouterId, link.m_linkId, link.m_metric);
+        }
+      else
+        {
+          ++stats.type1UnresolvedLinkCount;
+        }
+    }
+
+  std::sort (type1Links.begin (), type1Links.end ());
+  for (const auto& [linkId, linkData, metric] : type1Links)
+    {
+      Fnv1aMix (stats.type1LinkHash, linkId);
+      Fnv1aMix (stats.type1LinkHash, linkData);
+      Fnv1aMix (stats.type1LinkHash, metric);
+    }
+
+  std::sort (type1Metrics.begin (), type1Metrics.end ());
+  for (const auto& [linkId, metric] : type1Metrics)
+    {
+      Fnv1aMix (stats.type1MetricHash, linkId);
+      Fnv1aMix (stats.type1MetricHash, metric);
+    }
+
+  std::sort (spfCandidateEdges.begin (), spfCandidateEdges.end ());
+  for (const auto& [srcRouterId, dstRouterId, metric] : spfCandidateEdges)
+    {
+      Fnv1aMix (stats.spfCandidateEdgeHash, srcRouterId);
+      Fnv1aMix (stats.spfCandidateEdgeHash, dstRouterId);
+      Fnv1aMix (stats.spfCandidateEdgeHash, metric);
+    }
+
+  return stats;
+}
 } // namespace
 
 /**
@@ -905,6 +1143,922 @@ OspfApp::GetMetric (uint32_t ifIndex)
       return 0; // 返回0表示无效度量值
     }
   return m_ospfInterfaces[ifIndex]->GetMetric (); // 返回接口的度量值
+}
+
+OspfApp::OspfDebugSnapshot
+OspfApp::GetDebugSnapshot () const
+{
+  OspfDebugSnapshot snapshot;
+  snapshot.nodeId = GetNode () ? GetNode ()->GetId () : 0;
+  snapshot.routerId = m_routerId.Get ();
+
+#if NS3_OSPF_ENABLE_INTERNAL_PROBE
+  uint64_t localMetricHash = Fnv1aSeed ();
+  uint64_t neighborStateHash = Fnv1aSeed ();
+  uint64_t liveRouterLinksHash = Fnv1aSeed ();
+  uint64_t snapshotRouterLinksHash = Fnv1aSeed ();
+#endif
+  for (uint32_t ifIndex = 1; ifIndex < m_ospfInterfaces.size (); ++ifIndex)
+    {
+      Ptr<OspfInterface> ospfInterface = m_ospfInterfaces[ifIndex];
+      if (ospfInterface == nullptr)
+        {
+          continue;
+        }
+
+      ++snapshot.interfaceCount;
+      const bool interfaceActive = IsInterfaceParticipating (ifIndex) && ospfInterface->IsUp ();
+      if (interfaceActive)
+        {
+          ++snapshot.activeInterfaceCount;
+        }
+      const auto interfaceSnapshot = ospfInterface->GetDebugSnapshot ();
+      snapshot.neighborCount += interfaceSnapshot.neighborCount;
+      snapshot.fullNeighborCount += interfaceSnapshot.fullNeighborCount;
+      snapshot.nonFullNeighborCount += interfaceSnapshot.nonFullNeighborCount;
+      snapshot.routerLinksFromLiveNeighborsCount += interfaceSnapshot.activeRouterLinkCount;
+#if NS3_OSPF_ENABLE_INTERNAL_PROBE
+      const auto snapshotLinks = ospfInterface->GetLastFullRouterLinks ();
+      snapshot.routerLinksFromSnapshotCount += snapshotLinks.size ();
+      Fnv1aMix (neighborStateHash, ifIndex);
+      Fnv1aMix (neighborStateHash, interfaceSnapshot.neighborStateHash);
+      Fnv1aMix (neighborStateHash, ospfInterface->GetArea ());
+      Fnv1aMix (neighborStateHash, ospfInterface->GetMetric ());
+      Fnv1aMix (liveRouterLinksHash, ifIndex);
+      Fnv1aMix (liveRouterLinksHash, interfaceSnapshot.activeRouterLinkHash);
+      for (const auto& link : snapshotLinks)
+        {
+          Fnv1aMix (snapshotRouterLinksHash, ifIndex);
+          Fnv1aMix (snapshotRouterLinksHash, link.m_linkId);
+          Fnv1aMix (snapshotRouterLinksHash, link.m_linkData);
+          Fnv1aMix (snapshotRouterLinksHash, link.m_type);
+          Fnv1aMix (snapshotRouterLinksHash, link.m_metric);
+          Fnv1aMix (snapshotRouterLinksHash, ospfInterface->GetArea ());
+          Fnv1aMix (snapshotRouterLinksHash, ospfInterface->GetMetric ());
+        }
+#endif
+      if (!IsInterfaceParticipating (ifIndex))
+        {
+          continue;
+        }
+#if NS3_OSPF_ENABLE_INTERNAL_PROBE
+      Fnv1aMix (localMetricHash, ifIndex);
+      Fnv1aMix (localMetricHash, ospfInterface->GetMetric ());
+#endif
+      for (auto neighbor : ospfInterface->GetNeighbors ())
+        {
+          if (neighbor == nullptr || neighbor->GetState () < OspfNeighbor::Full)
+            {
+              continue;
+            }
+#if NS3_OSPF_ENABLE_INTERNAL_PROBE
+          ++snapshot.localMetricNeighborCount;
+          Fnv1aMix (localMetricHash, neighbor->GetRouterId ().Get ());
+          Fnv1aMix (localMetricHash, neighbor->GetIpAddress ().Get ());
+          Fnv1aMix (localMetricHash, neighbor->GetArea ());
+#endif
+        }
+    }
+
+    // Always compute localMetricHash for live metric probe
+    uint64_t localMetricHash = Fnv1aSeed ();
+    for (uint32_t ifIndex = 1; ifIndex < m_ospfInterfaces.size (); ++ifIndex)
+    {
+        Ptr<OspfInterface> ospfInterface = m_ospfInterfaces[ifIndex];
+        if (ospfInterface == nullptr || !IsInterfaceParticipating (ifIndex))
+        {
+            continue;
+        }
+        Fnv1aMix (localMetricHash, ifIndex);
+        Fnv1aMix (localMetricHash, ospfInterface->GetMetric ());
+    }
+    snapshot.localMetricHash = localMetricHash;
+
+#if NS3_OSPF_ENABLE_INTERNAL_PROBE
+  snapshot.localMetricHash = localMetricHash;
+  snapshot.neighborStateHash = neighborStateHash;
+  snapshot.liveRouterLinksHash = liveRouterLinksHash;
+  snapshot.snapshotRouterLinksHash = snapshotRouterLinksHash;
+  snapshot.interfacesUsingSnapshotFallbackCount = m_debugLastInterfacesUsingSnapshotFallbackCount;
+  snapshot.usedSnapshotRouterLinksCount = m_debugLastUsedSnapshotRouterLinksCount;
+  snapshot.usedLiveRouterLinksCount = m_debugLastUsedLiveRouterLinksCount;
+#endif
+
+  auto localLsaIt = m_routerLsdb.find (m_routerId.Get ());
+  if (localLsaIt != m_routerLsdb.end () && localLsaIt->second.second != nullptr)
+    {
+      snapshot.localLsaLinkCount = localLsaIt->second.second->GetNLink ();
+#if NS3_OSPF_ENABLE_INTERNAL_PROBE
+      uint64_t localLsaHash = Fnv1aSeed ();
+      Fnv1aMix (localLsaHash, localLsaIt->second.first.GetSeqNum ());
+      Fnv1aMix (localLsaHash, localLsaIt->second.first.GetLength ());
+      HashRouterLsaLinks (localLsaHash, localLsaIt->second.second);
+      snapshot.localLsaHash = localLsaHash;
+#endif
+    }
+  const RouterLsaLinkDebugStats routerLsaStats =
+      ComputeLocalRouterLsaLinkDebugStats (m_routerId.Get (), m_routerLsdb);
+  snapshot.routerLsaLinkCount = routerLsaStats.linkCount;
+  snapshot.routerLsaType1LinkCount = routerLsaStats.type1LinkCount;
+  snapshot.routerLsaTypeOtherLinkCount = routerLsaStats.typeOtherLinkCount;
+  snapshot.routerLsaType1ResolvableLinkCount = routerLsaStats.type1ResolvableLinkCount;
+  snapshot.routerLsaType1UnresolvedLinkCount = routerLsaStats.type1UnresolvedLinkCount;
+  snapshot.routerLsaSkippedByAreaCount = routerLsaStats.skippedByAreaCount;
+
+  // Always compute per-layer hashes for live metric probe
+  snapshot.routerLsaType1MetricHash = routerLsaStats.type1MetricHash;
+
+  uint64_t lsdbHash = Fnv1aSeed ();
+  for (const auto& [routerId, lsaEntry] : m_routerLsdb)
+    {
+      Fnv1aMix (lsdbHash, routerId);
+      Fnv1aMix (lsdbHash, lsaEntry.first.GetSeqNum ());
+      Fnv1aMix (lsdbHash, lsaEntry.first.GetLength ());
+      HashRouterLsaLinks (lsdbHash, lsaEntry.second);
+    }
+  snapshot.lsdbHash = lsdbHash;
+
+  snapshot.l1DistanceMetricHash = Fnv1aSeed ();
+  for (const auto& [dstRouterId, distance] : m_debugLastL1Distance)
+    {
+      Fnv1aMix (snapshot.l1DistanceMetricHash, dstRouterId);
+      Fnv1aMix (snapshot.l1DistanceMetricHash, distance);
+    }
+
+  snapshot.routingHash = HashRoutingTable (m_routing, nullptr, nullptr, nullptr);
+
+#if NS3_OSPF_ENABLE_INTERNAL_PROBE
+  snapshot.routerLsaType1LinkHash = routerLsaStats.type1LinkHash;
+  snapshot.routerLsaType1MetricHash = routerLsaStats.type1MetricHash;
+  snapshot.spfCandidateEdgeHash = routerLsaStats.spfCandidateEdgeHash;
+
+  snapshot.lsdbRouterCount = m_routerLsdb.size ();
+  uint64_t lsdbHash = Fnv1aSeed ();
+  for (const auto& [routerId, lsaEntry] : m_routerLsdb)
+    {
+      Fnv1aMix (lsdbHash, routerId);
+      Fnv1aMix (lsdbHash, lsaEntry.first.GetSeqNum ());
+      Fnv1aMix (lsdbHash, lsaEntry.first.GetLength ());
+      HashRouterLsaLinks (lsdbHash, lsaEntry.second);
+    }
+  snapshot.lsdbHash = lsdbHash;
+
+  snapshot.l1SpfNodeCount = m_l1NextHop.size ();
+  snapshot.l2SpfNodeCount = m_l2NextHop.size ();
+  snapshot.l1SpfHash = HashL1NextHops (m_l1NextHop);
+  snapshot.l1DistanceCount = m_debugLastL1Distance.size ();
+  snapshot.l1DistanceHash = Fnv1aSeed ();
+  snapshot.l1NextHopOnlyHash = Fnv1aSeed ();
+  snapshot.l1DistanceMetricHash = Fnv1aSeed ();
+  snapshot.l1DistanceMetricSum = 0;
+  snapshot.l1DistanceMetricMin = 0;
+  snapshot.l1DistanceMetricMax = 0;
+  uint32_t l1DistanceMin = std::numeric_limits<uint32_t>::max ();
+  uint32_t l1DistanceMax = 0;
+  uint64_t l1DistanceSum = 0;
+  for (const auto& [dstRouterId, distance] : m_debugLastL1Distance)
+    {
+      uint32_t nextHopRouterId = 0;
+      auto nextHopIt = m_debugLastL1NextHop.find (dstRouterId);
+      if (nextHopIt != m_debugLastL1NextHop.end ())
+        {
+          nextHopRouterId = nextHopIt->second;
+        }
+      Fnv1aMix (snapshot.l1DistanceHash, dstRouterId);
+      Fnv1aMix (snapshot.l1DistanceHash, distance);
+      Fnv1aMix (snapshot.l1DistanceHash, nextHopRouterId);
+      Fnv1aMix (snapshot.l1NextHopOnlyHash, dstRouterId);
+      Fnv1aMix (snapshot.l1NextHopOnlyHash, nextHopRouterId);
+      Fnv1aMix (snapshot.l1DistanceMetricHash, dstRouterId);
+      Fnv1aMix (snapshot.l1DistanceMetricHash, distance);
+      l1DistanceSum += distance;
+      l1DistanceMin = std::min (l1DistanceMin, distance);
+      l1DistanceMax = std::max (l1DistanceMax, distance);
+    }
+  if (!m_debugLastL1Distance.empty ())
+    {
+      snapshot.l1DistanceMetricSum = static_cast<uint32_t> (
+          std::min<uint64_t> (l1DistanceSum, std::numeric_limits<uint32_t>::max ()));
+      snapshot.l1DistanceMetricMin = l1DistanceMin;
+      snapshot.l1DistanceMetricMax = l1DistanceMax;
+    }
+  snapshot.spfCandidateEdgeMetricHash = Fnv1aSeed ();
+  snapshot.spfCandidateEdgeMetricSum = 0;
+  snapshot.spfCandidateEdgeMetricMin = 0;
+  snapshot.spfCandidateEdgeMetricMax = 0;
+  uint64_t spfEdgeMetricSum = 0;
+  uint32_t spfEdgeMetricMin = std::numeric_limits<uint32_t>::max ();
+  uint32_t spfEdgeMetricMax = 0;
+  for (const auto& [srcRouterId, dstRouterId, metric] : m_debugLastSpfCandidateEdges)
+    {
+      Fnv1aMix (snapshot.spfCandidateEdgeMetricHash, srcRouterId);
+      Fnv1aMix (snapshot.spfCandidateEdgeMetricHash, dstRouterId);
+      Fnv1aMix (snapshot.spfCandidateEdgeMetricHash, metric);
+      spfEdgeMetricSum += metric;
+      spfEdgeMetricMin = std::min (spfEdgeMetricMin, metric);
+      spfEdgeMetricMax = std::max (spfEdgeMetricMax, metric);
+    }
+  if (!m_debugLastSpfCandidateEdges.empty ())
+    {
+      snapshot.spfCandidateEdgeMetricSum = static_cast<uint32_t> (
+          std::min<uint64_t> (spfEdgeMetricSum, std::numeric_limits<uint32_t>::max ()));
+      snapshot.spfCandidateEdgeMetricMin = spfEdgeMetricMin;
+      snapshot.spfCandidateEdgeMetricMax = spfEdgeMetricMax;
+    }
+  snapshot.l2SpfHash = HashL2NextHops (m_l2NextHop);
+
+  if (m_routing != nullptr)
+    {
+      snapshot.routingEntryCount = m_routing->GetNRoutes ();
+      snapshot.exportedRouteCount = snapshot.routingEntryCount;
+    }
+  snapshot.routingHash = HashRoutingTable (m_routing,
+                                           &snapshot.routingMetricSum,
+                                           &snapshot.routingMetricMin,
+                                           &snapshot.routingMetricMax);
+  snapshot.exportedRouteHash = snapshot.routingHash;
+  snapshot.updateRoutingCallCount = m_debugUpdateRoutingCallCount;
+  snapshot.updateL1SpfCallCount = m_debugUpdateL1SpfCallCount;
+  snapshot.updateL2SpfCallCount = m_debugUpdateL2SpfCallCount;
+  snapshot.lastL1SpfConsideredLinks = m_debugLastL1SpfConsideredLinks;
+  snapshot.lastL1SpfUsedLinks = m_debugLastL1SpfUsedLinks;
+  snapshot.lastL1SpfSkippedNonType1 = m_debugLastL1SpfSkippedNonType1;
+  snapshot.lastL1SpfSkippedUnresolvedLinkId = m_debugLastL1SpfSkippedUnresolvedLinkId;
+  snapshot.lastL1SpfSkippedAreaMismatch = m_debugLastL1SpfSkippedAreaMismatch;
+  snapshot.lastL1SpfSkippedOther = m_debugLastL1SpfSkippedOther;
+#endif
+
+  return snapshot;
+}
+
+bool
+OspfApp::DumpRoutingDebug (const std::filesystem::path& path, const std::string& tag) const
+{
+#if !NS3_OSPF_ENABLE_INTERNAL_PROBE
+  (void)path;
+  (void)tag;
+  return false;
+#else
+  try
+    {
+      const auto parent = path.parent_path ();
+      if (!parent.empty ())
+        {
+          std::filesystem::create_directories (parent);
+        }
+      std::ofstream out (path, std::ios::out | std::ios::app);
+      if (!out.is_open ())
+        {
+          std::cerr << "[OspfRoutingDebug] failed to open output file: " << path << std::endl;
+          return false;
+        }
+
+      const OspfDebugSnapshot snapshot = GetDebugSnapshot ();
+      out << "[OspfRoutingDebug]\n"
+          << "tag=" << tag << "\n"
+          << "timeSeconds=" << Simulator::Now ().GetSeconds () << "\n"
+          << "nodeId=" << snapshot.nodeId << "\n"
+          << "routerId=" << snapshot.routerId << "\n"
+          << "updateRoutingCallCount=" << snapshot.updateRoutingCallCount << "\n"
+          << "updateL1SpfCallCount=" << snapshot.updateL1SpfCallCount << "\n"
+          << "updateL2SpfCallCount=" << snapshot.updateL2SpfCallCount << "\n"
+          << "localMetricHash=" << snapshot.localMetricHash << "\n"
+          << "localLsaHash=" << snapshot.localLsaHash << "\n"
+          << "lsdbHash=" << snapshot.lsdbHash << "\n"
+          << "l1SpfHash=" << snapshot.l1SpfHash << "\n"
+          << "l1DistanceCount=" << snapshot.l1DistanceCount << "\n"
+          << "l1DistanceHash=" << snapshot.l1DistanceHash << "\n"
+          << "l1NextHopOnlyHash=" << snapshot.l1NextHopOnlyHash << "\n"
+          << "l1DistanceMetricHash=" << snapshot.l1DistanceMetricHash << "\n"
+          << "l1DistanceMetricSum=" << snapshot.l1DistanceMetricSum << "\n"
+          << "l1DistanceMetricMin=" << snapshot.l1DistanceMetricMin << "\n"
+          << "l1DistanceMetricMax=" << snapshot.l1DistanceMetricMax << "\n"
+          << "l2SpfHash=" << snapshot.l2SpfHash << "\n"
+          << "routingHash=" << snapshot.routingHash << "\n"
+          << "exportedRouteHash=" << snapshot.exportedRouteHash << "\n"
+          << "routingEntryCount=" << snapshot.routingEntryCount << "\n"
+          << "exportedRouteCount=" << snapshot.exportedRouteCount << "\n"
+          << "routerLsaLinkCount=" << snapshot.routerLsaLinkCount << "\n"
+          << "routerLsaType1LinkCount=" << snapshot.routerLsaType1LinkCount << "\n"
+          << "routerLsaTypeOtherLinkCount=" << snapshot.routerLsaTypeOtherLinkCount << "\n"
+          << "routerLsaType1ResolvableLinkCount="
+          << snapshot.routerLsaType1ResolvableLinkCount << "\n"
+          << "routerLsaType1UnresolvedLinkCount="
+          << snapshot.routerLsaType1UnresolvedLinkCount << "\n"
+          << "routerLsaType1LinkHash=" << snapshot.routerLsaType1LinkHash << "\n"
+          << "routerLsaType1MetricHash=" << snapshot.routerLsaType1MetricHash << "\n"
+          << "spfCandidateEdgeHash=" << snapshot.spfCandidateEdgeHash << "\n"
+          << "spfCandidateEdgeMetricHash=" << snapshot.spfCandidateEdgeMetricHash << "\n"
+          << "spfCandidateEdgeMetricSum=" << snapshot.spfCandidateEdgeMetricSum << "\n"
+          << "spfCandidateEdgeMetricMin=" << snapshot.spfCandidateEdgeMetricMin << "\n"
+          << "spfCandidateEdgeMetricMax=" << snapshot.spfCandidateEdgeMetricMax << "\n"
+          << "lastL1SpfConsideredLinks=" << snapshot.lastL1SpfConsideredLinks << "\n"
+          << "lastL1SpfUsedLinks=" << snapshot.lastL1SpfUsedLinks << "\n"
+          << "lastL1SpfSkippedNonType1=" << snapshot.lastL1SpfSkippedNonType1 << "\n"
+          << "lastL1SpfSkippedUnresolvedLinkId="
+          << snapshot.lastL1SpfSkippedUnresolvedLinkId << "\n"
+          << "lastL1SpfSkippedAreaMismatch=" << snapshot.lastL1SpfSkippedAreaMismatch << "\n"
+          << "lastL1SpfSkippedOther=" << snapshot.lastL1SpfSkippedOther << "\n"
+          << "routingMetricSum=" << snapshot.routingMetricSum << "\n"
+          << "routingMetricMin=" << snapshot.routingMetricMin << "\n"
+          << "routingMetricMax=" << snapshot.routingMetricMax << "\n"
+          << "----\n"
+          << "[ExportedRoutes]\n";
+
+      for (const auto& route : ExportRoutes ())
+        {
+          out << "dest=" << route.dest
+              << " mask=" << route.mask
+              << " gateway=" << route.gateway
+              << " interfaceIndex=" << route.interfaceIndex
+              << " metric=" << route.metric
+              << " isHost=" << (route.isHost ? "true" : "false")
+              << " isGateway=" << (route.isGateway ? "true" : "false") << "\n";
+        }
+
+      out << "----\n"
+          << "[InternalRouting]\n";
+      if (m_routing != nullptr)
+        {
+          for (uint32_t i = 0; i < m_routing->GetNRoutes (); ++i)
+            {
+              const auto route = m_routing->GetRoute (i);
+              const bool isHost = route.IsHost ();
+              const Ipv4Address dest = isHost ? route.GetDest () : route.GetDestNetwork ();
+              const Ipv4Mask mask = isHost ? Ipv4Mask::GetOnes () : route.GetDestNetworkMask ();
+              out << "index=" << i
+                  << " dest=" << dest
+                  << " mask=" << mask
+                  << " gateway=" << route.GetGateway ()
+                  << " interfaceIndex=" << route.GetInterface ()
+                  << " metric=" << m_routing->GetMetric (i)
+                  << " isHost=" << (isHost ? "true" : "false")
+                  << " isGateway=" << (route.IsGateway () ? "true" : "false") << "\n";
+            }
+        }
+
+      out << "----\n"
+          << "[L1Spf]\n";
+      uint32_t l1Emitted = 0;
+      for (const auto& [dstRouterId, distance] : m_debugLastL1Distance)
+        {
+          if (l1Emitted >= 100)
+            {
+              break;
+            }
+          uint32_t parentRouterId = 0;
+          auto parentIt = m_debugLastL1Parent.find (dstRouterId);
+          if (parentIt != m_debugLastL1Parent.end ())
+            {
+              parentRouterId = parentIt->second;
+            }
+          uint32_t nextHopRouterId = 0;
+          auto nextHopRouterIt = m_debugLastL1NextHop.find (dstRouterId);
+          if (nextHopRouterIt != m_debugLastL1NextHop.end ())
+            {
+              nextHopRouterId = nextHopRouterIt->second;
+            }
+          uint32_t nextHopIfIndex = 0;
+          Ipv4Address nextHopIp = Ipv4Address::GetZero ();
+          auto l1NextHopIt = m_l1NextHop.find (dstRouterId);
+          if (l1NextHopIt != m_l1NextHop.end ())
+            {
+              nextHopIfIndex = l1NextHopIt->second.ifIndex;
+              nextHopIp = l1NextHopIt->second.ipAddress;
+            }
+          out << "dstRouterId=" << dstRouterId
+              << " dstRouterIdAsIpv4=" << Ipv4Address (dstRouterId)
+              << " distance=" << distance
+              << " parentRouterId=" << parentRouterId
+              << " parentRouterIdAsIpv4=" << Ipv4Address (parentRouterId)
+              << " nextHopRouterId=" << nextHopRouterId
+              << " nextHopRouterIdAsIpv4=" << Ipv4Address (nextHopRouterId)
+              << " nextHopIfIndex=" << nextHopIfIndex
+              << " nextHopIp=" << nextHopIp << "\n";
+          ++l1Emitted;
+        }
+      out << "l1EntriesTruncated=" << (m_debugLastL1Distance.size () > l1Emitted ? "true" : "false")
+          << " l1EntriesPrinted=" << l1Emitted
+          << " l1EntriesTotal=" << m_debugLastL1Distance.size () << "\n";
+
+      out << "----\n"
+          << "[SpfCandidateEdges]\n";
+      std::set<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> liveLinks;
+      std::set<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> snapshotLinks;
+      for (uint32_t ifIndex = 1; ifIndex < m_ospfInterfaces.size (); ++ifIndex)
+        {
+          if (m_ospfInterfaces[ifIndex] == nullptr)
+            {
+              continue;
+            }
+          for (const auto& link : m_ospfInterfaces[ifIndex]->GetLiveRouterLinks ())
+            {
+              liveLinks.emplace (link.m_linkId, link.m_linkData,
+                                 static_cast<uint32_t> (link.m_type), link.m_metric);
+            }
+          for (const auto& link : m_ospfInterfaces[ifIndex]->GetLastFullRouterLinks ())
+            {
+              snapshotLinks.emplace (link.m_linkId, link.m_linkData,
+                                     static_cast<uint32_t> (link.m_type), link.m_metric);
+            }
+        }
+      uint32_t spfEdgesPrinted = 0;
+      for (const auto& [srcRouterId, dstRouterId, metric] : m_debugLastSpfCandidateEdges)
+        {
+          if (spfEdgesPrinted >= 100)
+            {
+              break;
+            }
+          bool fromSnapshot = false;
+          if (srcRouterId == m_routerId.Get ())
+            {
+              bool matchedLive = false;
+              for (const auto& liveLink : liveLinks)
+                {
+                  if (std::get<0> (liveLink) == dstRouterId && std::get<2> (liveLink) == 1 &&
+                      std::get<3> (liveLink) == metric)
+                    {
+                      matchedLive = true;
+                      break;
+                    }
+                }
+              if (!matchedLive)
+                {
+                  for (const auto& snapshotLink : snapshotLinks)
+                    {
+                      if (std::get<0> (snapshotLink) == dstRouterId && std::get<2> (snapshotLink) == 1 &&
+                          std::get<3> (snapshotLink) == metric)
+                        {
+                          fromSnapshot = true;
+                          break;
+                        }
+                    }
+                }
+            }
+          out << "srcRouterId=" << srcRouterId
+              << " srcRouterIdAsIpv4=" << Ipv4Address (srcRouterId)
+              << " dstRouterId=" << dstRouterId
+              << " dstRouterIdAsIpv4=" << Ipv4Address (dstRouterId)
+              << " metric=" << metric
+              << " fromSnapshot=" << (fromSnapshot ? "true" : "false")
+              << " resolvable=true"
+              << " usedBySpf=true\n";
+          ++spfEdgesPrinted;
+        }
+      out << "spfCandidateEdgesTruncated="
+          << (m_debugLastSpfCandidateEdges.size () > spfEdgesPrinted ? "true" : "false")
+          << " spfCandidateEdgesPrinted=" << spfEdgesPrinted
+          << " spfCandidateEdgesTotal=" << m_debugLastSpfCandidateEdges.size () << "\n";
+
+      out << "----\n"
+          << "[L2Spf]\n";
+      std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> l2Entries;
+      l2Entries.reserve (m_l2NextHop.size ());
+      for (const auto& [areaId, nextHop] : m_l2NextHop)
+        {
+          l2Entries.emplace_back (areaId, nextHop.first, nextHop.second);
+        }
+      std::sort (l2Entries.begin (), l2Entries.end ());
+      for (const auto& [areaId, firstHopArea, cost] : l2Entries)
+        {
+          out << "targetArea=" << areaId
+              << " firstHopArea=" << firstHopArea
+              << " cost=" << cost << "\n";
+        }
+      out << "\n";
+      return true;
+    }
+  catch (const std::exception& e)
+    {
+      std::cerr << "[OspfRoutingDebug] failed to write " << path << ": " << e.what () << std::endl;
+      return false;
+    }
+#endif
+}
+
+bool
+OspfApp::DumpRouterLsaLinkDebug (const std::string& path,
+                                 const std::string& tag,
+                                 uint32_t maxLsdbRouters) const
+{
+#if !NS3_OSPF_ENABLE_INTERNAL_PROBE
+  (void)path;
+  (void)tag;
+  (void)maxLsdbRouters;
+  return false;
+#else
+  try
+    {
+      const std::filesystem::path outputPath (path);
+      const auto parent = outputPath.parent_path ();
+      if (!parent.empty ())
+        {
+          std::filesystem::create_directories (parent);
+        }
+      std::ofstream out (outputPath, std::ios::out | std::ios::app);
+      if (!out.is_open ())
+        {
+          std::cerr << "[OspfRouterLsaLinkDebug] failed to open output file: " << outputPath
+                    << std::endl;
+          return false;
+        }
+
+      const OspfDebugSnapshot snapshot = GetDebugSnapshot ();
+      out << "[OspfRouterLsaLinkDebug]\n"
+          << "tag=" << tag << "\n"
+          << "timeSeconds=" << Simulator::Now ().GetSeconds () << "\n"
+          << "nodeId=" << snapshot.nodeId << "\n"
+          << "routerId=" << snapshot.routerId << "\n"
+          << "routerIdAsIpv4=" << Ipv4Address (snapshot.routerId) << "\n"
+          << "routerLsaLinkCount=" << snapshot.routerLsaLinkCount << "\n"
+          << "routerLsaType1LinkCount=" << snapshot.routerLsaType1LinkCount << "\n"
+          << "routerLsaTypeOtherLinkCount=" << snapshot.routerLsaTypeOtherLinkCount << "\n"
+          << "routerLsaType1ResolvableLinkCount="
+          << snapshot.routerLsaType1ResolvableLinkCount << "\n"
+          << "routerLsaType1UnresolvedLinkCount="
+          << snapshot.routerLsaType1UnresolvedLinkCount << "\n"
+          << "routerLsaType1MetricHash=" << snapshot.routerLsaType1MetricHash << "\n"
+          << "spfCandidateEdgeHash=" << snapshot.spfCandidateEdgeHash << "\n"
+          << "spfCandidateEdgeMetricHash=" << snapshot.spfCandidateEdgeMetricHash << "\n"
+          << "spfCandidateEdgeMetricSum=" << snapshot.spfCandidateEdgeMetricSum << "\n"
+          << "spfCandidateEdgeMetricMin=" << snapshot.spfCandidateEdgeMetricMin << "\n"
+          << "spfCandidateEdgeMetricMax=" << snapshot.spfCandidateEdgeMetricMax << "\n"
+          << "lsdbRouterCount=" << snapshot.lsdbRouterCount << "\n"
+          << "lastL1SpfConsideredLinks=" << snapshot.lastL1SpfConsideredLinks << "\n"
+          << "lastL1SpfUsedLinks=" << snapshot.lastL1SpfUsedLinks << "\n"
+          << "lastL1SpfSkippedNonType1=" << snapshot.lastL1SpfSkippedNonType1 << "\n"
+          << "lastL1SpfSkippedUnresolvedLinkId="
+          << snapshot.lastL1SpfSkippedUnresolvedLinkId << "\n"
+          << "lastL1SpfSkippedAreaMismatch=" << snapshot.lastL1SpfSkippedAreaMismatch << "\n"
+          << "lastL1SpfSkippedOther=" << snapshot.lastL1SpfSkippedOther << "\n"
+          << "----\n"
+          << "[LocalRouterLsaLinks]\n";
+
+      auto localIt = m_routerLsdb.find (m_routerId.Get ());
+      if (localIt != m_routerLsdb.end () && localIt->second.second != nullptr)
+        {
+          Ptr<RouterLsa> localLsa = localIt->second.second;
+          for (uint32_t i = 0; i < localLsa->GetNLink (); ++i)
+            {
+              const auto link = localLsa->GetLink (i);
+              const bool resolvable = link.m_type == 1 &&
+                                      m_routerLsdb.find (link.m_linkId) != m_routerLsdb.end ();
+              bool reciprocalResolvable = false;
+              if (resolvable)
+                {
+                  Ptr<RouterLsa> remoteLsa = m_routerLsdb.at (link.m_linkId).second;
+                  if (remoteLsa != nullptr)
+                    {
+                      for (uint32_t j = 0; j < remoteLsa->GetNLink (); ++j)
+                        {
+                          const auto remoteLink = remoteLsa->GetLink (j);
+                          if (remoteLink.m_type == 1 && remoteLink.m_linkId == m_routerId.Get ())
+                            {
+                              reciprocalResolvable = true;
+                              break;
+                            }
+                        }
+                    }
+                }
+
+              Ipv4Address neighborIp = Ipv4Address::GetAny ();
+              uint32_t neighborArea = 0;
+              for (uint32_t ifIndex = 1; ifIndex < m_ospfInterfaces.size (); ++ifIndex)
+                {
+                  Ptr<OspfInterface> ospfInterface = m_ospfInterfaces[ifIndex];
+                  if (ospfInterface == nullptr)
+                    {
+                      continue;
+                    }
+                  for (auto neighbor : ospfInterface->GetNeighbors ())
+                    {
+                      if (neighbor != nullptr && neighbor->GetRouterId ().Get () == link.m_linkId)
+                        {
+                          neighborIp = neighbor->GetIpAddress ();
+                          neighborArea = neighbor->GetArea ();
+                          break;
+                        }
+                    }
+                  if (neighborIp != Ipv4Address::GetAny ())
+                    {
+                      break;
+                    }
+                }
+
+              out << "index=" << i
+                  << " type=" << static_cast<uint32_t> (link.m_type)
+                  << " linkId=" << link.m_linkId
+                  << " linkIdAsIpv4=" << Ipv4Address (link.m_linkId)
+                  << " linkData=" << link.m_linkData
+                  << " linkDataAsIpv4=" << Ipv4Address (link.m_linkData)
+                  << " metric=" << link.m_metric
+                  << " resolvableInLsdb=" << (resolvable ? "true" : "false")
+                  << " reciprocalResolvable=" << (reciprocalResolvable ? "true" : "false")
+                  << " neighborIpIfKnown=" << neighborIp
+                  << " neighborAreaIfKnown=" << neighborArea
+                  << " neighborNodeIdIfKnown=unknown\n";
+            }
+        }
+
+      out << "----\n"
+          << "[LsdbRouterIds]\n";
+      uint32_t emittedRouters = 0;
+      for (const auto& [routerId, lsaEntry] : m_routerLsdb)
+        {
+          if (emittedRouters >= maxLsdbRouters)
+            {
+              break;
+            }
+          uint32_t linkCount = 0;
+          uint32_t type1Count = 0;
+          if (lsaEntry.second != nullptr)
+            {
+              linkCount = lsaEntry.second->GetNLink ();
+              for (uint32_t i = 0; i < lsaEntry.second->GetNLink (); ++i)
+                {
+                  if (lsaEntry.second->GetLink (i).m_type == 1)
+                    {
+                      ++type1Count;
+                    }
+                }
+            }
+          out << "routerId=" << routerId
+              << " routerIdAsIpv4=" << Ipv4Address (routerId)
+              << " lsaLinkCount=" << linkCount
+              << " type1Count=" << type1Count << "\n";
+          ++emittedRouters;
+        }
+
+      out << "----\n"
+          << "[SpfCandidateEdges]\n";
+      std::set<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> liveLinks;
+      std::set<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> snapshotLinks;
+      for (uint32_t ifIndex = 1; ifIndex < m_ospfInterfaces.size (); ++ifIndex)
+        {
+          if (m_ospfInterfaces[ifIndex] == nullptr)
+            {
+              continue;
+            }
+          for (const auto& link : m_ospfInterfaces[ifIndex]->GetLiveRouterLinks ())
+            {
+              liveLinks.emplace (link.m_linkId, link.m_linkData,
+                                 static_cast<uint32_t> (link.m_type), link.m_metric);
+            }
+          for (const auto& link : m_ospfInterfaces[ifIndex]->GetLastFullRouterLinks ())
+            {
+              snapshotLinks.emplace (link.m_linkId, link.m_linkData,
+                                     static_cast<uint32_t> (link.m_type), link.m_metric);
+            }
+        }
+      uint32_t spfEdgesPrinted = 0;
+      for (const auto& [srcRouterId, dstRouterId, metric] : m_debugLastSpfCandidateEdges)
+        {
+          if (spfEdgesPrinted >= 100)
+            {
+              break;
+            }
+          bool fromSnapshot = false;
+          if (srcRouterId == m_routerId.Get ())
+            {
+              bool matchedLive = false;
+              for (const auto& liveLink : liveLinks)
+                {
+                  if (std::get<0> (liveLink) == dstRouterId && std::get<2> (liveLink) == 1 &&
+                      std::get<3> (liveLink) == metric)
+                    {
+                      matchedLive = true;
+                      break;
+                    }
+                }
+              if (!matchedLive)
+                {
+                  for (const auto& snapshotLink : snapshotLinks)
+                    {
+                      if (std::get<0> (snapshotLink) == dstRouterId && std::get<2> (snapshotLink) == 1 &&
+                          std::get<3> (snapshotLink) == metric)
+                        {
+                          fromSnapshot = true;
+                          break;
+                        }
+                    }
+                }
+            }
+          out << "srcRouterId=" << srcRouterId
+              << " srcRouterIdAsIpv4=" << Ipv4Address (srcRouterId)
+              << " dstRouterId=" << dstRouterId
+              << " dstRouterIdAsIpv4=" << Ipv4Address (dstRouterId)
+              << " metric=" << metric
+              << " fromSnapshot=" << (fromSnapshot ? "true" : "false")
+              << " resolvable=true"
+              << " usedBySpf=true\n";
+          ++spfEdgesPrinted;
+        }
+      out << "spfCandidateEdgesTruncated="
+          << (m_debugLastSpfCandidateEdges.size () > spfEdgesPrinted ? "true" : "false")
+          << " spfCandidateEdgesPrinted=" << spfEdgesPrinted
+          << " spfCandidateEdgesTotal=" << m_debugLastSpfCandidateEdges.size () << "\n";
+      out << "\n";
+      return true;
+    }
+  catch (const std::exception& e)
+    {
+      std::cerr << "[OspfRouterLsaLinkDebug] failed to write " << path << ": " << e.what ()
+                << std::endl;
+      return false;
+    }
+#endif
+}
+
+bool
+OspfApp::DumpNeighborDebug (const std::string& path, const std::string& tag) const
+{
+  try
+    {
+      const std::filesystem::path outputPath (path);
+      const auto parent = outputPath.parent_path ();
+      if (!parent.empty ())
+        {
+          std::filesystem::create_directories (parent);
+        }
+      std::ofstream out (outputPath, std::ios::out | std::ios::app);
+      if (!out.is_open ())
+        {
+          std::cerr << "[OspfNeighborDebug] failed to open output file: " << outputPath << std::endl;
+          return false;
+        }
+
+      const OspfDebugSnapshot snapshot = GetDebugSnapshot ();
+      out << "[OspfNeighborDebug]\n"
+          << "tag=" << tag << "\n"
+          << "timeSeconds=" << Simulator::Now ().GetSeconds () << "\n"
+          << "nodeId=" << snapshot.nodeId << "\n"
+          << "routerId=" << snapshot.routerId << "\n"
+          << "interfaceCount=" << snapshot.interfaceCount << "\n"
+          << "activeInterfaceCount=" << snapshot.activeInterfaceCount << "\n"
+          << "neighborCount=" << snapshot.neighborCount << "\n"
+          << "fullNeighborCount=" << snapshot.fullNeighborCount << "\n"
+          << "nonFullNeighborCount=" << snapshot.nonFullNeighborCount << "\n"
+          << "routerLinksFromLiveNeighborsCount=" << snapshot.routerLinksFromLiveNeighborsCount << "\n"
+          << "routerLinksFromSnapshotCount=" << snapshot.routerLinksFromSnapshotCount << "\n"
+#if NS3_OSPF_ENABLE_INTERNAL_PROBE
+          << "neighborStateHash=" << snapshot.neighborStateHash << "\n"
+          << "liveRouterLinksHash=" << snapshot.liveRouterLinksHash << "\n"
+          << "snapshotRouterLinksHash=" << snapshot.snapshotRouterLinksHash << "\n"
+#endif
+          << "----\n"
+          << "[Interfaces]\n";
+
+      for (uint32_t ifIndex = 1; ifIndex < m_ospfInterfaces.size (); ++ifIndex)
+        {
+          Ptr<OspfInterface> ospfIf = m_ospfInterfaces[ifIndex];
+          if (ospfIf == nullptr)
+            {
+              continue;
+            }
+          const auto ifSnapshot = ospfIf->GetDebugSnapshot ();
+          const auto snapshotLinks = ospfIf->GetLastFullRouterLinks ();
+          out << "ifIndex=" << ifIndex
+              << " areaId=" << ospfIf->GetArea ()
+              << " active=" << ((IsInterfaceParticipating (ifIndex) && ospfIf->IsUp ()) ? "true" : "false")
+              << " metric=" << ospfIf->GetMetric ()
+              << " neighborCount=" << ifSnapshot.neighborCount
+              << " fullNeighborCount=" << ifSnapshot.fullNeighborCount
+              << " nonFullNeighborCount=" << ifSnapshot.nonFullNeighborCount
+              << " activeRouterLinkCount=" << ifSnapshot.activeRouterLinkCount
+              << " snapshotRouterLinkCount=" << snapshotLinks.size ()
+              << " neighborStateHash=" << ifSnapshot.neighborStateHash
+              << " activeRouterLinkHash=" << ifSnapshot.activeRouterLinkHash << "\n";
+        }
+
+      out << "----\n"
+          << "[Neighbors]\n";
+      for (uint32_t ifIndex = 1; ifIndex < m_ospfInterfaces.size (); ++ifIndex)
+        {
+          Ptr<OspfInterface> ospfIf = m_ospfInterfaces[ifIndex];
+          if (ospfIf == nullptr)
+            {
+              continue;
+            }
+          for (const auto& neighbor : ospfIf->GetNeighbors ())
+            {
+              if (neighbor == nullptr)
+                {
+                  continue;
+                }
+              std::string lastHeard = "unknown";
+              std::string deadTimerRemaining = "unknown";
+              const Time now = Simulator::Now ();
+              if (!neighbor->m_lastHelloReceived.IsZero () && now >= neighbor->m_lastHelloReceived)
+                {
+                  const Time elapsed = now - neighbor->m_lastHelloReceived;
+                  const Time deadInterval = MilliSeconds (ospfIf->GetRouterDeadInterval ());
+                  lastHeard = std::to_string (neighbor->m_lastHelloReceived.GetSeconds ());
+                  if (elapsed < deadInterval)
+                    {
+                      const Time remaining = deadInterval - elapsed;
+                      deadTimerRemaining = std::to_string (remaining.GetSeconds ());
+                    }
+                  else
+                    {
+                      deadTimerRemaining = "0";
+                    }
+                }
+              out << "ifIndex=" << ifIndex
+                  << " neighborRouterId=" << neighbor->GetRouterId ().Get ()
+                  << " neighborRouterIdAsIpv4=" << neighbor->GetRouterId ()
+                  << " neighborIp=" << neighbor->GetIpAddress ()
+                  << " state=" << static_cast<uint32_t> (neighbor->GetState ())
+                  << " stateName=" << NeighborStateToString (neighbor->GetState ())
+                  << " deadTimerRemaining=" << deadTimerRemaining
+                  << " lastHeard=" << lastHeard
+                  << " areaId=" << neighbor->GetArea () << "\n";
+            }
+        }
+
+      out << "----\n"
+          << "[LiveRouterLinks]\n";
+      for (uint32_t ifIndex = 1; ifIndex < m_ospfInterfaces.size (); ++ifIndex)
+        {
+          Ptr<OspfInterface> ospfIf = m_ospfInterfaces[ifIndex];
+          if (ospfIf == nullptr)
+            {
+              continue;
+            }
+          const auto links = ospfIf->GetLiveRouterLinks ();
+          for (const auto& link : links)
+            {
+              out << "ifIndex=" << ifIndex
+                  << " linkId=" << link.m_linkId
+                  << " linkIdAsIpv4=" << Ipv4Address (link.m_linkId)
+                  << " linkData=" << link.m_linkData
+                  << " linkDataAsIpv4=" << Ipv4Address (link.m_linkData)
+                  << " type=" << static_cast<uint32_t> (link.m_type)
+                  << " metric=" << link.m_metric << "\n";
+            }
+        }
+
+      out << "----\n"
+          << "[SnapshotRouterLinks]\n";
+      for (uint32_t ifIndex = 1; ifIndex < m_ospfInterfaces.size (); ++ifIndex)
+        {
+          Ptr<OspfInterface> ospfIf = m_ospfInterfaces[ifIndex];
+          if (ospfIf == nullptr)
+            {
+              continue;
+            }
+          const auto links = ospfIf->GetLastFullRouterLinks ();
+          for (const auto& link : links)
+            {
+              out << "ifIndex=" << ifIndex
+                  << " linkId=" << link.m_linkId
+                  << " linkIdAsIpv4=" << Ipv4Address (link.m_linkId)
+                  << " linkData=" << link.m_linkData
+                  << " linkDataAsIpv4=" << Ipv4Address (link.m_linkData)
+                  << " type=" << static_cast<uint32_t> (link.m_type)
+                  << " metric=" << link.m_metric << "\n";
+            }
+        }
+      out << "\n";
+      return true;
+    }
+  catch (const std::exception& e)
+    {
+      std::cerr << "[OspfNeighborDebug] failed to write " << path << ": " << e.what () << std::endl;
+      return false;
+    }
+}
+
+bool
+OspfApp::RefreshRoutesAfterMetricChange (bool allowNeighborSnapshotFallback)
+{
+#if !NS3_OSPF_ENABLE_INTERNAL_PROBE
+  (void)allowNeighborSnapshotFallback;
+  return false;
+#else
+  (void)allowNeighborSnapshotFallback;
+  RecomputeRouterLsa ();
+  RecomputeL1SummaryLsa ();
+  RecomputeAreaLsa ();
+  RecomputeL2SummaryLsa ();
+  UpdateL1ShortestPath ();
+  UpdateL2ShortestPath ();
+  UpdateRouting ();
+  return true;
+#endif
+}
+
+bool
+OspfApp::ForceRebuildRoutesAfterMetricChange (bool allowNeighborSnapshotFallback)
+{
+#if !NS3_OSPF_ENABLE_INTERNAL_PROBE
+  (void)allowNeighborSnapshotFallback;
+  return false;
+#else
+  (void)allowNeighborSnapshotFallback;
+  m_updateL1ShortestPathTimeout.Remove ();
+  m_updateL2ShortestPathTimeout.Remove ();
+  return RefreshRoutesAfterMetricChange (false);
+#endif
 }
 
 /**

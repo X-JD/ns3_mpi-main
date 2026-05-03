@@ -8,12 +8,24 @@ void
 OspfApp::UpdateL1ShortestPath ()
 {
   NS_LOG_FUNCTION (this);
+  ++m_debugUpdateL1SpfCallCount;
+  m_debugLastL1SpfConsideredLinks = 0;
+  m_debugLastL1SpfUsedLinks = 0;
+  m_debugLastL1SpfSkippedNonType1 = 0;
+  m_debugLastL1SpfSkippedUnresolvedLinkId = 0;
+  m_debugLastL1SpfSkippedAreaMismatch = 0;
+  m_debugLastL1SpfSkippedOther = 0;
+  m_debugLastL1Distance.clear ();
+  m_debugLastL1Parent.clear ();
+  m_debugLastL1NextHop.clear ();
+  m_debugLastSpfCandidateEdges.clear ();
 
   std::unordered_map<uint32_t, uint32_t> distanceTo;
   std::unordered_map<uint32_t, uint32_t> prevHop;
   std::priority_queue<std::pair<uint32_t, uint32_t>, std::vector<std::pair<uint32_t, uint32_t>>,
                       std::greater<std::pair<uint32_t, uint32_t>>>
       pq;
+  std::set<std::tuple<uint32_t, uint32_t, uint32_t>> spfCandidateEdges;
 
   m_l1NextHop.clear ();
 
@@ -32,14 +44,23 @@ OspfApp::UpdateL1ShortestPath ()
       for (uint32_t i = 0; i < m_routerLsdb[u].second->GetNLink (); i++)
         {
           const auto link = m_routerLsdb[u].second->GetLink (i);
+          ++m_debugLastL1SpfConsideredLinks;
           // L1 SPF must run on intra-area router links only.
           // Type-5 entries encode cross-area proxies (linkId=areaId), not router IDs.
           if (link.m_type != 1)
             {
+              ++m_debugLastL1SpfSkippedNonType1;
               continue;
             }
           uint32_t v = link.m_linkId;
           auto metric = link.m_metric;
+          if (m_routerLsdb.find (v) == m_routerLsdb.end ())
+            {
+              ++m_debugLastL1SpfSkippedUnresolvedLinkId;
+              continue;
+            }
+          spfCandidateEdges.emplace (u, v, metric);
+          ++m_debugLastL1SpfUsedLinks;
           if (distanceTo.find (v) == distanceTo.end () || w + metric < distanceTo[v])
             {
               distanceTo[v] = w + metric;
@@ -48,14 +69,20 @@ OspfApp::UpdateL1ShortestPath ()
             }
         }
     }
+  m_debugLastSpfCandidateEdges.assign (spfCandidateEdges.begin (), spfCandidateEdges.end ());
 
   // Compute next hops for each destination
+  m_debugLastL1Distance[m_routerId.Get ()] = 0;
   for (auto &[remoteRouterId, routerLsa] : m_routerLsdb)
     {
+      (void)routerLsa;
       if (prevHop.find (remoteRouterId) == prevHop.end ())
         {
           continue;
         }
+
+      m_debugLastL1Distance[remoteRouterId] = distanceTo[remoteRouterId];
+      m_debugLastL1Parent[remoteRouterId] = prevHop[remoteRouterId];
 
       // Find first hop
       uint32_t v = remoteRouterId;
@@ -98,6 +125,7 @@ OspfApp::UpdateL1ShortestPath ()
           continue;
         }
 
+      m_debugLastL1NextHop[remoteRouterId] = v;
       m_l1NextHop[remoteRouterId] = NextHop (ifIndex, ipAddress, distanceTo[remoteRouterId]);
     }
 
@@ -165,6 +193,7 @@ void
 OspfApp::UpdateL2ShortestPath ()
 {
   NS_LOG_FUNCTION (this);
+  ++m_debugUpdateL2SpfCallCount;
   // Area-graph proxy path computation is intentionally disabled.
   m_l2NextHop.clear ();
   UpdateRouting ();
