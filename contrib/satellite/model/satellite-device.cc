@@ -21,6 +21,7 @@ namespace ns3
 NS_LOG_COMPONENT_DEFINE("satelliteNetDevice");
 
 NS_OBJECT_ENSURE_REGISTERED(satelliteNetDevice);
+satelliteNetDevice::ForwardTraceCallback satelliteNetDevice::m_forwardTraceCallback;
 
 TypeId
 satelliteNetDevice::GetTypeId()
@@ -45,6 +46,12 @@ satelliteNetDevice::GetTypeId()
                           MakeUintegerAccessor(&satelliteNetDevice::m_flags),
                           MakeUintegerChecker<uint16_t>());
     return tid;
+}
+
+void
+satelliteNetDevice::SetForwardTraceCallback(ForwardTraceCallback callback)
+{
+    m_forwardTraceCallback = std::move(callback);
 }
 
 satelliteNetDevice::satelliteNetDevice()
@@ -541,15 +548,79 @@ satelliteNetDevice::RunThroughFlowTable(Ptr<Packet> packet)
     // 提取 IPv4 头部
     Ipv4Header header;
     packet->PeekHeader(header);
+    Ipv4Address srcIp = header.GetSource();
     Ipv4Address dstIp = header.GetDestination();
 
     // 从标签中获取FlowID
     uint32_t flowId = GetPacketFlowId(packet);
+    const bool hasFlowTag = (flowId != 9999999);
+    uint32_t sequence = 0;
+    const bool hasSequence = TryGetPacketSequence(packet, sequence);
 
+    const auto debugMatch = m_flowTable->LookupFlowForDebug(dstIp, flowId, true);
     // 查找匹配的流表条目
     std::pair<int, Ipv4Address> out = m_flowTable->MatchFlowForSatellite(dstIp, flowId);
     int outport = out.first;
     Ipv4Address gw = out.second;
+
+    std::string action = "unknown";
+    std::string reason = "unknown";
+    if (outport >= 0)
+    {
+        action = "forward";
+        reason = debugMatch.matched ? "matched_flow_entry" : "forward_without_debug_match";
+    }
+    else if (outport == -1)
+    {
+        action = "drop";
+        reason = "matched_drop_rule";
+    }
+    else if (outport == -3)
+    {
+        action = "change";
+        reason = "matched_change_rule";
+    }
+    else if (outport == -4)
+    {
+        action = "drop";
+        reason = "old_flow_blocked_on_satellite_downlink";
+    }
+    else if (outport == -100)
+    {
+        action = "drop";
+        reason = "no_matching_flow_entry";
+    }
+    else
+    {
+        action = "drop";
+        reason = "unknown_negative_outport";
+    }
+
+    if (m_forwardTraceCallback)
+    {
+        ForwardDecisionTrace trace;
+        trace.timeSeconds = Simulator::Now().GetSeconds();
+        trace.packetUid = packet ? packet->GetUid() : 0;
+        trace.flowId = flowId;
+        trace.hasFlowTag = hasFlowTag;
+        trace.sequence = sequence;
+        trace.hasSequence = hasSequence;
+        trace.currentNodeId = m_node ? m_node->GetId() : UINT32_MAX;
+        trace.srcIp = srcIp;
+        trace.dstIp = dstIp;
+        trace.matched = debugMatch.matched;
+        trace.matchedByFlowId = debugMatch.matchedByFlowId;
+        trace.matchedFromOldTable = debugMatch.fromOldTable;
+        trace.blockedOldSatelliteDownlink = debugMatch.blockedOldSatelliteDownlink;
+        trace.matchedKey = debugMatch.matchedKey;
+        trace.action = action;
+        trace.outputPort = outport;
+        trace.outNodeIndex = debugMatch.matched ? debugMatch.entry.outNodeIndex : -1;
+        trace.nextHopIp = (outport >= 0) ? gw : (debugMatch.matched ? debugMatch.entry.gwIp
+                                                                     : Ipv4Address::GetZero());
+        trace.reason = reason;
+        m_forwardTraceCallback(trace);
+    }
     // std::cout<<"gw: "<<gw<<std::endl;
     // if(flowId == 0){
     //     outport = -1;
@@ -870,6 +941,26 @@ satelliteNetDevice::SetFlowTable(std::vector<std::string> flowtable)
             }
         }
     }
+}
+
+std::vector<std::pair<uint32_t, FlowEntry>>
+satelliteNetDevice::ExportFlowTableEntries() const
+{
+    if (!m_flowTable)
+    {
+        return {};
+    }
+    return m_flowTable->ExportNewFlowEntries();
+}
+
+std::vector<std::pair<uint32_t, FlowEntry>>
+satelliteNetDevice::ExportOldFlowTableEntries() const
+{
+    if (!m_flowTable)
+    {
+        return {};
+    }
+    return m_flowTable->ExportOldFlowEntries();
 }
 
 } // namespace ns3

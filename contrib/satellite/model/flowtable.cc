@@ -84,6 +84,39 @@ FlowTable::FindEntryInTable(const std::unordered_map<uint32_t, FlowEntry>& table
     return nullptr;
 }
 
+const std::pair<const uint32_t, FlowEntry>*
+FlowTable::FindEntryWithKeyInTable(const std::unordered_map<uint32_t, FlowEntry>& table,
+                                   Ipv4Address dstIp,
+                                   uint32_t flowId,
+                                   bool* matchedByFlowId) const
+{
+    if (matchedByFlowId)
+    {
+        *matchedByFlowId = false;
+    }
+
+    if (flowId != 9999999)
+    {
+        auto it = table.find(flowId);
+        if (it != table.end())
+        {
+            if (matchedByFlowId)
+            {
+                *matchedByFlowId = true;
+            }
+            return &(*it);
+        }
+    }
+
+    auto it = table.find(dstIp.Get());
+    if (it != table.end())
+    {
+        return &(*it);
+    }
+
+    return nullptr;
+}
+
 std::pair<int, Ipv4Address>
 FlowTable::MatchInTable(const std::unordered_map<uint32_t, FlowEntry>& table,
                         Ipv4Address dstIp,
@@ -201,6 +234,69 @@ FlowTable::ClearFlowTable()
     // 每次更新时将当前 new 变为 old，然后写入新的 new。
     m_oldFlowEntries = std::move(m_newFlowEntries);
     m_newFlowEntries.clear();
+}
+
+std::vector<std::pair<uint32_t, FlowEntry>>
+FlowTable::ExportNewFlowEntries() const
+{
+    std::vector<std::pair<uint32_t, FlowEntry>> entries;
+    entries.reserve(m_newFlowEntries.size());
+    for (const auto& [key, entry] : m_newFlowEntries)
+    {
+        entries.emplace_back(key, entry);
+    }
+    std::sort(entries.begin(),
+              entries.end(),
+              [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+    return entries;
+}
+
+std::vector<std::pair<uint32_t, FlowEntry>>
+FlowTable::ExportOldFlowEntries() const
+{
+    std::vector<std::pair<uint32_t, FlowEntry>> entries;
+    entries.reserve(m_oldFlowEntries.size());
+    for (const auto& [key, entry] : m_oldFlowEntries)
+    {
+        entries.emplace_back(key, entry);
+    }
+    std::sort(entries.begin(),
+              entries.end(),
+              [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+    return entries;
+}
+
+FlowTable::DebugMatchResult
+FlowTable::LookupFlowForDebug(Ipv4Address dstIp, uint32_t flowId, bool forSatellite) const
+{
+    DebugMatchResult result;
+
+    bool matchedByFlowId = false;
+    const auto* newEntry = FindEntryWithKeyInTable(m_newFlowEntries, dstIp, flowId, &matchedByFlowId);
+    if (newEntry != nullptr)
+    {
+        result.matched = true;
+        result.fromOldTable = false;
+        result.matchedByFlowId = matchedByFlowId;
+        result.matchedKey = newEntry->first;
+        result.entry = newEntry->second;
+        return result;
+    }
+
+    const auto* oldEntry = FindEntryWithKeyInTable(m_oldFlowEntries, dstIp, flowId, &matchedByFlowId);
+    if (oldEntry == nullptr)
+    {
+        return result;
+    }
+
+    result.matched = true;
+    result.fromOldTable = true;
+    result.matchedByFlowId = matchedByFlowId;
+    result.matchedKey = oldEntry->first;
+    result.entry = oldEntry->second;
+    result.blockedOldSatelliteDownlink =
+        forSatellite && oldEntry->second.outputPort >= 0 && oldEntry->second.outputPort < 6;
+    return result;
 }
 
 } // namespace ns3
