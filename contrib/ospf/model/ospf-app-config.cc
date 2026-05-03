@@ -313,21 +313,39 @@ OspfApp::LookupRoute (Ipv4Address destination, Ipv4RoutingTableEntry& route, uin
   for (uint32_t i = 0; i < m_routing->GetNRoutes (); ++i)
     {
       Ipv4RoutingTableEntry entry = m_routing->GetRoute (i);
-      if (!entry.IsNetwork ())
+      bool matched = false;
+      uint16_t maskLen = 0;
+
+      if (entry.IsNetwork ())
+        {
+          const Ipv4Address network = entry.GetDestNetwork ();
+          const Ipv4Mask mask = entry.GetDestNetworkMask ();
+          if (mask.IsMatch (destination, network))
+            {
+              matched = true;
+              maskLen = mask.GetPrefixLength ();
+            }
+        }
+      else if (entry.IsHost () && entry.GetDest () == destination)
+        {
+          matched = true;
+          maskLen = 32;
+        }
+      else if (entry.IsDefault ())
+        {
+          matched = true;
+          maskLen = 0;
+        }
+
+      if (!matched)
         {
           continue;
         }
 
-      const Ipv4Address network = entry.GetDestNetwork ();
-      const Ipv4Mask mask = entry.GetDestNetworkMask ();
-      if (!mask.IsMatch (destination, network))
-        {
-          continue;
-        }
-
-      const uint16_t maskLen = mask.GetPrefixLength ();
       const uint32_t entryMetric = m_routing->GetMetric (i);
-      if (!foundMatch || maskLen > bestMaskLen || (maskLen == bestMaskLen && entryMetric < bestMetric))
+      if (!foundMatch ||
+          maskLen > bestMaskLen ||
+          (maskLen == bestMaskLen && entryMetric < bestMetric))
         {
           foundMatch = true;
           bestMaskLen = maskLen;
@@ -345,6 +363,87 @@ OspfApp::LookupRoute (Ipv4Address destination, Ipv4RoutingTableEntry& route, uin
   metric = bestMetric;
   return true;
 }
+
+
+bool
+OspfApp::LookupEqualCostRoutes (Ipv4Address destination,
+                                std::vector<Ipv4RoutingTableEntry>& routes,
+                                uint32_t& metric) const
+{
+  routes.clear ();
+  metric = 0;
+
+  if (m_routing == nullptr)
+    {
+      return false;
+    }
+
+  bool foundMatch = false;
+  uint16_t bestMaskLen = 0;
+  uint32_t bestMetric = std::numeric_limits<uint32_t>::max ();
+  std::vector<Ipv4RoutingTableEntry> candidates;
+
+  for (uint32_t i = 0; i < m_routing->GetNRoutes (); ++i)
+    {
+      Ipv4RoutingTableEntry entry = m_routing->GetRoute (i);
+      bool matched = false;
+      uint16_t maskLen = 0;
+
+      if (entry.IsNetwork ())
+        {
+          const Ipv4Address network = entry.GetDestNetwork ();
+          const Ipv4Mask mask = entry.GetDestNetworkMask ();
+          if (mask.IsMatch (destination, network))
+            {
+              matched = true;
+              maskLen = mask.GetPrefixLength ();
+            }
+        }
+      else if (entry.IsHost () && entry.GetDest () == destination)
+        {
+          matched = true;
+          maskLen = 32;
+        }
+      else if (entry.IsDefault ())
+        {
+          matched = true;
+          maskLen = 0;
+        }
+
+      if (!matched)
+        {
+          continue;
+        }
+
+      const uint32_t entryMetric = m_routing->GetMetric (i);
+
+      if (!foundMatch ||
+          maskLen > bestMaskLen ||
+          (maskLen == bestMaskLen && entryMetric < bestMetric))
+        {
+          foundMatch = true;
+          bestMaskLen = maskLen;
+          bestMetric = entryMetric;
+          candidates.clear ();
+          candidates.push_back (entry);
+        }
+      else if (maskLen == bestMaskLen && entryMetric == bestMetric)
+        {
+          candidates.push_back (entry);
+        }
+    }
+
+  if (!foundMatch || candidates.empty ())
+    {
+      routes.clear ();
+      return false;
+    }
+
+  routes = candidates;
+  metric = bestMetric;
+  return true;
+}
+
 
 /**
  * 设置OSPF应用绑定的网络设备

@@ -1,0 +1,162 @@
+/* -*- Mode:C++; c-file-style:"gnu"; indent-tabs-mode:nil; -*- */
+
+#include "rsvp-mr-udp-receiver.h"
+
+#include "rsvp-flow-tag.h"
+
+#include "ns3/inet-socket-address.h"
+#include "ns3/log.h"
+#include "ns3/packet.h"
+#include "ns3/socket.h"
+#include "ns3/uinteger.h"
+#include "ns3/udp-socket-factory.h"
+
+namespace ns3
+{
+
+NS_LOG_COMPONENT_DEFINE("RsvpMrUdpReceiver");
+
+NS_OBJECT_ENSURE_REGISTERED(RsvpMrUdpReceiver);
+
+TypeId
+RsvpMrUdpReceiver::GetTypeId()
+{
+    static TypeId tid = TypeId("ns3::RsvpMrUdpReceiver")
+                            .SetParent<Application>()
+                            .SetGroupName("Rsvp")
+                            .AddConstructor<RsvpMrUdpReceiver>()
+                            .AddAttribute("ListenPort",
+                                          "UDP listen port.",
+                                          UintegerValue(11001),
+                                          MakeUintegerAccessor(&RsvpMrUdpReceiver::m_listenPort),
+                                          MakeUintegerChecker<uint16_t>())
+                            .AddAttribute("WindowSize",
+                                          "Duplicate suppression window size (sequence keys).",
+                                          UintegerValue(4096),
+                                          MakeUintegerAccessor(&RsvpMrUdpReceiver::m_windowSize),
+                                          MakeUintegerChecker<uint32_t>(1));
+    return tid;
+}
+
+RsvpMrUdpReceiver::RsvpMrUdpReceiver()
+    : m_socket(nullptr),
+      m_listenPort(11001),
+      m_windowSize(4096),
+      m_totalRx(0),
+      m_uniqueRx(0),
+      m_duplicateRx(0)
+{
+}
+
+RsvpMrUdpReceiver::~RsvpMrUdpReceiver() = default;
+
+void
+RsvpMrUdpReceiver::StartApplication()
+{
+    if (!m_socket)
+    {
+        m_socket = Socket::CreateSocket(GetNode(), UdpSocketFactory::GetTypeId());
+    }
+
+    NS_ABORT_MSG_IF(m_socket->Bind(InetSocketAddress(Ipv4Address::GetAny(), m_listenPort)) < 0,
+                    "RsvpMrUdpReceiver bind failed");
+    m_socket->SetRecvCallback(MakeCallback(&RsvpMrUdpReceiver::HandleRead, this));
+}
+
+void
+RsvpMrUdpReceiver::StopApplication()
+{
+    if (m_socket)
+    {
+        m_socket->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+        m_socket->Close();
+        m_socket = nullptr;
+    }
+}
+
+void
+RsvpMrUdpReceiver::DoDispose()
+{
+    StopApplication();
+    m_pathRxCount.clear();
+    m_recentKeys.clear();
+    m_recentKeySet.clear();
+    Application::DoDispose();
+}
+
+void
+RsvpMrUdpReceiver::HandleRead(Ptr<Socket> socket)
+{
+    Address from;
+    Ptr<Packet> packet;
+    while ((packet = socket->RecvFrom(from)))
+    {
+        (void)from;
+        if (packet->GetSize() == 0)
+        {
+            continue;
+        }
+
+        ++m_totalRx;
+        RsvpFlowTag flowTag;
+        if (!packet->PeekPacketTag(flowTag) || !flowTag.IsMrEnabled())
+        {
+            ++m_uniqueRx;
+            continue;
+        }
+
+        const uint32_t pathId = flowTag.GetMrPathId();
+        ++m_pathRxCount[pathId];
+
+        const uint64_t key = (static_cast<uint64_t>(flowTag.GetMrGroupId()) << 32) |
+                             static_cast<uint64_t>(flowTag.GetMrSequence());
+        if (m_recentKeySet.find(key) == m_recentKeySet.end())
+        {
+            ++m_uniqueRx;
+            m_recentKeys.push_back(key);
+            m_recentKeySet.insert(key);
+
+            while (m_recentKeys.size() > m_windowSize)
+            {
+                const uint64_t oldKey = m_recentKeys.front();
+                m_recentKeys.pop_front();
+                m_recentKeySet.erase(oldKey);
+            }
+        }
+        else
+        {
+            ++m_duplicateRx;
+        }
+    }
+}
+
+uint64_t
+RsvpMrUdpReceiver::GetUniqueRx() const
+{
+    return m_uniqueRx;
+}
+
+uint64_t
+RsvpMrUdpReceiver::GetDuplicateRx() const
+{
+    return m_duplicateRx;
+}
+
+uint64_t
+RsvpMrUdpReceiver::GetTotalRx() const
+{
+    return m_totalRx;
+}
+
+uint64_t
+RsvpMrUdpReceiver::GetPathRxCount(uint32_t pathId) const
+{
+    auto it = m_pathRxCount.find(pathId);
+    if (it == m_pathRxCount.end())
+    {
+        return 0;
+    }
+    return it->second;
+}
+
+} // namespace ns3

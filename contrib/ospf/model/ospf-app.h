@@ -131,6 +131,22 @@ public:
    * \return true when a matching route is found
    */
   bool LookupRoute (Ipv4Address destination, Ipv4RoutingTableEntry& route, uint32_t& metric) const;
+
+  /**
+   * \brief Lookup all equal-cost best routes for a destination host address.
+   *
+   * Selection rule:
+   * 1) longest prefix match;
+   * 2) among the best prefix length, keep all routes with minimum metric.
+   *
+   * \param destination destination host address to lookup
+   * \param routes output equal-cost best routes
+   * \param metric output minimum metric shared by returned routes
+   * \return true when at least one matching route is found
+   */
+  bool LookupEqualCostRoutes (Ipv4Address destination,
+                              std::vector<Ipv4RoutingTableEntry>& routes,
+                              uint32_t& metric) const;
   
   /**
    * \brief Register network devices as OSPF interfaces.Abs

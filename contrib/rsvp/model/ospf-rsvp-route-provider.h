@@ -1,0 +1,187 @@
+/* -*- Mode:C++; c-file-style:"gnu"; indent-tabs-mode:nil; -*- */
+#ifndef OSPF_RSVP_ROUTE_PROVIDER_H
+#define OSPF_RSVP_ROUTE_PROVIDER_H
+
+#include "rsvp-route-provider.h"
+
+#include "ns3/ipv4-address.h"
+#include "ns3/ptr.h"
+
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace ns3
+{
+
+class Node;
+class OspfApp;
+
+/**
+ * \ingroup applications
+ * \brief OSPF 到 RSVP 路由查询结果的适配器。
+ *
+ * RSVP 在当前实现中只需要“下一跳 + 出接口 + 度量”这类转发线索。
+ * 该类将 OspfApp 的查路结果转换为 RsvpRouteProvider::RouteResult，
+ * 使 RSVP 控制面无需直接依赖 OSPF 细节。
+ *
+ * \note 当前模型只覆盖简化 unicast 场景。
+ */
+class OspfRsvpRouteProvider : public RsvpRouteProvider
+{
+  public:
+    struct MrPathEntry
+    {
+        uint32_t srcNodeId = 0;
+        uint32_t dstNodeId = 0;
+        uint32_t pathId = 1;
+        uint32_t currentNodeId = 0;
+        uint32_t nextHopNodeId = 0;
+        Ipv4Address nextHopAddress = Ipv4Address::GetAny();
+        // Placeholder metric for first implementation: currently uses total hop count of the path.
+        uint32_t cost = 0;
+        std::vector<uint32_t> pathNodes;
+    };
+
+    static TypeId GetTypeId();
+
+    OspfRsvpRouteProvider();
+    ~OspfRsvpRouteProvider() override;
+
+    /**
+     * \brief 绑定 OspfApp 以执行 LookupRoute 查询。
+     */
+    void SetOspfApp(Ptr<OspfApp> ospf);
+    Ptr<OspfApp> GetOspfApp() const;
+
+    /**
+     * \brief 绑定所属节点，用于解析出接口对应的本地地址。
+     */
+    void SetNode(Ptr<Node> node);
+    Ptr<Node> GetNode() const;
+
+    /**
+     * \brief 查询 destination 的下一跳。
+     *
+     * 若 OSPF 返回 gateway=0.0.0.0（直连），实现会将 nextHop 解析为
+     * destination，以满足 RSVP 发送控制消息时对“具体下一跳地址”的需要。
+     */
+    RouteResult Lookup(Ipv4Address destination) const override;
+    std::vector<RsvpNextHop> GetEqualCostNextHops(Ipv4Address destination,
+                                                   uint32_t maxPaths) const override;
+
+    /**
+     * \brief Export OSPF primary path (fixed pathId=1) into MR path table.
+     *
+     * The method traces hop-by-hop from srcNodeId to dstNodeId using existing
+     * OSPF route lookup results on each node and stores the exported path table.
+     * On failure the previous record for (src,dst,pathId=1) is cleared.
+     */
+    bool BuildPrimaryMrPath(uint32_t srcNodeId, uint32_t dstNodeId);
+
+    /**
+     * \brief Build MR path entries up to maxPaths (1..3).
+     *
+     * pathId=1 uses current OSPF route lookup trace.
+     * pathId=2/pathId=3 are computed on a local logical topology graph and do
+     * not modify real topology, OSPF LSDB, or normal OSPF routing table.
+     */
+    bool BuildMrPaths(uint32_t srcNodeId, uint32_t dstNodeId, uint32_t maxPaths);
+
+    /**
+     * \brief Build one MR pathId.
+     *
+     * - pathId=1: same behavior as BuildPrimaryMrPath().
+     * - pathId=2/3: edge-blocking SPF on local logical topology.
+     *   Shared nodes are allowed; link overlap is minimized first.
+     */
+    bool BuildMrPath(uint32_t srcNodeId, uint32_t dstNodeId, uint32_t pathId);
+
+    /**
+     * \brief Build alternate MR paths (pathId=2/pathId=3) up to maxPaths.
+     */
+    bool BuildAlternateMrPaths(uint32_t srcNodeId, uint32_t dstNodeId, uint32_t maxPaths);
+
+    bool HasMrPath(uint32_t srcNodeId, uint32_t dstNodeId, uint32_t pathId) const;
+
+    std::vector<MrPathEntry> GetMrPathEntries(uint32_t srcNodeId,
+                                              uint32_t dstNodeId,
+                                              uint32_t pathId) const;
+
+    std::vector<uint32_t> GetMrPathNodes(uint32_t srcNodeId,
+                                         uint32_t dstNodeId,
+                                         uint32_t pathId) const;
+
+  private:
+    struct MrPathKey
+    {
+        uint32_t srcNodeId = 0;
+        uint32_t dstNodeId = 0;
+        uint32_t pathId = 0;
+
+        bool operator<(const MrPathKey& other) const;
+    };
+
+    static constexpr uint32_t MR_PRIMARY_PATH_ID = 1;
+    static constexpr uint32_t MR_ALTERNATE_PATH2_ID = 2;
+    static constexpr uint32_t MR_ALTERNATE_PATH3_ID = 3;
+    static constexpr uint32_t MR_MAX_PATH_ID = 3;
+
+    struct EdgeKey
+    {
+        uint32_t a = 0;
+        uint32_t b = 0;
+
+        bool operator<(const EdgeKey& other) const;
+        bool operator==(const EdgeKey& other) const;
+    };
+
+    using LogicalAdjacency = std::map<uint32_t, std::set<uint32_t>>;
+    using EdgeSequence = std::vector<EdgeKey>;
+
+    Ptr<OspfApp> FindOspfAppOnNode(Ptr<Node> node) const;
+    Ptr<Node> FindNodeById(uint32_t nodeId) const;
+    Ipv4Address ResolvePrimaryAddress(Ptr<Node> node) const;
+    bool ResolveNodeIdByAddress(Ipv4Address address, uint32_t& nodeId) const;
+    bool ResolveNextHopAddressOnLink(uint32_t currentNodeId,
+                                     uint32_t nextHopNodeId,
+                                     Ipv4Address& nextHopAddress) const;
+    LogicalAdjacency BuildLogicalTopologyGraph() const;
+    bool ComputeShortestPathOnLogicalGraph(const LogicalAdjacency& graph,
+                                           uint32_t srcNodeId,
+                                           uint32_t dstNodeId,
+                                           const std::set<EdgeKey>& blockedEdges,
+                                           std::vector<uint32_t>& pathNodes) const;
+    bool BuildMrPathEntriesFromNodes(uint32_t srcNodeId,
+                                     uint32_t dstNodeId,
+                                     uint32_t pathId,
+                                     const std::vector<uint32_t>& pathNodes,
+                                     std::vector<MrPathEntry>& entries) const;
+    EdgeKey MakeEdgeKey(uint32_t u, uint32_t v) const;
+    std::set<EdgeKey> CollectPathEdges(const std::vector<uint32_t>& pathNodes) const;
+    EdgeSequence BuildPathEdgeSequence(const std::vector<uint32_t>& pathNodes) const;
+    // Deterministic blocked-edge recovery order for stable tests:
+    // restore larger physical link key (minNodeId,maxNodeId) first.
+    std::vector<EdgeKey> BuildDeterministicRestoreOrder(const std::set<EdgeKey>& blockedEdges) const;
+    bool IsDuplicateAgainst(const EdgeSequence& candidateEdges,
+                            const std::vector<EdgeSequence>& existingEdgeSequences) const;
+    bool FindAlternatePathWithRelaxation(const LogicalAdjacency& graph,
+                                         uint32_t srcNodeId,
+                                         uint32_t dstNodeId,
+                                         const std::set<EdgeKey>& initialBlockedEdges,
+                                         const std::vector<EdgeSequence>& existingEdgeSequences,
+                                         std::vector<uint32_t>& outPathNodes) const;
+    std::string PathNodesToString(const std::vector<uint32_t>& pathNodes) const;
+    MrPathKey MakeMrPathKey(uint32_t srcNodeId, uint32_t dstNodeId, uint32_t pathId) const;
+
+    Ipv4Address ResolveLocalAddress(uint32_t interfaceIndex) const;
+
+    Ptr<OspfApp> m_ospf;
+    Ptr<Node> m_node;
+    std::map<MrPathKey, std::vector<MrPathEntry>> m_mrPathTable;
+};
+
+} // namespace ns3
+
+#endif /* OSPF_RSVP_ROUTE_PROVIDER_H */

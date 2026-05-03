@@ -1,0 +1,43 @@
+build_lib(
+    LIBNAME rsvp
+    SOURCE_FILES
+        model/rsvp-flow-tag.cc
+        model/rsvp-qos-forwarder.cc
+        model/rsvp-tagged-udp-client.cc
+        model/rsvp-tagged-udp-server.cc
+        model/rsvp-mr-udp-receiver.cc
+        model/rsvp-app.cc
+        model/rsvp-header.cc
+        model/rsvp-route-provider.cc
+        model/ospf-rsvp-route-provider.cc
+        helper/rsvp-app-helper.cc
+        helper/rsvp-scenario-helper.cc
+        helper/rsvp-mr-path-installer.cc
+    HEADER_FILES
+        model/rsvp-flow-tag.h
+        model/rsvp-qos-forwarder.h
+        model/rsvp-tagged-udp-client.h
+        model/rsvp-tagged-udp-server.h
+        model/rsvp-mr-udp-receiver.h
+        model/rsvp-app.h
+        model/rsvp-header.h
+        model/rsvp-route-provider.h
+        model/ospf-rsvp-route-provider.h
+        helper/rsvp-app-helper.h
+        helper/rsvp-scenario-helper.h
+        helper/rsvp-mr-path-installer.h
+    LIBRARIES_TO_LINK
+        ${libcore}
+        ${libnetwork}
+        ${libapplications}
+        ${libinternet}
+        ${libpoint-to-point}
+        ${libospf}
+    TEST_SOURCES
+        test/rsvp-test-suite.cc
+        test/rsvp-functional-test.cc
+        test/rsvp-header-wireformat-test.cc
+        test/rsvp-qos-forwarder-test.cc
+        test/rsvp-route-provider-test.cc
+        test/rsvp-mr-basic-test.cc
+)
