@@ -7,6 +7,7 @@
 #include "ns3/application.h"
 #include "ns3/data-rate.h"
 #include "ns3/event-id.h"
+#include "rsvp-qos-forwarder.h"
 
 namespace ns3
 {
@@ -44,6 +45,13 @@ class RsvpTaggedUdpClient : public Application
     void SetIsReserved(bool isReserved);
     void SetRsvpApp(Ptr<RsvpApp> rsvpApp);
     /**
+     * \brief 设置同节点本地 RsvpQosForwarder。
+     *
+     * 如果设置了该指针，SendPacket() 会直接调用 forwarder->EnqueuePacket(packet)，
+     * 不再依赖 UDP socket 把包回送到本节点 forwarder。
+     */
+    void SetLocalQosForwarder(Ptr<RsvpQosForwarder> forwarder);
+    /**
      * \brief 设置可选发送抖动，用于避免周期性 UDP 源与固定速率转发器发生相位锁定。
      */
     void SetSendJitter(bool enable, double fraction);
@@ -74,6 +82,7 @@ class RsvpTaggedUdpClient : public Application
     uint32_t m_mrReplicaCount;
     uint32_t m_mrSequence;
     Ptr<RsvpApp> m_rsvpApp;
+    Ptr<RsvpQosForwarder> m_localQosForwarder;
     uint64_t m_originalTxPackets;
     uint64_t m_replicaTxPackets;
     EventId m_sendEvent;

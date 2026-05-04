@@ -40,6 +40,8 @@
 #include <vector>
 #include <filesystem>
 #include <string>
+#include <limits>
+#include <algorithm>
 
 
 namespace ns3
@@ -105,6 +107,10 @@ MyUdpServer::MyUdpServer()
    NS_LOG_FUNCTION(this);
    m_received = 0;
    m_receivedBytes = 0;
+   m_delaySampleCount = 0;
+   m_delaySumMs = 0.0;
+   m_delayMinMs = std::numeric_limits<double>::max();
+   m_delayMaxMs = 0.0;
 }
 
 MyUdpServer::~MyUdpServer()
@@ -149,6 +155,69 @@ MyUdpServer::GetReceivedBytes() const
 {
    NS_LOG_FUNCTION(this);
    return m_receivedBytes;
+}
+
+uint64_t
+MyUdpServer::GetDelaySampleCount() const
+{
+   return m_delaySampleCount;
+}
+
+double
+MyUdpServer::GetDelaySumMs() const
+{
+   return m_delaySumMs;
+}
+
+double
+MyUdpServer::GetAverageDelayMs() const
+{
+   return m_delaySampleCount == 0 ? 0.0 : m_delaySumMs / static_cast<double>(m_delaySampleCount);
+}
+
+double
+MyUdpServer::GetMinDelayMs() const
+{
+   return m_delaySampleCount == 0 ? 0.0 : m_delayMinMs;
+}
+
+double
+MyUdpServer::GetMaxDelayMs() const
+{
+   return m_delaySampleCount == 0 ? 0.0 : m_delayMaxMs;
+}
+
+uint64_t
+MyUdpServer::GetDelaySampleCountByFlowId(uint32_t flowId) const
+{
+   auto it = m_delaySampleCountByFlowId.find(flowId);
+   return it == m_delaySampleCountByFlowId.end() ? 0 : it->second;
+}
+
+double
+MyUdpServer::GetAverageDelayMsByFlowId(uint32_t flowId) const
+{
+   auto countIt = m_delaySampleCountByFlowId.find(flowId);
+   auto sumIt = m_delaySumMsByFlowId.find(flowId);
+   if (countIt == m_delaySampleCountByFlowId.end() || sumIt == m_delaySumMsByFlowId.end() || countIt->second == 0)
+   {
+      return 0.0;
+   }
+   return sumIt->second / static_cast<double>(countIt->second);
+}
+
+double
+MyUdpServer::GetMinDelayMsByFlowId(uint32_t flowId) const
+{
+   auto it = m_delayMinMsByFlowId.find(flowId);
+   return it == m_delayMinMsByFlowId.end() ? 0.0 : it->second;
+}
+
+double
+MyUdpServer::GetMaxDelayMsByFlowId(uint32_t flowId) const
+{
+   auto it = m_delayMaxMsByFlowId.find(flowId);
+   return it == m_delayMaxMsByFlowId.end() ? 0.0 : it->second;
 }
 
 uint64_t
@@ -268,12 +337,39 @@ MyUdpServer::HandleRead(Ptr<Socket> socket)
            SeqTsHeader seqTs;
            packet->RemoveHeader(seqTs);//删除SeqTsHeader头，得到当前数据包的序号
            uint32_t currentSequenceNumber = seqTs.GetSeq();//获取当前数据包的序号
+           const double delayMs = (Simulator::Now() - seqTs.GetTs()).GetSeconds() * 1000.0;
+           ++m_delaySampleCount;
+           m_delaySumMs += delayMs;
+           m_delayMinMs = std::min(m_delayMinMs, delayMs);
+           m_delayMaxMs = std::max(m_delayMaxMs, delayMs);
            FlowIdTag flowIdTag;
            uint32_t flowId = 0;
            if (packet->PeekPacketTag(flowIdTag))
            {
                flowId = flowIdTag.GetFlowId();
            }
+           auto& flowDelayCount = m_delaySampleCountByFlowId[flowId];
+           auto& flowDelaySum = m_delaySumMsByFlowId[flowId];
+           auto minIt = m_delayMinMsByFlowId.find(flowId);
+           if (minIt == m_delayMinMsByFlowId.end())
+           {
+               m_delayMinMsByFlowId[flowId] = delayMs;
+           }
+           else
+           {
+               minIt->second = std::min(minIt->second, delayMs);
+           }
+           auto maxIt = m_delayMaxMsByFlowId.find(flowId);
+           if (maxIt == m_delayMaxMsByFlowId.end())
+           {
+               m_delayMaxMsByFlowId[flowId] = delayMs;
+           }
+           else
+           {
+               maxIt->second = std::max(maxIt->second, delayMs);
+           }
+           ++flowDelayCount;
+           flowDelaySum += delayMs;
            
            // 按 flowID 统计收包情况
            auto receivedIt = m_receivedByFlowId.find(flowId);

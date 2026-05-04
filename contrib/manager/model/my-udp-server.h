@@ -33,6 +33,7 @@
 #include <memory>
 #include <fstream>
 #include <vector>
+#include <limits>
 extern std::string algo_type;
 extern uint32_t numBusinesses;
 extern int orbitNum;
@@ -81,6 +82,51 @@ class MyUdpServer : public Application
     * \return the total received bytes
     */
    uint64_t GetReceivedBytes() const;
+
+   /**
+    * \brief Returns the number of delay samples.
+    */
+   uint64_t GetDelaySampleCount() const;
+
+   /**
+    * \brief Returns the sum of packet delays in milliseconds.
+    */
+   double GetDelaySumMs() const;
+
+   /**
+    * \brief Returns the average packet delay in milliseconds.
+    */
+   double GetAverageDelayMs() const;
+
+   /**
+    * \brief Returns the minimum packet delay in milliseconds.
+    */
+   double GetMinDelayMs() const;
+
+   /**
+    * \brief Returns the maximum packet delay in milliseconds.
+    */
+   double GetMaxDelayMs() const;
+
+   /**
+    * \brief Returns the number of delay samples for a specific flow ID.
+    */
+   uint64_t GetDelaySampleCountByFlowId(uint32_t flowId) const;
+
+   /**
+    * \brief Returns average delay for a specific flow ID in milliseconds.
+    */
+   double GetAverageDelayMsByFlowId(uint32_t flowId) const;
+
+   /**
+    * \brief Returns minimum delay for a specific flow ID in milliseconds.
+    */
+   double GetMinDelayMsByFlowId(uint32_t flowId) const;
+
+   /**
+    * \brief Returns maximum delay for a specific flow ID in milliseconds.
+    */
+   double GetMaxDelayMsByFlowId(uint32_t flowId) const;
 
    /**
     * \brief Returns the number of received packets for a specific flow ID
@@ -154,6 +200,10 @@ class MyUdpServer : public Application
    Ptr<Socket> m_socket6;           //!< IPv6 Socket
    uint64_t m_received;             //!< Number of received packets
    uint64_t m_receivedBytes;        //!< Number of received bytes
+   uint64_t m_delaySampleCount;     //!< Number of packet delay samples
+   double m_delaySumMs;             //!< Sum of packet delays in milliseconds
+   double m_delayMinMs;             //!< Minimum packet delay in milliseconds
+   double m_delayMaxMs;             //!< Maximum packet delay in milliseconds
    PacketLossCounter m_lossCounter; //!< Lost packet counter
    // 将文件名中的LBBD替换为FlowTrace，并改存到 data-业务数 目录
    std::string outfile = "Statistics_874/data-" + std::to_string(numBusinesses) + "/Server_Trace_" + std::to_string(orbitNum) + "_" + std::to_string(orbitSat) + "_" + (algo_type == "LBBD" ? std::string("FlowTrace") : algo_type) + "_" + std::to_string(numBusinesses) + ".txt";
@@ -162,6 +212,10 @@ class MyUdpServer : public Application
    // 按 flowID 统计收包情况
    std::map<uint32_t, uint64_t> m_receivedByFlowId;  //!< Number of received packets by flow ID
    std::map<uint32_t, uint64_t> m_receivedBytesByFlowId; //!< Number of received bytes by flow ID
+   std::map<uint32_t, uint64_t> m_delaySampleCountByFlowId; //!< Delay samples by flow ID
+   std::map<uint32_t, double> m_delaySumMsByFlowId; //!< Delay sum by flow ID in milliseconds
+   std::map<uint32_t, double> m_delayMinMsByFlowId; //!< Minimum delay by flow ID in milliseconds
+   std::map<uint32_t, double> m_delayMaxMsByFlowId; //!< Maximum delay by flow ID in milliseconds
    std::map<uint32_t, std::unique_ptr<PacketLossCounter>> m_lossCounterByFlowId;  //!< Lost packet counter by flow ID
 
    // 文件写入相关成员变量

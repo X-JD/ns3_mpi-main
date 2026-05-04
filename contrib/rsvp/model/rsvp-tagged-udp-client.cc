@@ -4,6 +4,7 @@
 
 #include "rsvp-app.h"
 #include "rsvp-flow-tag.h"
+#include "ns3/seq-ts-header.h"
 
 #include "ns3/address.h"
 #include "ns3/boolean.h"
@@ -108,6 +109,7 @@ RsvpTaggedUdpClient::RsvpTaggedUdpClient()
       m_mrReplicaCount(0),
       m_mrSequence(1),
       m_rsvpApp(nullptr),
+      m_localQosForwarder(nullptr),
       m_originalTxPackets(0),
       m_replicaTxPackets(0),
       m_running(false)
@@ -143,6 +145,13 @@ RsvpTaggedUdpClient::SetRsvpApp(Ptr<RsvpApp> rsvpApp)
 {
     m_rsvpApp = rsvpApp;
 }
+
+void
+RsvpTaggedUdpClient::SetLocalQosForwarder(Ptr<RsvpQosForwarder> forwarder)
+{
+    m_localQosForwarder = forwarder;
+}
+
 
 void
 RsvpTaggedUdpClient::SetSendJitter(bool enable, double fraction)
@@ -252,7 +261,11 @@ RsvpTaggedUdpClient::SendPacket()
 
     for (uint32_t pathId : pathIds)
     {
-        Ptr<Packet> packet = Create<Packet>(m_packetSize);
+        SeqTsHeader seqTs;
+        seqTs.SetSeq(m_mrSequence);
+        NS_ABORT_IF(m_packetSize < seqTs.GetSerializedSize());
+        Ptr<Packet> packet = Create<Packet>(m_packetSize - seqTs.GetSerializedSize());
+        packet->AddHeader(seqTs);
         RsvpFlowTag flowTag;
         uint32_t sessionId = m_sessionId;
         if (m_enableMrRsvp)
@@ -268,7 +281,14 @@ RsvpTaggedUdpClient::SendPacket()
         flowTag.SetMrReplicaCount(replicaCount);
         packet->AddPacketTag(flowTag);
 
-        m_socket->Send(packet);
+        if (m_localQosForwarder)
+        {
+            m_localQosForwarder->EnqueuePacket(packet);
+        }
+        else
+        {
+            m_socket->Send(packet);
+        }
         ++m_replicaTxPackets;
     }
     if (m_enableMrRsvp)
