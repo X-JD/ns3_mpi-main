@@ -15,9 +15,58 @@
 #include "ns3/socket.h"
 #include "ns3/uinteger.h"
 #include "ns3/udp-socket-factory.h"
+#include "ns3/node.h"
+#include "ns3/ipv4.h"
+#include "ns3/node-list.h"
+
+#include <iostream>
 
 namespace ns3
 {
+
+namespace
+{
+
+bool
+IsAddressOnNode(Ptr<Node> node, Ipv4Address addr)
+{
+    if (!node || addr == Ipv4Address::GetAny())
+    {
+        return false;
+    }
+    Ptr<Ipv4> ipv4 = node->GetObject<Ipv4>();
+    if (!ipv4)
+    {
+        return false;
+    }
+    for (uint32_t i = 0; i < ipv4->GetNInterfaces(); ++i)
+    {
+        for (uint32_t j = 0; j < ipv4->GetNAddresses(i); ++j)
+        {
+            if (ipv4->GetAddress(i, j).GetLocal() == addr)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+uint32_t
+Ipv4AddressToNodeId(Ipv4Address addr)
+{
+    for (uint32_t i = 0; i < NodeList::GetNNodes(); ++i)
+    {
+        Ptr<Node> node = NodeList::GetNode(i);
+        if (IsAddressOnNode(node, addr))
+        {
+            return i;
+        }
+    }
+    return std::numeric_limits<uint32_t>::max();
+}
+
+} // anonymous namespace
 
 NS_LOG_COMPONENT_DEFINE("RsvpQosForwarder");
 
@@ -396,6 +445,10 @@ RsvpQosForwarder::TransmitNextPacket()
             }
         }
     }
+    else
+    {
+        // hop-by-hop disabled or best-effort: use fixed remote target
+    }
     if (!shouldDrop)
     {
         m_txSocket->SendTo(packet, 0, targetAddress);
@@ -519,6 +572,23 @@ RsvpQosForwarder::GetSessionReceiver(uint32_t sessionId) const
     return it->second;
 }
 
+bool
+RsvpQosForwarder::IsReceiverNodeAddress(uint32_t sessionId, Ipv4Address nextHop) const
+{
+    const Ipv4Address receiver = GetSessionReceiver(sessionId);
+    if (receiver == Ipv4Address::GetAny() || nextHop == Ipv4Address::GetAny())
+    {
+        return false;
+    }
+
+    Ptr<Node> receiverNode = NodeList::GetNode(Ipv4AddressToNodeId(receiver));
+    if (!receiverNode)
+    {
+        return false;
+    }
+    return IsAddressOnNode(receiverNode, nextHop);
+}
+
 RsvpQosForwarder::ForwarderRouteDecision
 RsvpQosForwarder::ResolveSessionRoute(uint32_t sessionId) const
 {
@@ -626,15 +696,13 @@ RsvpQosForwarder::ResolveForwardTarget(uint32_t sessionId, bool isProtected) con
         return target;
     }
 
-    if (decision.nextHop == decision.receiverAddress)
+    const bool receiverIsLocalToNextHop = IsReceiverNodeAddress(sessionId, decision.nextHop);
+    if (decision.nextHop == decision.receiverAddress || receiverIsLocalToNextHop)
     {
         target.found = true;
         target.nextHopIsReceiver = true;
         target.port = m_protectedRemotePort;
         target.address = InetSocketAddress(decision.receiverAddress, target.port);
-        NS_LOG_DEBUG("ResolveForwardTarget hop-by-hop direct receiver: session="
-                     << sessionId << " receiver=" << decision.receiverAddress
-                     << " port=" << target.port);
         return target;
     }
 

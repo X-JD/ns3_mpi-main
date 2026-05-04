@@ -78,6 +78,6 @@
     "duration": 20000,
     "time": 2
   },
-  "simulate_end": 86400,
+  "simulate_end": 1000,
   "algorithm_type": "Dijkstra"
 }

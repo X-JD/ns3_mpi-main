@@ -106,6 +106,7 @@ class RsvpQosForwarder : public Application
     void UnregisterSessionReceiver(uint32_t sessionId);
     bool HasSessionReceiver(uint32_t sessionId) const;
     Ipv4Address GetSessionReceiver(uint32_t sessionId) const;
+    bool IsReceiverNodeAddress(uint32_t sessionId, Ipv4Address nextHop) const;
     ForwarderRouteDecision ResolveSessionRoute(uint32_t sessionId) const;
     /**
      * \brief 开关 protected hop-by-hop 转发原型。
