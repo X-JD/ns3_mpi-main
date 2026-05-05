@@ -3709,17 +3709,6 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.client->SetAttribute("MrGroupId", UintegerValue(flow.mrGroupId));
         flow.client->SetAttribute("MrReplicaCount", UintegerValue(flow.pathCount));
         flow.client->SetRsvpApp(flow.senderRsvp);
-        auto localForwarderIt = flow.forwardersByNode.find(flow.srcNodeId);
-        if (localForwarderIt != flow.forwardersByNode.end() && localForwarderIt->second)
-        {
-            flow.client->SetLocalQosForwarder(localForwarderIt->second);
-        }
-        else
-        {
-            std::cerr << "高优先级MR-RSVP本地转发器未找到：业务ID businessId="
-                      << flow.businessId
-                      << "，源节点ID srcNodeId=" << flow.srcNodeId << std::endl;
-        }
         srcNode->AddApplication(flow.client);
         flow.client->SetStartTime(Seconds(startSeconds + 2.0));
         flow.client->SetStopTime(Seconds(std::max(startSeconds + 2.0, stopSeconds - 1.0)));
