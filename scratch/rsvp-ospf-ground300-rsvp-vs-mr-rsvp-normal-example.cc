@@ -9,7 +9,7 @@
  * - 通过 horizontalRows 显式控制拓扑水平环行数，默认连接第 1、2、3 行水平环；
  * - 通过 mrScenarioMode 明确选择三类 MR-RSVP 控制/数据面语义：稀疏真实降级、严格真实三路径、伪三路径管线验证；
  * - mrScenarioMode 不隐式改动拓扑；拓扑只由 horizontalRows 决定；
- * - 安装自定义 OSPF，并使用 OspfRsvpRouteProvider 为 RSVP/MR-RSVP 与 forwarder 提供路径信息；
+ * - 安装自定义 OSPF，并使用 OspfRsvpRouteProvider 为 RSVP/MR-RSVP 提供路径信息；
  * - 本实验只发送保障业务流；
  * - RSVP 模式：建立单路径 RSVP reservation，每个 original packet 只发送 1 份；
  * - MR-RSVP 模式：建立基础 RSVP reservation 后，由 RsvpApp 基于 OSPF MR path table 自动安装
@@ -22,7 +22,7 @@
  * - 本例程不是 no-RSVP baseline；
  * - 主路径链路故障通过在链路两端 NetDevice 上安装 RateErrorModel(rate=1.0) 模拟；
  * - 本例程不验证拥塞条件下的 QoS 抢占或带宽保障能力；
- * - RsvpQosForwarder 只作为应用层 hop-by-hop 转发原型使用，OutputRate 默认设为 100Mbps。
+ * - QoS 保障数据面使用设备层 RsvpSessionQueueDisc，不再经过应用层 QoS 转发器。
  */
 
 #include "ns3/applications-module.h"
@@ -36,7 +36,8 @@
 #include "ns3/point-to-point-module.h"
 #include "ns3/rsvp-app.h"
 #include "ns3/rsvp-mr-udp-receiver.h"
-#include "ns3/rsvp-qos-forwarder.h"
+#include "ns3/rsvp-module.h"
+#include "ns3/traffic-control-module.h"
 #include "ns3/rsvp-tagged-udp-client.h"
 #include "ns3/rsvp-tagged-udp-server.h"
 
@@ -489,48 +490,75 @@ PrintCheck(bool cond, const std::string& message)
     std::cout << (cond ? "PASS: " : "FAIL: ") << message << std::endl;
 }
 
-void
-SupplementMrChildReservations(const std::vector<Ptr<RsvpQosForwarder>>& forwarders,
-                               Ptr<OspfRsvpRouteProvider> senderProvider,
-                               uint32_t senderIndex,
-                               uint32_t receiverIndex,
-                               uint32_t baseSessionId,
-                               uint32_t mrPathCount,
-                               uint32_t perPathReservedBandwidthKbps,
-                               std::vector<uint32_t>& establishedPathIds,
-                               uint32_t& supplementedHopCount)
+uint32_t
+CountQosReservationsForSession(Ptr<RsvpQosState> qosState, uint32_t sessionId)
 {
-    supplementedHopCount = 0;
-
-    if (!senderProvider)
+    if (!qosState)
     {
-        return;
+        return 0;
     }
 
-    for (uint32_t pathId : establishedPathIds)
+    uint32_t count = 0;
+    for (uint32_t ifIndex : qosState->GetInterfacesWithReservations())
     {
-        if (pathId == 0 || pathId > mrPathCount)
+        const std::vector<uint32_t> sessions = qosState->GetReservedSessions(ifIndex);
+        if (std::find(sessions.begin(), sessions.end(), sessionId) != sessions.end())
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool
+HasQosReservationForSession(Ptr<RsvpQosState> qosState, uint32_t sessionId)
+{
+    return CountQosReservationsForSession(qosState, sessionId) > 0;
+}
+
+uint32_t
+InstallRsvpSessionQueueDiscs(NetDeviceContainer& devices,
+                             Ptr<RsvpQosState> qosState,
+                             const std::string& labelPrefix)
+{
+    uint32_t installed = 0;
+
+    for (uint32_t i = 0; i < devices.GetN(); ++i)
+    {
+        Ptr<NetDevice> device = devices.Get(i);
+        Ptr<Node> node = device ? device->GetNode() : nullptr;
+        Ptr<Ipv4> ipv4 = node ? node->GetObject<Ipv4>() : nullptr;
+        if (!device || !node || !ipv4)
         {
             continue;
         }
 
-        const uint32_t childSessionId = MakeMrChildSessionId(baseSessionId, pathId);
-        const auto entries = senderProvider->GetMrPathEntries(senderIndex, receiverIndex, pathId);
-        for (const auto& entry : entries)
+        const int32_t signedIfIndex = ipv4->GetInterfaceForDevice(device);
+        if (signedIfIndex < 0)
         {
-            if (entry.currentNodeId >= forwarders.size() || !forwarders[entry.currentNodeId])
-            {
-                continue;
-            }
+            continue;
+        }
+        const uint32_t ifIndex = static_cast<uint32_t>(signedIfIndex);
 
-            // RsvpMrPathInstaller 会安装 child session，但默认带宽为 0。
-            // 本实验只验证正常发包统计，因此在已安装路径的 forwarder 上补充非零预留带宽，
-            // 避免 token bucket 成为隐含限速点。
-            forwarders[entry.currentNodeId]->AddProtectedSession(childSessionId,
-                                                                 perPathReservedBandwidthKbps);
-            ++supplementedHopCount;
+        TrafficControlHelper tch;
+        tch.Uninstall(device);
+        tch.SetRootQueueDisc("ns3::RsvpSessionQueueDisc",
+                             "InterfaceIndex", UintegerValue(ifIndex),
+                             "BurstTime", TimeValue(MilliSeconds(20)),
+                             "PerSessionMaxSize", QueueSizeValue(QueueSize("1000p")),
+                             "BestEffortMaxSize", QueueSizeValue(QueueSize("10000p")),
+                             "EnableBorrowing", BooleanValue(true));
+
+        QueueDiscContainer qdiscs = tch.Install(device);
+        Ptr<RsvpSessionQueueDisc> qdisc = DynamicCast<RsvpSessionQueueDisc>(qdiscs.Get(0));
+        if (qdisc)
+        {
+            qdisc->SetQosState(qosState);
+            ++installed;
         }
     }
+
+    return installed;
 }
 
 } // namespace
@@ -554,10 +582,8 @@ main(int argc, char* argv[])
     uint32_t protectedOfferedKbps = 500;
     uint32_t reservedBandwidthKbps = 500;
     uint32_t routerCapacityKbps = 100000;
-    uint32_t forwarderOutputRateMbps = 100;
     uint32_t packetSize = 1000;
 
-    uint16_t forwarderListenPort = 10000;
     uint16_t protectedSinkPort = 11001;
 
     double ospfStart = 1.0;
@@ -616,12 +642,10 @@ main(int argc, char* argv[])
     cmd.AddValue("protectedOfferedKbps", "保障业务 original traffic 负载 Kbps", protectedOfferedKbps);
     cmd.AddValue("reservedBandwidthKbps", "RSVP/MR-RSVP 每条路径预留带宽 Kbps", reservedBandwidthKbps);
     cmd.AddValue("routerCapacityKbps", "RSVP 路由器简化容量 Kbps", routerCapacityKbps);
-    cmd.AddValue("forwarderOutputRateMbps", "RsvpQosForwarder 输出速率 Mbps", forwarderOutputRateMbps);
     cmd.AddValue("packetSize", "UDP 负载大小 byte", packetSize);
-    cmd.AddValue("forwarderListenPort", "RsvpQosForwarder 监听端口", forwarderListenPort);
     cmd.AddValue("protectedSinkPort", "保障业务接收端口", protectedSinkPort);
     cmd.AddValue("ospfStart", "OSPF 应用启动时间", ospfStart);
-    cmd.AddValue("rsvpStart", "RSVP 应用/转发器启动时间", rsvpStart);
+    cmd.AddValue("rsvpStart", "RSVP 应用启动时间", rsvpStart);
     cmd.AddValue("routeCheckTime", "OSPF 路由检查时间", routeCheckTime);
     cmd.AddValue("firstPathTime", "第一次 RSVP Path 时间", firstPathTime);
     cmd.AddValue("secondPathTime", "第二次 RSVP Path 重试时间", secondPathTime);
@@ -769,7 +793,7 @@ main(int argc, char* argv[])
     std::cout << std::endl;
     std::cout << "保障业务原始负载(protectedOfferedKbps): " << protectedOfferedKbps
               << " Kbps 每条路径预留带宽(reservedBandwidthKbps): " << reservedBandwidthKbps
-              << " Kbps 转发器输出速率(forwarderOutputRateMbps): " << forwarderOutputRateMbps << " Mbps" << std::endl;
+              << " Kbps QoS数据面: RsvpSessionQueueDisc(设备层)" << std::endl;
     if (enableMrRsvp)
     {
         std::cout << "MR目标路径数(mrPathCount): " << mrPathCount
@@ -837,6 +861,9 @@ main(int argc, char* argv[])
     ospfApps.Start(Seconds(ospfStart));
     ospfApps.Stop(Seconds(stopTime));
 
+    // ---------- Shared RSVP QoS state for device-layer queue discs ----------
+    Ptr<RsvpQosState> qosState = CreateObject<RsvpQosState>();
+
     // ---------- RSVP app + OSPF route provider ----------
     std::vector<Ptr<RsvpApp>> rsvpApps(nodes.GetN());
     std::vector<Ptr<OspfRsvpRouteProvider>> providers(nodes.GetN());
@@ -862,6 +889,7 @@ main(int argc, char* argv[])
         app->SetMrStrictPathCount(mrStrictPathCount);
         app->SetPadMissingMrPathsWithPrimary(padMissingMrPathsWithPrimary);
         app->SetRouteProvider(provider);
+        app->SetQosState(qosState);
 
         if (i == senderIndex)
         {
@@ -895,40 +923,13 @@ main(int argc, char* argv[])
     rsvpContainer.Start(Seconds(rsvpStart));
     rsvpContainer.Stop(Seconds(stopTime));
 
-    // ---------- RsvpQosForwarder ----------
-    std::vector<Ptr<RsvpQosForwarder>> forwarders(nodes.GetN());
-    ApplicationContainer forwarderApps;
-
-    for (uint32_t i = 0; i < nodes.GetN(); ++i)
-    {
-        if (i == receiverIndex)
-        {
-            continue;
-        }
-
-        Ptr<RsvpQosForwarder> forwarder = CreateObject<RsvpQosForwarder>();
-        forwarder->SetAttribute("ListenPort", UintegerValue(forwarderListenPort));
-        forwarder->SetAttribute("RemoteAddress",
-                                AddressValue(InetSocketAddress(receiverAddress, protectedSinkPort)));
-        forwarder->SetAttribute("BestEffortRemotePort", UintegerValue(protectedSinkPort));
-        forwarder->SetAttribute("ProtectedRemotePort", UintegerValue(protectedSinkPort));
-        forwarder->SetAttribute("OutputRate",
-                                DataRateValue(DataRate(std::to_string(forwarderOutputRateMbps) + "Mbps")));
-        forwarder->SetAttribute("QueueLimitPackets", UintegerValue(10000));
-        forwarder->SetHopByHopForwardingEnabled(true);
-        forwarder->SetNextHopForwarderPort(forwarderListenPort);
-        forwarder->SetRouteProvider(providers[i]);
-        // 预先登记 base session 的接收端地址；是否 protected 仍由 RSVP RESV 控制。
-        forwarder->RegisterSessionReceiver(baseSessionId, receiverAddress);
-
-        nodes.Get(i)->AddApplication(forwarder);
-        forwarderApps.Add(forwarder);
-        forwarders[i] = forwarder;
-        rsvpApps[i]->SetQosForwarder(forwarder);
-    }
-
-    forwarderApps.Start(Seconds(rsvpStart));
-    forwarderApps.Stop(Seconds(stopTime));
+    // ---------- Device-layer QoS queue discs ----------
+    const uint32_t installedQdiscs = InstallRsvpSessionQueueDiscs(devices,
+                                                                  qosState,
+                                                                  "rsvp-vs-mr-rsvp");
+    std::cout << "[QDISC-SETUP] Installed " << installedQdiscs
+              << " RsvpSessionQueueDisc instances; QoS data plane is device-layer queue management"
+              << std::endl;
 
     // ---------- receiver application ----------
     Ptr<RsvpTaggedUdpServer> singleRsvpServer;
@@ -957,8 +958,8 @@ main(int argc, char* argv[])
     // ---------- protected traffic ----------
     Ptr<RsvpTaggedUdpClient> protectedClient = CreateObject<RsvpTaggedUdpClient>();
     protectedClient->SetAttribute("RemoteAddress",
-                                  AddressValue(InetSocketAddress(senderAddress, forwarderListenPort)));
-    protectedClient->SetAttribute("RemotePort", UintegerValue(forwarderListenPort));
+                                  AddressValue(InetSocketAddress(receiverAddress, protectedSinkPort)));
+    protectedClient->SetAttribute("RemotePort", UintegerValue(protectedSinkPort));
     protectedClient->SetAttribute("PacketSize", UintegerValue(packetSize));
     protectedClient->SetAttribute("DataRate",
                                   DataRateValue(DataRate(std::to_string(protectedOfferedKbps) + "Kbps")));
@@ -1147,15 +1148,12 @@ main(int argc, char* argv[])
             establishedMrPathIds = rsvpApps[senderIndex]->GetMrEstablishedPathIds(baseSessionId, mrGroupId);
             mrAutoInstallObserved = !establishedMrPathIds.empty();
             mrBuildObserved = providers[senderIndex]->HasMrPath(senderIndex, receiverIndex, 1);
-            SupplementMrChildReservations(forwarders,
-                                           providers[senderIndex],
-                                           senderIndex,
-                                           receiverIndex,
-                                           baseSessionId,
-                                           mrPathCount,
-                                           reservedBandwidthKbps,
-                                           establishedMrPathIds,
-                                           mrSupplementedHopCount);
+            mrSupplementedHopCount = 0;
+            for (uint32_t pathId : establishedMrPathIds)
+            {
+                const uint32_t childSessionId = MakeMrChildSessionId(baseSessionId, pathId);
+                mrSupplementedHopCount += CountQosReservationsForSession(qosState, childSessionId);
+            }
             mrReservationSupplemented = mrSupplementedHopCount > 0;
         }
 
@@ -1167,7 +1165,7 @@ main(int argc, char* argv[])
             std::cout << "MR路径表构建已观察到(mrBuildObserved)=" << (mrBuildObserved ? "true" : "false")
                       << " MR转发状态自动安装已观察到(mrAutoInstallObserved)=" << (mrAutoInstallObserved ? "true" : "false")
                       << " 已安装路径编号(installedPathIds)=" << PathIdsToString(establishedMrPathIds)
-                      << " 补充预留的跳数(mrSupplementedHopCount)=" << mrSupplementedHopCount << std::endl;
+                      << " QoS状态数量(mrQosReservationCount)=" << mrSupplementedHopCount << std::endl;
         }
     });
 
@@ -1265,38 +1263,21 @@ main(int argc, char* argv[])
             for (uint32_t pathId = 1; pathId <= mrPathCount; ++pathId)
             {
                 const uint32_t childSessionId = MakeMrChildSessionId(baseSessionId, pathId);
-                for (const auto& fwd : forwarders)
+                if (HasQosReservationForSession(qosState, childSessionId))
                 {
-                    if (!fwd)
-                    {
-                        continue;
-                    }
-                    Ipv4Address mrNextHop = Ipv4Address::GetAny();
-                    if (fwd->IsProtectedSession(childSessionId) ||
-                        fwd->HasSessionReceiver(childSessionId) ||
-                        fwd->LookupMrPathNextHop(mrGroupId, pathId, mrNextHop))
-                    {
-                        residual = true;
-                    }
+                    residual = true;
                 }
             }
         }
         else
         {
+            if (HasQosReservationForSession(qosState, baseSessionId))
+            {
+                residual = true;
+            }
+
             for (uint32_t nodeId : pathRouters)
             {
-                Ptr<RsvpQosForwarder> fwd = forwarders[nodeId];
-                if (fwd && (fwd->IsProtectedSession(baseSessionId) ||
-                            fwd->HasSessionReceiver(baseSessionId)))
-                {
-                    // HasSessionReceiver(baseSessionId) was pre-registered for data forwarding;
-                    // only protected session residual is considered a teardown error.
-                    if (fwd->IsProtectedSession(baseSessionId))
-                    {
-                        residual = true;
-                    }
-                }
-
                 auto it = pathRouterInterfaceIndex.find(nodeId);
                 if (it != pathRouterInterfaceIndex.end())
                 {
@@ -1379,7 +1360,7 @@ main(int argc, char* argv[])
     std::cout << "数据包大小(packetSize): " << packetSize << " bytes" << std::endl;
     std::cout << "保障业务原始负载(protectedOfferedKbps): " << protectedOfferedKbps << " Kbps" << std::endl;
     std::cout << "每条路径预留带宽(reservedBandwidthKbps): " << reservedBandwidthKbps << " Kbps" << std::endl;
-    std::cout << "转发器输出速率(forwarderOutputRateMbps): " << forwarderOutputRateMbps << " Mbps" << std::endl;
+    std::cout << "QoS数据面(qosDataPlane): RsvpSessionQueueDisc / TrafficControl / NetDevice" << std::endl;
     if (enableMrRsvp)
     {
         std::cout << "MR目标路径数(mrPathCount): " << mrPathCount
@@ -1423,9 +1404,9 @@ main(int argc, char* argv[])
         std::cout << "MR转发状态自动安装已观察到(mrAutoInstallObserved): " << (mrAutoInstallObserved ? "true" : "false") << std::endl;
         std::cout << "已安装路径数量(installedPathCount): " << establishedMrPathIds.size() << std::endl;
         std::cout << "已安装路径编号(installedPathIds): " << PathIdsToString(establishedMrPathIds) << std::endl;
-        std::cout << "MR子会话预留已补充(mrReservationSupplemented): "
+        std::cout << "MR子会话QoS状态已观察到(mrQosReservationObserved): "
                   << (mrReservationSupplemented ? "true" : "false") << std::endl;
-        std::cout << "MR补充预留的跳数(mrSupplementedHopCount): " << mrSupplementedHopCount << std::endl;
+        std::cout << "MR子会话QoS状态数量(mrQosReservationCount): " << mrSupplementedHopCount << std::endl;
 
         if (dumpMrPaths)
         {
@@ -1535,7 +1516,7 @@ main(int argc, char* argv[])
         PrintCheck(condDuplicateFormula, "重复副本数满足公式(duplicateRxPackets = totalReplicaRxPackets - uniqueRxPackets)");
         PrintCheck(condUniquePdr, "正常无拥塞条件下 MR 原始包投递率达标(uniquePDR >= 0.95)");
         PrintCheck(condPathRx, "每条已安装 MR 路径均有副本到达");
-        PrintCheck(teardownClean, "PathTear 后 MR/RSVP/forwarder 状态清理干净");
+        PrintCheck(teardownClean, "PathTear 后 MR/RSVP/QoS队列状态清理干净");
 
         pass = senderRouteFound && pathTraceFound && baseReservationEstablished &&
                (!enablePrimaryPathFailure || primaryPathFailureInjected) && mrBuildObserved &&
@@ -1569,7 +1550,7 @@ main(int argc, char* argv[])
             PrintCheck(condPdr, "正常无故障条件下 RSVP 投递率达标(rsvpPDR >= 0.95)");
         }
         PrintCheck(teardownClean && noInterfaceReservationResidual,
-                   "PathTear 后 RSVP/forwarder 状态清理干净");
+                   "PathTear 后 RSVP/QoS队列状态清理干净");
 
         pass = senderRouteFound && pathTraceFound && baseReservationEstablished &&
                (!enablePrimaryPathFailure || primaryPathFailureInjected) && condTx && condRx &&

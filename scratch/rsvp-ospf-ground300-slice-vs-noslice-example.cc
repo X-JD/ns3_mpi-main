@@ -6,14 +6,14 @@
  *
  * 实验目标：
  * - 复用 15 x 20 = 300 节点 Ground 稀疏拓扑：第一行水平环 + 所有列垂直环；
- * - 安装自定义 OSPF，并使用 OspfRsvpRouteProvider 为 RSVP 与 forwarder 提供 next-hop；
- * - 背景业务：多条普通 UDP 流，不携带 RSVP tag，经 RsvpQosForwarder best-effort 路径转发；
+ * - 安装自定义 OSPF，并使用 OspfRsvpRouteProvider 为 RSVP 提供 next-hop；
+ * - 背景业务：多条普通 UDP 流，不携带 RSVP tag，经普通 IP 路由转发并在设备层队列中按 best-effort 处理；
  * - 保障业务：
  *   1) enableRsvpSlice=true  时，先建立 RSVP reservation，再用 RsvpTaggedUdpClient 发送 reserved protected flow；
  *   2) enableRsvpSlice=false 时，不建立 RSVP reservation，仍用 RsvpTaggedUdpClient 发送 non-reserved protected-like flow，作为 no-RSVP baseline；
- * - 通过 RsvpQosForwarder 的 OutputRate 构造应用层瓶颈，使背景业务与保障业务竞争；
- * - no-RSVP baseline 的 protected-like flow 也会发往同一 OSPF 下一跳 forwarder，使其与背景业务共享同一应用层瓶颈；
- * - fairBottleneckMode=true 时使用受控单瓶颈设计：保障业务和所有背景流都从 senderIndex 发往同一个第一跳 RsvpQosForwarder；
+ * - 通过 PointToPoint NetDevice DataRate + RsvpSessionQueueDisc 构造设备层瓶颈，使背景业务与保障业务竞争；
+ * - no-RSVP baseline 的 protected-like flow 与背景流走相同 IP 路径，使其共享同一设备层瓶颈；
+ * - fairBottleneckMode=true 时使用受控单瓶颈设计：保障业务和所有背景流都从 senderIndex 发出，共享同一个第一跳 NetDevice 队列；
  * - roundRobinBackgroundInFairMode=true 时，20 条背景流保留为 20 个逻辑 flowId，但由一个 round-robin 背景发送器统一发出，避免多 socket/application 调度偏置；
  * - fairBottleneckMode=false 时保留自然多源背景流模式，用于路径诊断，不作为严格公平 QoS 对比；
  * - 输出保障业务、普通背景业务、整体业务的发包数、收包数、丢包率、PDR、吞吐量、每条背景流明细和路径诊断。
@@ -21,7 +21,7 @@
  * 语义边界：
  * - 本例程验证的是“单路径 RSVP QoS 切片 vs no-RSVP baseline”；
  * - 不验证 MR-RSVP 多路径复制；
- * - RsvpQosForwarder 是应用层原型，不等价于 QueueDisc / TrafficControl / NetDevice 层真实 QoS；
+ * - QoS 保障数据面使用 RsvpSessionQueueDisc / TrafficControl / NetDevice 层队列管理。
  * - 结果可用于比较当前原型中 RSVP protected flow 与 best-effort background 的统计差异，不应外推为严格 SLA 保证。
  */
 
@@ -35,7 +35,8 @@
 #include "ns3/ospf-rsvp-route-provider.h"
 #include "ns3/point-to-point-module.h"
 #include "ns3/rsvp-app.h"
-#include "ns3/rsvp-qos-forwarder.h"
+#include "ns3/rsvp-module.h"
+#include "ns3/traffic-control-module.h"
 #include "ns3/rsvp-flow-tag.h"
 #include "ns3/rsvp-tagged-udp-client.h"
 #include "ns3/rsvp-tagged-udp-server.h"
@@ -84,7 +85,7 @@ struct BackgroundFlowInfo
   Ptr<class CountingUdpClient> client;
   bool routeFound = false;
   bool firstHopIsReceiver = false;
-  bool usesForwarder = false;
+  bool usesQueueDisc = false;
   bool goesThroughBottleneck = false;
   bool sharesProtectedRouter = false;
   uint32_t nextHopNodeId = UINT32_MAX;
@@ -361,6 +362,76 @@ PrintCheck(bool cond, const std::string& message)
   std::cout << (cond ? "PASS: " : "FAIL: ") << message << std::endl;
 }
 
+
+static uint32_t
+CountQosReservationsForSession(Ptr<RsvpQosState> qosState, uint32_t sessionId)
+{
+  if (!qosState)
+    {
+      return 0;
+    }
+
+  uint32_t count = 0;
+  for (uint32_t ifIndex : qosState->GetInterfacesWithReservations())
+    {
+      const std::vector<uint32_t> sessions = qosState->GetReservedSessions(ifIndex);
+      if (std::find(sessions.begin(), sessions.end(), sessionId) != sessions.end())
+        {
+          ++count;
+        }
+    }
+  return count;
+}
+
+static bool
+HasQosReservationForSession(Ptr<RsvpQosState> qosState, uint32_t sessionId)
+{
+  return CountQosReservationsForSession(qosState, sessionId) > 0;
+}
+
+static uint32_t
+InstallRsvpSessionQueueDiscs(NetDeviceContainer& devices,
+                             Ptr<RsvpQosState> qosState,
+                             const std::string& labelPrefix)
+{
+  uint32_t installed = 0;
+  for (uint32_t i = 0; i < devices.GetN(); ++i)
+    {
+      Ptr<NetDevice> device = devices.Get(i);
+      Ptr<Node> node = device ? device->GetNode() : nullptr;
+      Ptr<Ipv4> ipv4 = node ? node->GetObject<Ipv4>() : nullptr;
+      if (!device || !node || !ipv4)
+        {
+          continue;
+        }
+
+      const int32_t signedIfIndex = ipv4->GetInterfaceForDevice(device);
+      if (signedIfIndex < 0)
+        {
+          continue;
+        }
+      const uint32_t ifIndex = static_cast<uint32_t>(signedIfIndex);
+
+      TrafficControlHelper tch;
+      tch.Uninstall(device);
+      tch.SetRootQueueDisc("ns3::RsvpSessionQueueDisc",
+                           "InterfaceIndex", UintegerValue(ifIndex),
+                           "BurstTime", TimeValue(MilliSeconds(20)),
+                           "PerSessionMaxSize", QueueSizeValue(QueueSize("100p")),
+                           "BestEffortMaxSize", QueueSizeValue(QueueSize("1000p")),
+                           "EnableBorrowing", BooleanValue(true));
+
+      QueueDiscContainer qdiscs = tch.Install(device);
+      Ptr<RsvpSessionQueueDisc> qdisc = DynamicCast<RsvpSessionQueueDisc>(qdiscs.Get(0));
+      if (qdisc)
+        {
+          qdisc->SetQosState(qosState);
+          ++installed;
+        }
+    }
+  return installed;
+}
+
 static std::vector<uint32_t>
 BuildBackgroundSources(uint32_t count,
                        uint32_t senderIndex,
@@ -374,7 +445,7 @@ BuildBackgroundSources(uint32_t count,
   if (fairBottleneckMode)
     {
       // 公平单瓶颈模式：所有背景流与保障业务使用同一个发送节点和同一个第一跳
-      // RsvpQosForwarder。这样两种模式下背景流路径、保障流路径、瓶颈位置均一致，
+      // 同一个第一跳 NetDevice/RsvpSessionQueueDisc。这样两种模式下背景流路径、保障流路径、瓶颈位置均一致，
       // 唯一差异是是否建立 RSVP reservation 以及 protected flow 是否带 reserved 标记。
       for (uint32_t i = 0; i < count; ++i)
         {
@@ -877,10 +948,9 @@ main(int argc, char* argv[])
   uint32_t protectedOfferedKbps = 400;
   uint32_t reservedBandwidthKbps = 300;
   uint32_t routerCapacityKbps = 100000;
-  uint32_t forwarderRateKbps = 1000;
+  uint32_t bottleneckRateKbps = 1000;
   uint32_t packetSize = 1000;
 
-  uint16_t forwarderListenPort = 10000;
   uint16_t protectedSinkPort = 11001;
   uint16_t backgroundSinkPort = 12001;
 
@@ -917,13 +987,12 @@ main(int argc, char* argv[])
   cmd.AddValue("protectedOfferedKbps", "保障业务提供负载 Kbps(protectedOfferedKbps)", protectedOfferedKbps);
   cmd.AddValue("reservedBandwidthKbps", "RSVP 预留带宽 Kbps(reservedBandwidthKbps)", reservedBandwidthKbps);
   cmd.AddValue("routerCapacityKbps", "RSVP 路由器简化容量 Kbps(routerCapacityKbps)", routerCapacityKbps);
-  cmd.AddValue("forwarderRateKbps", "RsvpQosForwarder 输出速率 Kbps(forwarderRateKbps)", forwarderRateKbps);
+  cmd.AddValue("bottleneckRateKbps", "PointToPoint NetDevice 瓶颈速率 Kbps(bottleneckRateKbps)", bottleneckRateKbps);
   cmd.AddValue("packetSize", "UDP 负载大小 byte(packetSize)", packetSize);
-  cmd.AddValue("forwarderListenPort", "RsvpQosForwarder 监听端口(forwarderListenPort)", forwarderListenPort);
   cmd.AddValue("protectedSinkPort", "保障业务接收端口(protectedSinkPort)", protectedSinkPort);
   cmd.AddValue("backgroundSinkPort", "普通背景业务接收端口(backgroundSinkPort)", backgroundSinkPort);
   cmd.AddValue("ospfStart", "OSPF 应用启动时间(ospfStart)", ospfStart);
-  cmd.AddValue("rsvpStart", "RSVP 应用/转发器启动时间(rsvpStart)", rsvpStart);
+  cmd.AddValue("rsvpStart", "RSVP 应用启动时间(rsvpStart)", rsvpStart);
   cmd.AddValue("routeCheckTime", "OSPF 路由提供器检查时间(routeCheckTime)", routeCheckTime);
   cmd.AddValue("firstPathTime", "第一次 RSVP Path 时间(firstPathTime)", firstPathTime);
   cmd.AddValue("secondPathTime", "第二次 RSVP Path 重试时间(secondPathTime)", secondPathTime);
@@ -948,7 +1017,7 @@ main(int argc, char* argv[])
                "true=公平单瓶颈模式下用一个 round-robin 发送器生成多条逻辑背景流，降低多 socket 调度偏置",
                roundRobinBackgroundInFairMode);
   cmd.AddValue("enableSendJitter",
-               "true=发送端对每次发包间隔加入轻微随机抖动，用于打散周期性 UDP 源与固定速率 forwarder 的相位锁定",
+               "true=发送端对每次发包间隔加入轻微随机抖动，用于打散周期性 UDP 源与固定速率设备瓶颈的相位锁定",
                enableSendJitter);
   cmd.AddValue("sendJitterFraction",
                "发送端发包间隔抖动比例，例如 0.05 表示理论间隔的 +/-5%",
@@ -991,7 +1060,7 @@ main(int argc, char* argv[])
   std::cout << "发送端轻微抖动(enableSendJitter): " << (enableSendJitter ? "true" : "false")
             << " 抖动比例(sendJitterFraction): " << sendJitterFraction << std::endl;
   std::cout << "保障业务提供负载(protectedOfferedKbps): " << protectedOfferedKbps << " Kbps RSVP预留带宽(reservedBandwidthKbps): "
-            << reservedBandwidthKbps << " Kbps 转发器输出速率(forwarderRateKbps): " << forwarderRateKbps
+            << reservedBandwidthKbps << " Kbps 设备瓶颈速率(bottleneckRateKbps): " << bottleneckRateKbps
             << " Kbps" << std::endl;
 
   NodeContainer nodes;
@@ -1001,7 +1070,7 @@ main(int argc, char* argv[])
   internet.Install(nodes);
 
   PointToPointHelper p2p;
-  p2p.SetDeviceAttribute("DataRate", StringValue("100Mbps"));
+  p2p.SetDeviceAttribute("DataRate", StringValue(std::to_string(bottleneckRateKbps) + "Kbps"));
   p2p.SetChannelAttribute("Delay", StringValue("10ms"));
 
   NetDeviceContainer devices;
@@ -1047,6 +1116,17 @@ main(int argc, char* argv[])
   ospfHelper.ConfigureInterfaceAreasFromPartitions(nodes);
   ospfApps.Start(Seconds(ospfStart));
   ospfApps.Stop(Seconds(stopTime));
+
+  // ---------- Shared RSVP QoS state for device-layer queue discs ----------
+  Ptr<RsvpQosState> qosState = CreateObject<RsvpQosState>();
+
+  // ---------- Device-layer QoS queue discs ----------
+  const uint32_t installedQdiscs = InstallRsvpSessionQueueDiscs(devices,
+                                                            qosState,
+                                                            "slice-vs-noslice");
+  std::cout << "[QDISC-SETUP] Installed " << installedQdiscs
+            << " RsvpSessionQueueDisc instances; QoS data plane is device-layer queue management"
+            << std::endl;
 
   // ---------- RSVP app + OSPF route provider ----------
   std::vector<Ptr<RsvpApp>> rsvpApps(nodes.GetN());
@@ -1097,11 +1177,31 @@ main(int argc, char* argv[])
       provider->SetNode(nodes.Get(i));
       provider->SetOspfApp(FindOspfApp(nodes.Get(i)));
       app->SetRouteProvider(provider);
+      app->SetQosState(qosState);
 
       nodes.Get(i)->AddApplication(app);
       rsvpContainer.Add(app);
       rsvpApps[i] = app;
       providers[i] = provider;
+    }
+
+  Ipv4Address senderAddress = GetFirstNonLoopbackAddress(nodes.Get(senderIndex));
+  if (senderAddress == Ipv4Address::GetAny())
+    {
+      std::cerr << "无法获取发送端 IPv4 地址" << std::endl;
+      return 1;
+    }
+
+  if (enableRsvpSlice)
+    {
+      rsvpApps[senderIndex]->AddSenderSession(sessionId,
+                                              senderAddress,
+                                              receiverAddress,
+                                              reservedBandwidthKbps);
+      rsvpApps[receiverIndex]->AddReceiverReservation(sessionId,
+                                                      senderAddress,
+                                                      receiverAddress,
+                                                      reservedBandwidthKbps);
     }
 
   if (enableRsvpSlice)
@@ -1127,57 +1227,14 @@ main(int argc, char* argv[])
   protectedMainServer->SetStartTime(Seconds(0.0));
   protectedMainServer->SetStopTime(Seconds(stopTime));
 
-  Ptr<RsvpTaggedUdpServer> protectedIngressServer = CreateObject<RsvpTaggedUdpServer>();
-  protectedIngressServer->SetAttribute("ListenPort", UintegerValue(forwarderListenPort));
-  protectedIngressServer->SetAttribute("ExpectedSessionId", UintegerValue(sessionId));
-  protectedIngressServer->SetAttribute("RequireReserved", BooleanValue(enableRsvpSlice));
-  nodes.Get(receiverIndex)->AddApplication(protectedIngressServer);
-  protectedIngressServer->SetStartTime(Seconds(0.0));
-  protectedIngressServer->SetStopTime(Seconds(stopTime));
 
   Ptr<CountingUdpReceiver> backgroundReceiver = CreateObject<CountingUdpReceiver>();
-  // backgroundSinkPort 同时承接普通背景流，以及 no-RSVP baseline 中经过同一 forwarder 瓶颈后
-  // 被当作 best-effort 转发的 non-reserved tagged protected-like flow。
+  // backgroundSinkPort 同时承接普通背景流，以及 no-RSVP baseline 中走同一设备层队列瓶颈。
   backgroundReceiver->Setup(backgroundSinkPort, sessionId, true, enableRsvpSlice);
   nodes.Get(receiverIndex)->AddApplication(backgroundReceiver);
   backgroundReceiver->SetStartTime(Seconds(0.0));
   backgroundReceiver->SetStopTime(Seconds(stopTime));
 
-  // ---------- RsvpQosForwarder ----------
-  std::vector<Ptr<RsvpQosForwarder>> forwarders(nodes.GetN());
-  ApplicationContainer forwarderApps;
-
-  for (uint32_t i = 0; i < nodes.GetN(); ++i)
-    {
-      // receiver 不安装 forwarder；sender 仍可安装 forwarder，
-      // 因为在 Ground300 环形拓扑中，sender 节点可能是其他背景流的中转节点。
-      if (i == receiverIndex)
-        {
-          continue;
-        }
-
-      Ptr<RsvpQosForwarder> forwarder = CreateObject<RsvpQosForwarder>();
-      forwarder->SetAttribute("ListenPort", UintegerValue(forwarderListenPort));
-      forwarder->SetAttribute(
-          "RemoteAddress",
-          AddressValue(InetSocketAddress(receiverAddress, protectedSinkPort)));
-      forwarder->SetAttribute("BestEffortRemotePort", UintegerValue(backgroundSinkPort));
-      forwarder->SetAttribute("ProtectedRemotePort", UintegerValue(protectedSinkPort));
-      forwarder->SetAttribute(
-          "OutputRate",
-          DataRateValue(DataRate(std::to_string(forwarderRateKbps) + "Kbps")));
-      forwarder->SetHopByHopForwardingEnabled(true);
-      forwarder->SetNextHopForwarderPort(forwarderListenPort);
-      forwarder->SetRouteProvider(providers[i]);
-
-      nodes.Get(i)->AddApplication(forwarder);
-      forwarderApps.Add(forwarder);
-      forwarders[i] = forwarder;
-      rsvpApps[i]->SetQosForwarder(forwarder);
-    }
-
-  forwarderApps.Start(Seconds(rsvpStart));
-  forwarderApps.Stop(Seconds(stopTime));
 
   // ---------- protected traffic ----------
   Ptr<RsvpTaggedUdpClient> protectedClient = CreateObject<RsvpTaggedUdpClient>();
@@ -1243,7 +1300,7 @@ main(int argc, char* argv[])
   // ---------- runtime state ----------
   bool senderRouteFound = false;
   bool pathTraceFound = false;
-  bool protectedRemoteSetToFirstHop = false;
+  bool protectedRemoteSetDirect = false;
   uint32_t backgroundRoutesFound = 0;
   bool reservationEstablished = false;
   bool protectedStateInstalled = false;
@@ -1253,7 +1310,7 @@ main(int argc, char* argv[])
 
   std::set<uint32_t> pathRouters;
   std::map<uint32_t, uint32_t> pathRouterInterfaceIndex;
-  bool protectedUsesForwarder = false;
+  bool protectedUsesQueueDisc = false;
   bool protectedFirstHopIsReceiver = false;
   uint32_t protectedFirstHopNodeId = UINT32_MAX;
   Ipv4Address protectedFirstHopAddress = Ipv4Address::GetAny();
@@ -1261,7 +1318,7 @@ main(int argc, char* argv[])
 
   Simulator::Schedule(Seconds(routeCheckTime), [&]() {
     auto senderRoute = providers[senderIndex]->Lookup(receiverAddress);
-    senderRouteFound = senderRoute.found;
+    senderRouteFound = senderRoute.found && IsValidNextHop(senderRoute.nextHop);
 
     PathTraceResult trace = TraceOspfPath(providers,
                                           senderIndex,
@@ -1285,26 +1342,19 @@ main(int argc, char* argv[])
     auto NextHopNodeId = [&](Ipv4Address nextHop) {
       return LookupNodeIdForAddress(nextHop, addrToNode);
     };
-    
-    if (senderRoute.found && IsValidNextHop(senderRoute.nextHop))
+
+    if (senderRouteFound)
       {
         protectedFirstHopAddress = senderRoute.nextHop;
         protectedFirstHopNodeId = NextHopNodeId(senderRoute.nextHop);
         protectedFirstHopIsReceiver = (protectedFirstHopNodeId == receiverIndex);
-        protectedUsesForwarder = !protectedFirstHopIsReceiver;
-
-        // 公平对比要求：RSVP 与 no-RSVP 的保障业务都发往同一个 OSPF 下一跳。
-        // 区别只在于 enableRsvpSlice=true 时有 reservation 且 IsReserved=true；
-        // enableRsvpSlice=false 时没有 reservation 且 IsReserved=false，进入同一 forwarder 后按 best-effort 处理。
-        const uint16_t protectedFirstHopPort =
-            protectedFirstHopIsReceiver ? protectedSinkPort : forwarderListenPort;
-        protectedClient->SetRemote(InetSocketAddress(senderRoute.nextHop, protectedFirstHopPort),
-                                   protectedFirstHopPort);
-        protectedRemoteSetToFirstHop = true;
+        protectedUsesQueueDisc = !protectedFirstHopIsReceiver &&
+                                 senderRoute.interfaceIndex != RsvpApp::RSVP_INVALID_INTERFACE;
+        protectedRemoteSetDirect = true;
       }
 
     backgroundRoutesFound = 0;
-    backgroundUsesSameBottleneck = fairBottleneckMode && protectedUsesForwarder &&
+    backgroundUsesSameBottleneck = fairBottleneckMode && protectedUsesQueueDisc &&
                                    protectedFirstHopNodeId != UINT32_MAX;
     for (auto& flow : backgroundFlows)
       {
@@ -1319,39 +1369,18 @@ main(int argc, char* argv[])
                                                        addrToNode,
                                                        512);
             flow.pathNodes = flowTrace.pathNodes;
-
-            if (fairBottleneckMode && protectedUsesForwarder)
-              {
-                // 公平单瓶颈模式：无论背景流自身 OSPF route 如何，都强制送入与保障流
-                // 完全相同的第一跳 RsvpQosForwarder。这样所有业务在同一个
-                // forwarderListenPort / OutputRate 上竞争。
-                flow.nextHopAddress = protectedFirstHopAddress;
-                flow.nextHopNodeId = protectedFirstHopNodeId;
-                flow.firstHopIsReceiver = false;
-                flow.usesForwarder = true;
-                if (flow.client)
-                  {
-                    flow.client->SetRemote(protectedFirstHopAddress, forwarderListenPort);
-                  }
-              }
-            else
-              {
-                flow.nextHopAddress = route.nextHop;
-                flow.nextHopNodeId = NextHopNodeId(route.nextHop);
-                flow.firstHopIsReceiver = (flow.nextHopNodeId == receiverIndex);
-                flow.usesForwarder = !flow.firstHopIsReceiver;
-                if (flow.client)
-                  {
-                    flow.client->SetRemote(route.nextHop,
-                                           flow.firstHopIsReceiver ? backgroundSinkPort : forwarderListenPort);
-                  }
-              }
-
-            flow.goesThroughBottleneck = (flow.nextHopNodeId == protectedFirstHopNodeId) ||
+            flow.nextHopAddress = route.nextHop;
+            flow.nextHopNodeId = NextHopNodeId(route.nextHop);
+            flow.firstHopIsReceiver = (flow.nextHopNodeId == receiverIndex);
+            flow.usesQueueDisc = !flow.firstHopIsReceiver &&
+                                 route.interfaceIndex != RsvpApp::RSVP_INVALID_INTERFACE;
+            flow.goesThroughBottleneck = (flow.sourceNodeId == senderIndex &&
+                                          flow.nextHopNodeId == protectedFirstHopNodeId) ||
                                          PathContainsNode(flow.pathNodes, protectedFirstHopNodeId);
             flow.sharesProtectedRouter = PathIntersectsSet(flow.pathNodes, pathRouters) ||
                                          (flow.nextHopNodeId == protectedFirstHopNodeId);
-            backgroundUsesSameBottleneck = backgroundUsesSameBottleneck && flow.usesForwarder &&
+            backgroundUsesSameBottleneck = backgroundUsesSameBottleneck && flow.usesQueueDisc &&
+                                           flow.sourceNodeId == senderIndex &&
                                            flow.nextHopNodeId == protectedFirstHopNodeId;
             ++backgroundRoutesFound;
           }
@@ -1359,12 +1388,6 @@ main(int argc, char* argv[])
           {
             backgroundUsesSameBottleneck = false;
           }
-      }
-
-    if (useRoundRobinBackground && roundRobinBackgroundClient && fairBottleneckMode &&
-        protectedUsesForwarder && protectedFirstHopAddress != Ipv4Address::GetAny())
-      {
-        roundRobinBackgroundClient->SetRemote(protectedFirstHopAddress, forwarderListenPort);
       }
 
     std::cout << "=== OSPF 路由检查 ===" << std::endl;
@@ -1382,8 +1405,8 @@ main(int argc, char* argv[])
             std::cout << protectedFirstHopNodeId;
           }
         std::cout << " 接口索引(ifIndex)=" << senderRoute.interfaceIndex
-                  << " 是否进入转发器(protectedUsesForwarder)="
-                  << (protectedUsesForwarder ? "true" : "false");
+                  << " 是否进入设备层队列(protectedUsesQueueDisc)="
+                  << (protectedUsesQueueDisc ? "true" : "false");
       }
     std::cout << std::endl;
     std::cout << "保障路径追踪找到(pathTraceFound)= " << (pathTraceFound ? "true" : "false")
@@ -1403,9 +1426,9 @@ main(int argc, char* argv[])
       {
         std::cout << protectedFirstHopNodeId;
       }
-    std::cout << " 保障业务远端端口(protectedRemotePort)= "
-              << (protectedUsesForwarder ? forwarderListenPort : protectedSinkPort)
-              << " 背景流使用同一瓶颈(backgroundUsesSameBottleneck)= "
+    std::cout << " 设备层队列端口(egressInterface)= "
+              << (senderRouteFound ? senderRoute.interfaceIndex : RsvpApp::RSVP_INVALID_INTERFACE)
+              << " 背景业务共享同一瓶颈(backgroundUsesSameBottleneck)= "
               << (backgroundUsesSameBottleneck ? "true" : "false") << std::endl;
     std::cout << "唯一差异说明(onlyDifferenceIsReservation): "
               << (fairBottleneckMode ?
@@ -1431,7 +1454,7 @@ main(int argc, char* argv[])
               {
                 std::cout << flow.nextHopNodeId;
               }
-            std::cout << " usesForwarder=" << (flow.usesForwarder ? "true" : "false")
+            std::cout << " usesQueueDisc=" << (flow.usesQueueDisc ? "true" : "false")
                       << " goesThroughBottleneck=" << (flow.goesThroughBottleneck ? "true" : "false")
                       << " sharesProtectedRouter=" << (flow.sharesProtectedRouter ? "true" : "false")
                       << " path=" << PathToString(flow.pathNodes) << std::endl;
@@ -1454,14 +1477,16 @@ main(int argc, char* argv[])
 
   if (enableRsvpSlice)
     {
-      Simulator::Schedule(Seconds(firstPathTime), [&, sessionId]() {
-        if (verbose)
-          {
-            std::cout << Simulator::Now().GetSeconds() << "s 发送方发送 RSVP Path，会话(session)="
-                      << sessionId << std::endl;
-          }
-        rsvpApps[senderIndex]->SendPath(sessionId);
-      });
+        Simulator::Schedule(Seconds(firstPathTime), [&, sessionId]() {
+          if (verbose)
+            {
+              std::cout << Simulator::Now().GetSeconds()
+                        << "s 发送方启动 RSVP Path 周期刷新，会话(session)="
+                        << sessionId << std::endl;
+            }
+          rsvpApps[senderIndex]->SetPathRefreshEnabled(true);
+          rsvpApps[senderIndex]->StartPathRefresh(sessionId);
+        });
 
       Simulator::Schedule(Seconds(secondPathTime), [&, sessionId]() {
         if (verbose)
@@ -1494,37 +1519,23 @@ main(int argc, char* argv[])
 
   Simulator::Schedule(Seconds(dataSnapshotTime), [&]() {
 
-    uint32_t protectedCount = 0;
-    uint32_t registryCount = 0;
-    for (uint32_t nodeId : pathRouters)
-      {
-        Ptr<RsvpQosForwarder> fwd = forwarders[nodeId];
-        if (fwd && fwd->IsProtectedSession(sessionId))
-          {
-            ++protectedCount;
-          }
-        if (fwd && fwd->HasSessionReceiver(sessionId))
-          {
-            ++registryCount;
-          }
-      }
-    protectedStateInstalled = enableRsvpSlice && !pathRouters.empty() &&
-                              protectedCount == pathRouters.size();
-    receiverRegistryInstalled = enableRsvpSlice && !pathRouters.empty() &&
-                                registryCount == pathRouters.size();
+    const uint32_t qosReservationCount = CountQosReservationsForSession(qosState, sessionId);
+    protectedStateInstalled = enableRsvpSlice && qosReservationCount > 0;
+    receiverRegistryInstalled = true; // 设备层队列不再需要应用层 receiver registry。
 
     std::cout << "=== 中间统计快照 ===" << std::endl;
     std::cout << "路径路由器=" << pathRouters.size()
-              << " 保护会话数(protectedSession)= " << protectedCount << "/" << pathRouters.size()
-              << " 接收端注册数(receiverRegistry)= " << registryCount << "/" << pathRouters.size()
-              << std::endl;
+              << " QoS状态数量(qosReservationCount)= " << qosReservationCount
+              << " 设备层队列状态已安装(qosStateInstalled)= "
+              << (protectedStateInstalled ? "true" : "false") << std::endl;
   });
 
   if (enableRsvpSlice)
     {
-      Simulator::Schedule(Seconds(tearTime - 0.1), [&]() {
-        rsvpApps[senderIndex]->SetPathRefreshEnabled(false);
-      });
+        Simulator::Schedule(Seconds(tearTime - 0.1), [&, sessionId]() {
+          rsvpApps[senderIndex]->StopPathRefresh(sessionId);
+          rsvpApps[senderIndex]->SetPathRefreshEnabled(false);
+        });
 
       Simulator::Schedule(Seconds(tearTime), [&, sessionId]() {
         if (verbose)
@@ -1539,14 +1550,13 @@ main(int argc, char* argv[])
         bool residual = false;
         noInterfaceReservationResidual = true;
 
+        if (HasQosReservationForSession(qosState, sessionId))
+          {
+            residual = true;
+          }
+
         for (uint32_t nodeId : pathRouters)
           {
-            Ptr<RsvpQosForwarder> fwd = forwarders[nodeId];
-            if (fwd && (fwd->IsProtectedSession(sessionId) || fwd->HasSessionReceiver(sessionId)))
-              {
-                residual = true;
-              }
-
             auto it = pathRouterInterfaceIndex.find(nodeId);
             if (it != pathRouterInterfaceIndex.end())
               {
@@ -1561,11 +1571,11 @@ main(int argc, char* argv[])
 
         teardownClean = !residual && !rsvpApps[senderIndex]->HasEstablishedReservation(sessionId);
 
-        std::cout << "=== RSVP / 转发器拆除检查 ===" << std::endl;
+        std::cout << "=== RSVP / 设备层队列拆除检查 ===" << std::endl;
         std::cout << "发送方基础预留已清除(baseReservationCleared)= "
                   << (!rsvpApps[senderIndex]->HasEstablishedReservation(sessionId) ? "true" : "false")
                   << std::endl;
-        std::cout << "转发器/接口残余状态(forwarderInterfaceResidual)= " << (residual ? "true" : "false")
+        std::cout << "QoS队列/接口残余状态(qosInterfaceResidual)= " << (residual ? "true" : "false")
                   << std::endl;
       });
     }
@@ -1581,25 +1591,13 @@ main(int argc, char* argv[])
   Simulator::Run();
 
   // ---------- final statistics ----------
-  const uint64_t protectedTxPackets = protectedClient ? protectedClient->GetReplicaTxPackets() : 0;
-  const uint64_t protectedRxPackets =
-      protectedMainServer->GetRxPackets() + protectedIngressServer->GetRxPackets() +
-      backgroundReceiver->GetTaggedProtectedPackets();
-  const uint64_t protectedRxBytes =
-      protectedMainServer->GetRxBytes() + protectedIngressServer->GetRxBytes() +
-      backgroundReceiver->GetTaggedProtectedBytes();
-  const uint64_t protectedUnexpectedPackets =
-      protectedMainServer->GetUnexpectedPackets() + protectedIngressServer->GetUnexpectedPackets() +
-      backgroundReceiver->GetUnexpectedTaggedPackets();
-  const uint64_t protectedUnexpectedBytes =
-      protectedMainServer->GetUnexpectedBytes() + protectedIngressServer->GetUnexpectedBytes() +
-      backgroundReceiver->GetUnexpectedTaggedBytes();
-  const uint64_t protectedTaggedTotalPackets =
-      protectedMainServer->GetTotalPackets() + protectedIngressServer->GetTotalPackets() +
-      backgroundReceiver->GetTaggedProtectedPackets() + backgroundReceiver->GetUnexpectedTaggedPackets();
-  const uint64_t protectedTaggedTotalBytes =
-      protectedMainServer->GetTotalBytes() + protectedIngressServer->GetTotalBytes() +
-      backgroundReceiver->GetTaggedProtectedBytes() + backgroundReceiver->GetUnexpectedTaggedBytes();
+  const uint64_t protectedTxPackets = protectedClient ? protectedClient->GetOriginalTxPackets() : 0;
+  const uint64_t protectedRxPackets = protectedMainServer->GetRxPackets();
+  const uint64_t protectedRxBytes = protectedMainServer->GetRxBytes();
+  const uint64_t protectedUnexpectedPackets = protectedMainServer->GetUnexpectedPackets();
+  const uint64_t protectedUnexpectedBytes = protectedMainServer->GetUnexpectedBytes();
+  const uint64_t protectedTaggedTotalPackets = protectedMainServer->GetTotalPackets();
+  const uint64_t protectedTaggedTotalBytes = protectedMainServer->GetTotalBytes();
 
   const uint64_t protectedLostPackets =
       (protectedTxPackets >= protectedRxPackets) ? (protectedTxPackets - protectedRxPackets) : 0;
@@ -1651,7 +1649,7 @@ main(int argc, char* argv[])
             << " 每条背景提供负载(backgroundRateKbps): " << backgroundRateKbps << " Kbps" << std::endl;
   std::cout << "保障业务提供负载(protectedOfferedKbps): " << protectedOfferedKbps << " Kbps" << std::endl;
   std::cout << "RSVP预留带宽(reservedBandwidthKbps): " << reservedBandwidthKbps << " Kbps" << std::endl;
-  std::cout << "转发器输出速率(forwarderRateKbps): " << forwarderRateKbps << " Kbps" << std::endl;
+  std::cout << "设备瓶颈速率(bottleneckRateKbps): " << bottleneckRateKbps << " Kbps" << std::endl;
   std::cout << "业务窗口(dataDuration): " << dataDuration << " s" << std::endl;
   std::cout << "公平单瓶颈模式(fairBottleneckMode): "
             << (fairBottleneckMode ? "true" : "false") << std::endl;
@@ -1662,9 +1660,9 @@ main(int argc, char* argv[])
             << " 抖动比例(sendJitterFraction): " << sendJitterFraction << std::endl;
   std::cout << "背景源节点排除特殊样本(excludeSpecialBackgroundSources): "
             << (excludeSpecialBackgroundSources ? "true" : "false") << std::endl;
-  std::cout << "保障业务是否进入同一转发器瓶颈(protectedUsesForwarder): "
-            << (protectedUsesForwarder ? "true" : "false") << std::endl;
-  std::cout << "背景业务是否使用同一转发器瓶颈(backgroundUsesSameBottleneck): "
+  std::cout << "保障业务是否进入设备层队列瓶颈(protectedUsesQueueDisc): "
+            << (protectedUsesQueueDisc ? "true" : "false") << std::endl;
+  std::cout << "背景业务是否使用同一设备层瓶颈(backgroundUsesSameBottleneck): "
             << (backgroundUsesSameBottleneck ? "true" : "false") << std::endl;
 
   std::cout << "\n=== RSVP 状态 ===" << std::endl;
@@ -1672,9 +1670,9 @@ main(int argc, char* argv[])
   std::cout << "路径追踪找到(pathTraceFound): " << (pathTraceFound ? "true" : "false") << std::endl;
   std::cout << "预留已建立(reservationEstablished): " << (reservationEstablished ? "true" : "false")
             << std::endl;
-  std::cout << "保护会话已安装(protectedSessionInstalled): " << (protectedStateInstalled ? "true" : "false")
+  std::cout << "设备层QoS状态已安装(qosStateInstalled): " << (protectedStateInstalled ? "true" : "false")
             << std::endl;
-  std::cout << "接收端注册已安装(receiverRegistryInstalled): " << (receiverRegistryInstalled ? "true" : "false")
+  std::cout << "设备层无需接收端注册(receiverRegistryNotApplicable): " << (receiverRegistryInstalled ? "true" : "false")
             << std::endl;
   std::cout << "拆除后状态已清理(teardownClean): " << (teardownClean ? "true" : "false") << std::endl;
 
@@ -1725,7 +1723,7 @@ main(int argc, char* argv[])
                 << " 丢包数(lostPackets)=" << lost
                 << " 丢包率(lossRate)=" << Ratio(lost, tx)
                 << " 接收吞吐量Kbps(rxThroughputKbps)=" << KbpsFromPackets(rx.packets, packetSize, dataDuration)
-                << " usesForwarder=" << (flow.usesForwarder ? "true" : "false")
+                << " usesQueueDisc=" << (flow.usesQueueDisc ? "true" : "false")
                 << " goesThroughBottleneck=" << (flow.goesThroughBottleneck ? "true" : "false")
                 << " sharesProtectedRouter=" << (flow.sharesProtectedRouter ? "true" : "false")
                 << std::endl;
@@ -1748,28 +1746,28 @@ main(int argc, char* argv[])
   const bool protectedUnexpectedZero = protectedUnexpectedPackets == 0;
   const bool protectedRan = protectedTxPackets > 0 && protectedRxPackets > 0 && protectedStatsSane;
   const bool backgroundRan = backgroundTxPackets > 0 && backgroundRxPackets > 0;
-  const bool routesOk = senderRouteFound && pathTraceFound && protectedRemoteSetToFirstHop &&
+  const bool routesOk = senderRouteFound && pathTraceFound && protectedRemoteSetDirect &&
                         backgroundRoutesFound == backgroundFlows.size();
   const bool fairBottleneckOk = !fairBottleneckMode ||
-                                (protectedUsesForwarder && backgroundUsesSameBottleneck);
+                                (protectedUsesQueueDisc && backgroundUsesSameBottleneck);
   const bool pass = routesOk && fairBottleneckOk && rsvpStateOk && protectedRan && backgroundRan;
 
   std::cout << "\n=== PASS 条件 ===" << std::endl;
   PrintCheck(senderRouteFound, "保障业务发送端找到 OSPF 路由(senderRouteFound)");
   PrintCheck(pathTraceFound, "保障业务 OSPF 路径追踪成功(pathTraceFound)");
-  PrintCheck(protectedRemoteSetToFirstHop, "保障业务发送目标已设置为下一跳转发器或接收端(protectedRemoteSet)");
+  PrintCheck(protectedRemoteSetDirect, "保障业务发送目标已设置为接收端(protectedRemoteSetDirect)");
   PrintCheck(backgroundRoutesFound == backgroundFlows.size(), "全部背景流找到 OSPF 路由(backgroundRoutesFound)");
   if (fairBottleneckMode)
     {
-      PrintCheck(protectedUsesForwarder, "公平模式下保障业务必须进入第一跳 RsvpQosForwarder(protectedUsesForwarder)");
-      PrintCheck(backgroundUsesSameBottleneck, "公平模式下背景业务必须进入同一 RsvpQosForwarder 瓶颈(backgroundUsesSameBottleneck)");
+      PrintCheck(protectedUsesQueueDisc, "公平模式下保障业务必须进入第一跳 RsvpSessionQueueDisc(protectedUsesQueueDisc)");
+      PrintCheck(backgroundUsesSameBottleneck, "公平模式下背景业务必须进入同一 RsvpSessionQueueDisc 瓶颈(backgroundUsesSameBottleneck)");
     }
   if (enableRsvpSlice)
     {
       PrintCheck(reservationEstablished, "RSVP 预留建立成功(reservationEstablished)");
-      PrintCheck(protectedStateInstalled, "路径转发器安装保护会话(protectedSessionInstalled)");
-      PrintCheck(receiverRegistryInstalled, "路径转发器安装接收端注册(receiverRegistryInstalled)");
-      PrintCheck(teardownClean && noInterfaceReservationResidual, "PathTear 清理 RSVP/转发器状态(forwarder state)");
+      PrintCheck(protectedStateInstalled, "设备层队列观察到QoS预留(qosStateInstalled)");
+      PrintCheck(receiverRegistryInstalled, "设备层队列不需要应用层接收端注册(receiverRegistryNotApplicable)");
+      PrintCheck(teardownClean && noInterfaceReservationResidual, "PathTear 清理 RSVP/QoS队列状态(qos state)");
     }
   else
     {
@@ -1784,9 +1782,9 @@ main(int argc, char* argv[])
   std::cout << (pass ? "PASS" : "FAIL") << std::endl;
   std::cout << "说明: 本例程用于比较 RSVP 单路径 QoS 切片与无 RSVP 基线(no-RSVP baseline)下"
             << "保障业务和背景业务的统计差异；fairBottleneckMode=true 时，保障业务与背景业务都从 senderIndex 发往同一个"
-            << "第一跳 RsvpQosForwarder 瓶颈，唯一差异是是否建立 reservation 以及 protected flow 是否带 reserved 标记；"
+            << "第一跳 NetDevice/RsvpSessionQueueDisc 瓶颈，唯一差异是是否建立 reservation 以及 protected flow 是否带 reserved 标记；"
             << "fairBottleneckMode=false 为自然多源诊断模式，不作为严格公平 QoS 对比；"
-            << "不表示严格零丢包，也不代表真实设备级 QoS 保证。"
+            << "不表示严格零丢包，也使用设备层队列管理验证 QoS 分类与竞争关系。"
             << std::endl;
 
   Simulator::Destroy();

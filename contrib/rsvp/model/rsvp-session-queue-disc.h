@@ -141,6 +141,8 @@ class RsvpSessionQueueDisc : public QueueDisc
     };
 
     PacketClassification ClassifyPacket(Ptr<const Packet> packet) const;
+
+    bool IsRsvpControlPacket(Ptr<const QueueDiscItem> item) const;
     SessionQueueState* GetOrCreateSessionQueue(uint32_t sessionId);
     void SyncSessionFromQosState(SessionQueueState& session);
     void PruneInactiveSessions();

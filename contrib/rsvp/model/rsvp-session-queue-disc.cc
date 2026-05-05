@@ -22,6 +22,10 @@
 
 #include "ns3/drop-tail-queue.h"
 #include "ns3/ipv4-address.h"
+#include "ns3/ipv4-header.h"
+#include "ns3/ipv4-queue-disc-item.h"
+#include "ns3/udp-header.h"
+#include "ns3/udp-l4-protocol.h"
 #include "ns3/log.h"
 #include "ns3/net-device.h"
 #include "ns3/net-device-queue-interface.h"
@@ -194,6 +198,35 @@ RsvpSessionQueueDisc::ClassifyPacket(Ptr<const Packet> packet) const
     cls.isSessionTraffic = cls.hasActiveReservation;
     return cls;
 }
+
+bool
+RsvpSessionQueueDisc::IsRsvpControlPacket(Ptr<const QueueDiscItem> item) const
+{
+    static constexpr uint16_t RSVP_CONTROL_PORT = 5000;
+
+    Ptr<const Ipv4QueueDiscItem> ipv4Item = DynamicCast<const Ipv4QueueDiscItem>(item);
+    if (!ipv4Item)
+    {
+        return false;
+    }
+
+    const Ipv4Header& ipv4Header = ipv4Item->GetHeader();
+    if (ipv4Header.GetProtocol() != UdpL4Protocol::PROT_NUMBER)
+    {
+        return false;
+    }
+
+    Ptr<Packet> packet = ipv4Item->GetPacket()->Copy();
+    UdpHeader udpHeader;
+    if (packet->PeekHeader(udpHeader) == 0)
+    {
+        return false;
+    }
+
+    return udpHeader.GetSourcePort() == RSVP_CONTROL_PORT ||
+           udpHeader.GetDestinationPort() == RSVP_CONTROL_PORT;
+}
+
 
 
 RsvpSessionQueueDisc::SessionQueueState*
@@ -425,11 +458,10 @@ RsvpSessionQueueDisc::DoEnqueue(Ptr<QueueDiscItem> item)
     }
 
 
-    // Packets without RsvpFlowTag are treated as control-plane / normal
-    // network-control traffic, e.g. OSPF and RSVP control messages.
-    // Keep them separate from ordinary tagged best-effort data so disabling
-    // best-effort borrowing does not block routing/control convergence.
-    if (!cls.hasTag)
+    // Only RSVP control packets bypass data queues. Untagged ordinary UDP
+    // traffic must remain best-effort; otherwise background traffic can fill
+    // the control queue and starve RSVP soft-state refreshes.
+    if (IsRsvpControlPacket(item))
     {
         if (!m_controlQueue)
         {
@@ -495,12 +527,6 @@ RsvpSessionQueueDisc::DoEnqueue(Ptr<QueueDiscItem> item)
 
         NS_LOG_DEBUG("Enqueued to best-effort queue: packets=" << m_bestEffortQueue->GetNPackets());
 
-        // VERIFICATION LOG: Best-effort enqueue
-        if (cls.hasTag)
-        {
-            std::cout << " sessionId=" << cls.sessionId;
-        }
-        std::cout << std::endl;
 
         m_bestEffortItemEnqueueTrace(item);
     }
