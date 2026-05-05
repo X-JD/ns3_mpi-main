@@ -455,13 +455,6 @@ main(int argc, char* argv[])
         {
             qdisc->SetQosState(qosState);
 
-            Ipv4Address localAddr = ipv4->GetAddress(ifIndex, 0).GetLocal();
-
-            std::cout << "[QDISC-INSTALLED] nodeId=" << nodeIndex
-                      << " device=" << device->GetIfIndex()
-                      << " interfaceIndex=" << ifIndex
-                      << " localAddress=" << localAddr
-                      << " link=" << linkName << std::endl;
         }
     };
 

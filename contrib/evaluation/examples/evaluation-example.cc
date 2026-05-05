@@ -1,5 +1,6 @@
 #include "ns3/core-module.h"
 #include "ns3/evaluation-helper.h"
+#include "ns3/evaluation.h"
 
 using namespace ns3;
 

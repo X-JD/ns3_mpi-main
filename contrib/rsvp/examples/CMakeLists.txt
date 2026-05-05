@@ -335,8 +335,8 @@ build_lib_example(
 )
 
 build_lib_example(
-    NAME rsvp-ospf-mr-per-subpath-signaling-verify-example
-    SOURCE_FILES rsvp-ospf-mr-per-subpath-signaling-verify-example.cc
+    NAME rsvp-ospf-mr-per-subpath-signaling-example
+    SOURCE_FILES rsvp-ospf-mr-per-subpath-signaling-example.cc
     LIBRARIES_TO_LINK
         ${librsvp}
         ${libospf}
