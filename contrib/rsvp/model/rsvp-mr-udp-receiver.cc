@@ -3,6 +3,8 @@
 #include "rsvp-mr-udp-receiver.h"
 
 #include "rsvp-flow-tag.h"
+#include "ns3/seq-ts-header.h"
+#include "ns3/simulator.h"
 
 #include "ns3/inet-socket-address.h"
 #include "ns3/log.h"
@@ -10,6 +12,8 @@
 #include "ns3/socket.h"
 #include "ns3/uinteger.h"
 #include "ns3/udp-socket-factory.h"
+#include <algorithm>
+#include <limits>
 
 namespace ns3
 {
@@ -44,7 +48,11 @@ RsvpMrUdpReceiver::RsvpMrUdpReceiver()
       m_windowSize(4096),
       m_totalRx(0),
       m_uniqueRx(0),
-      m_duplicateRx(0)
+      m_duplicateRx(0),
+      m_delaySampleCount(0),
+      m_delaySumMs(0.0),
+      m_delayMinMs(std::numeric_limits<double>::max()),
+      m_delayMaxMs(0.0)
 {
 }
 
@@ -98,10 +106,29 @@ RsvpMrUdpReceiver::HandleRead(Ptr<Socket> socket)
         }
 
         ++m_totalRx;
+        SeqTsHeader seqTs;
+        bool hasSeqTsHeader = false;
+        Time txTime = Seconds(0);
+        Ptr<Packet> packetForDelay = packet->Copy();
+        if (packetForDelay->GetSize() >= seqTs.GetSerializedSize())
+        {
+            packetForDelay->RemoveHeader(seqTs);
+            txTime = seqTs.GetTs();
+            hasSeqTsHeader = true;
+        }
+
         RsvpFlowTag flowTag;
         if (!packet->PeekPacketTag(flowTag) || !flowTag.IsMrEnabled())
         {
             ++m_uniqueRx;
+            if (hasSeqTsHeader)
+            {
+                const double delayMs = (Simulator::Now() - txTime).GetSeconds() * 1000.0;
+                ++m_delaySampleCount;
+                m_delaySumMs += delayMs;
+                m_delayMinMs = std::min(m_delayMinMs, delayMs);
+                m_delayMaxMs = std::max(m_delayMaxMs, delayMs);
+            }
             continue;
         }
 
@@ -113,6 +140,14 @@ RsvpMrUdpReceiver::HandleRead(Ptr<Socket> socket)
         if (m_recentKeySet.find(key) == m_recentKeySet.end())
         {
             ++m_uniqueRx;
+            if (hasSeqTsHeader)
+            {
+                const double delayMs = (Simulator::Now() - txTime).GetSeconds() * 1000.0;
+                ++m_delaySampleCount;
+                m_delaySumMs += delayMs;
+                m_delayMinMs = std::min(m_delayMinMs, delayMs);
+                m_delayMaxMs = std::max(m_delayMaxMs, delayMs);
+            }
             m_recentKeys.push_back(key);
             m_recentKeySet.insert(key);
 
@@ -157,6 +192,37 @@ RsvpMrUdpReceiver::GetPathRxCount(uint32_t pathId) const
         return 0;
     }
     return it->second;
+}
+
+// MR-RSVP unique-packet delay statistics in milliseconds.
+uint64_t
+RsvpMrUdpReceiver::GetDelaySampleCount() const
+{
+    return m_delaySampleCount;
+}
+
+double
+RsvpMrUdpReceiver::GetDelaySumMs() const
+{
+    return m_delaySumMs;
+}
+
+double
+RsvpMrUdpReceiver::GetAverageDelayMs() const
+{
+    return m_delaySampleCount == 0 ? 0.0 : m_delaySumMs / static_cast<double>(m_delaySampleCount);
+}
+
+double
+RsvpMrUdpReceiver::GetMinDelayMs() const
+{
+    return m_delaySampleCount == 0 ? 0.0 : m_delayMinMs;
+}
+
+double
+RsvpMrUdpReceiver::GetMaxDelayMs() const
+{
+    return m_delaySampleCount == 0 ? 0.0 : m_delayMaxMs;
 }
 
 } // namespace ns3

@@ -129,6 +129,13 @@ class RsvpQosForwarder : public Application
     void UnregisterMrPath(uint32_t groupId, uint32_t pathId);
     bool LookupMrPathNextHop(uint32_t groupId, uint32_t pathId, Ipv4Address& nextHop) const;
     uint32_t GetMrNoPathDropCount() const;
+    /**
+     * \brief 从同节点本地应用直接注入数据包，绕过UDP socket回环投递。
+     *
+     * 用于 RsvpTaggedUdpClient 和 RsvpQosForwarder 安装在同一节点时，
+     * 避免发送到本机地址后没有被本机 forwarder socket 接收的问题。
+     */
+    void EnqueuePacket(Ptr<Packet> packet);
 
     /**
      * \brief 将会话加入 protected 集合（可不带带宽）。
@@ -157,7 +164,13 @@ class RsvpQosForwarder : public Application
     double GetProtectedTokensBytes() const;
     uint32_t GetProtectedBucketSizeBytes() const;
 
+    uint64_t GetProtectedReceivedPackets() const;
+    uint64_t GetProtectedReceivedBytes() const;
+    uint64_t GetBestEffortReceivedPackets() const;
+    uint64_t GetBestEffortReceivedBytes() const;
+    uint64_t GetProtectedForwardedPackets() const;
     uint64_t GetProtectedForwardedBytes() const;
+    uint64_t GetBestEffortForwardedPackets() const;
     uint64_t GetBestEffortForwardedBytes() const;
     uint32_t GetProtectedDroppedPackets() const;
     uint32_t GetBestEffortDroppedPackets() const;
@@ -169,7 +182,6 @@ class RsvpQosForwarder : public Application
 
   private:
     void HandleRead(Ptr<Socket> socket);
-    void EnqueuePacket(Ptr<Packet> packet);
     void ScheduleNextTx(Time delay);
     void TransmitNextPacket();
     bool IsPacketProtected(Ptr<Packet> packet) const;

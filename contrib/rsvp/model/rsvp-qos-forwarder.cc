@@ -958,9 +958,45 @@ RsvpQosForwarder::GetProtectedTokenRateBytesPerSecond() const
 }
 
 uint64_t
+RsvpQosForwarder::GetProtectedReceivedPackets() const
+{
+    return m_protectedReceivedPackets;
+}
+
+uint64_t
+RsvpQosForwarder::GetProtectedReceivedBytes() const
+{
+    return m_protectedReceivedBytes;
+}
+
+uint64_t
+RsvpQosForwarder::GetBestEffortReceivedPackets() const
+{
+    return m_bestEffortReceivedPackets;
+}
+
+uint64_t
+RsvpQosForwarder::GetBestEffortReceivedBytes() const
+{
+    return m_bestEffortReceivedBytes;
+}
+
+uint64_t
+RsvpQosForwarder::GetProtectedForwardedPackets() const
+{
+    return m_protectedForwardedPackets;
+}
+
+uint64_t
 RsvpQosForwarder::GetProtectedForwardedBytes() const
 {
     return m_protectedForwardedBytes;
+}
+
+uint64_t
+RsvpQosForwarder::GetBestEffortForwardedPackets() const
+{
+    return m_bestEffortForwardedPackets;
 }
 
 uint64_t
