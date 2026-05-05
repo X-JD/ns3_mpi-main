@@ -1,11 +1,8 @@
-#include "ns3/algorithm-data-structs.h"
 #include "ns3/applications-module.h"
 #include "ns3/core-module.h"
-#include "ns3/dynamic-module.h"
 #include "ns3/evaluation-module.h"
 #include "ns3/internet-module.h"
 #include "ns3/manager-module.h"
-#include "ns3/mpi-interface.h"
 #include "ns3/network-module.h"
 #include "ns3/nrm-module.h"
 #include "ns3/ospf-app-helper.h"
@@ -13,17 +10,14 @@
 #include "ns3/ospf-probe-helper.h"
 #include "ns3/ospf-readonly-bridge-helper.h"
 #include "ns3/rsvp-app.h"
-#include "ns3/rsvp-app-helper.h"
 #include "ns3/rsvp-mr-udp-receiver.h"
 #include "ns3/rsvp-mr-path-installer.h"
 #include "ns3/rsvp-module.h"
-#include "ns3/rsvp-route-provider.h"
 #include "ns3/ospf-rsvp-route-provider.h"
 #include "ns3/rsvp-tagged-udp-client.h"
 #include "ns3/satellite-network-module.h"
 #include "ns3/simulator-parameter-module.h"
 #include "ns3/parameter-config.h"
-#include "ns3/mobility-module.h"
 #include "ns3/ipv4-static-routing-helper.h"
 #include "ns3/my-routing-protocol.h"
 #include "ns3/point-to-point-channel.h"
@@ -35,7 +29,6 @@
 
 #include <iostream>
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -44,17 +37,14 @@
 #include <iomanip>
 #include <limits>
 #include <map>
-#include <queue>
 #include <sstream>
 #include <set>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
-#include <mpi.h>
 using namespace ns3;
 std::unordered_map<int, int> GatewayToSatelliteMap;
 std::unordered_map<int, int> UserToSatelliteMap;
-AlgorithmInputData inputdata;
 std::string algo_type;
 std::string algo_type_internal; // FlowTrace 归一化为 LBBD 的内部算法标识
 uint32_t numBusinesses = 0;
@@ -66,31 +56,6 @@ int interOrbitLinkCount = 3;
 namespace
 {
 
-#ifndef NS3_ENABLE_OSPF_INTERNAL_ROUTE_PROBE
-#define NS3_ENABLE_OSPF_INTERNAL_ROUTE_PROBE 0
-#endif
-
-struct MrRsvpRuntimeContext
-{
-    bool enabled{false};
-    bool installAttempted{false};
-    bool installSucceeded{false};
-    std::string installReason;
-    uint32_t srcNodeId{0};
-    uint32_t dstNodeId{0};
-    uint32_t baseSessionId{1000};
-    uint32_t groupId{1};
-    uint32_t requestedPathCount{2};
-    uint32_t installedPathCount{0};
-    std::vector<uint32_t> installedPathIds;
-    std::map<uint32_t, uint32_t> childSessionIdByPathId;
-    uint16_t dataPort{11001};
-    bool enableDataFlow{false};
-    bool dataFlowInstalled{false};
-    uint64_t mrUniqueRx{0};
-    uint64_t mrDuplicateRx{0};
-    uint64_t mrTotalRx{0};
-};
 
 uint32_t
 GetMrChildSessionIdLocal(uint32_t baseSessionId, uint32_t pathId)
@@ -165,34 +130,6 @@ CountQosReservationsForSession(Ptr<RsvpQosState> qosState, uint32_t sessionId)
         }
     }
     return count;
-}
-
-NetDeviceContainer
-CollectAllIpv4NetDevices(const NodeContainer& nodes)
-{
-    NetDeviceContainer devices;
-    std::set<Ptr<NetDevice>> seen;
-
-    for (uint32_t nodeIndex = 0; nodeIndex < nodes.GetN(); ++nodeIndex)
-    {
-        Ptr<Node> node = nodes.Get(nodeIndex);
-        Ptr<Ipv4> ipv4 = node ? node->GetObject<Ipv4>() : nullptr;
-        if (!ipv4)
-        {
-            continue;
-        }
-
-        for (uint32_t ifIndex = 1; ifIndex < ipv4->GetNInterfaces(); ++ifIndex)
-        {
-            Ptr<NetDevice> device = ipv4->GetNetDevice(ifIndex);
-            if (device && seen.insert(device).second)
-            {
-                devices.Add(device);
-            }
-        }
-    }
-
-    return devices;
 }
 
 NetDeviceContainer
@@ -292,76 +229,6 @@ ConfigureRsvpInterfaceCapacities(Ptr<RsvpApp> app, Ptr<Node> node, uint32_t capa
     for (uint32_t ifIndex = 1; ifIndex < ipv4->GetNInterfaces(); ++ifIndex)
     {
         app->SetInterfaceCapacity(ifIndex, capacityKbps);
-    }
-}
-
-void
-WriteMrRsvpSummary(const std::filesystem::path& summaryPath,
-                   const MrRsvpRuntimeContext& context,
-                   const std::map<uint32_t, std::vector<uint32_t>>& pathNodesById,
-                   Ptr<RsvpQosState> qosState,
-                   Ptr<RsvpMrUdpReceiver> mrReceiver)
-{
-    std::ofstream out(summaryPath, std::ios::out | std::ios::trunc);
-    if (!out.is_open())
-    {
-        std::cerr << "无法写入 MR-RSVP summary: " << summaryPath << std::endl;
-        return;
-    }
-
-    out << "enableMrRsvp=" << context.enabled << std::endl;
-    out << "installAttempted=" << context.installAttempted << std::endl;
-    out << "installSucceeded=" << context.installSucceeded << std::endl;
-    out << "installReason=" << context.installReason << std::endl;
-    out << "srcNodeId=" << context.srcNodeId << std::endl;
-    out << "dstNodeId=" << context.dstNodeId << std::endl;
-    out << "baseSessionId=" << context.baseSessionId << std::endl;
-    out << "mrGroupId=" << context.groupId << std::endl;
-    out << "requestedPathCount=" << context.requestedPathCount << std::endl;
-    out << "installedPathCount=" << context.installedPathCount << std::endl;
-    out << "mrRsvpEnableDataFlow=" << context.enableDataFlow << std::endl;
-    out << "mrRsvpDataFlowInstalled=" << context.dataFlowInstalled << std::endl;
-    for (uint32_t pathId : context.installedPathIds)
-    {
-        out << "installedPathId=" << pathId;
-        auto childIt = context.childSessionIdByPathId.find(pathId);
-        if (childIt != context.childSessionIdByPathId.end())
-        {
-            out << " childSessionId=" << childIt->second;
-        }
-        auto pathIt = pathNodesById.find(pathId);
-        if (pathIt != pathNodesById.end())
-        {
-            out << " hopCount=" << (pathIt->second.empty() ? 0 : pathIt->second.size() - 1)
-                << " nodes=";
-            for (size_t i = 0; i < pathIt->second.size(); ++i)
-            {
-                if (i > 0)
-                {
-                    out << "->";
-                }
-                out << pathIt->second[i];
-            }
-        }
-        out << std::endl;
-    }
-
-    if (mrReceiver)
-    {
-        out << "mrReceiverTotalRx=" << mrReceiver->GetTotalRx() << std::endl;
-        out << "mrReceiverUniqueRx=" << mrReceiver->GetUniqueRx() << std::endl;
-        out << "mrReceiverDuplicateRx=" << mrReceiver->GetDuplicateRx() << std::endl;
-    }
-
-    if (qosState)
-    {
-        for (const auto& [pathId, childSessionId] : context.childSessionIdByPathId)
-        {
-            out << "qos childPathId=" << pathId
-                << " childSessionId=" << childSessionId
-                << " reservationCount=" << CountQosReservationsForSession(qosState, childSessionId)
-                << std::endl;
-        }
     }
 }
 
@@ -531,147 +398,6 @@ struct LiveOspfMetricEdgeChangeSample
     uint32_t injectedMetric{0};
 };
 
-std::string
-TrimLocal(const std::string& input)
-{
-    const size_t start = input.find_first_not_of(" \t\r\n");
-    if (start == std::string::npos)
-    {
-        return "";
-    }
-    const size_t end = input.find_last_not_of(" \t\r\n");
-    return input.substr(start, end - start + 1);
-}
-
-std::vector<std::string>
-SplitLocal(const std::string& input, char delimiter)
-{
-    std::vector<std::string> parts;
-    std::stringstream ss(input);
-    std::string part;
-    while (std::getline(ss, part, delimiter))
-    {
-        parts.push_back(TrimLocal(part));
-    }
-    return parts;
-}
-
-bool
-ParseSizedTokenLocal(const std::string& token, const std::string& expectedUnit, double& value)
-{
-    std::string trimmed = TrimLocal(token);
-    if (trimmed.empty())
-    {
-        return false;
-    }
-
-    size_t splitPos = 0;
-    while (splitPos < trimmed.size() &&
-           (std::isdigit(static_cast<unsigned char>(trimmed[splitPos])) || trimmed[splitPos] == '.'))
-    {
-        ++splitPos;
-    }
-    if (splitPos == 0 || splitPos == trimmed.size())
-    {
-        return false;
-    }
-
-    try
-    {
-        value = std::stod(trimmed.substr(0, splitPos));
-    }
-    catch (const std::exception&)
-    {
-        return false;
-    }
-
-    std::string unit = trimmed.substr(splitPos);
-    std::transform(unit.begin(),
-                   unit.end(),
-                   unit.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return unit == expectedUnit;
-}
-
-std::unordered_map<int, std::pair<double, double>>
-LoadRoutingBusinessWindows(const std::string& routingFilePath)
-{
-    std::unordered_map<int, std::pair<double, double>> businessWindows;
-    std::ifstream in(routingFilePath);
-    if (!in.is_open())
-    {
-        return businessWindows;
-    }
-
-    std::string line;
-    while (std::getline(in, line))
-    {
-        line = TrimLocal(line);
-        if (line.empty() || line[0] == '#')
-        {
-            continue;
-        }
-
-        const auto columns = SplitLocal(line, ';');
-        if (columns.size() < 6)
-        {
-            continue;
-        }
-
-        int businessId = -1;
-        double dataAmountMbit = 0.0;
-        double startTime = 0.0;
-        double rateMbps = 0.0;
-        try
-        {
-            businessId = std::stoi(columns[0]);
-            startTime = std::stod(columns[3]);
-        }
-        catch (const std::exception&)
-        {
-            continue;
-        }
-
-        if (businessId < 0 ||
-            !ParseSizedTokenLocal(columns[2], "mbit", dataAmountMbit) ||
-            !ParseSizedTokenLocal(columns[4], "mbps", rateMbps) ||
-            dataAmountMbit <= 0.0 || rateMbps <= 0.0)
-        {
-            continue;
-        }
-
-        businessWindows[businessId] = std::make_pair(startTime, startTime + dataAmountMbit / rateMbps);
-    }
-    return businessWindows;
-}
-
-bool
-ShiftClientApplicationWindows(const ApplicationContainer& clientApps,
-                              double offsetSeconds,
-                              const std::unordered_map<int, std::pair<double, double>>& businessWindows)
-{
-    for (uint32_t i = 0; i < clientApps.GetN(); ++i)
-    {
-        Ptr<MyUdpClient> client = DynamicCast<MyUdpClient>(clientApps.Get(i));
-        if (!client)
-        {
-            continue;
-        }
-
-        const int flowId = static_cast<int>(client->GetFlowId());
-        auto windowIt = businessWindows.find(flowId);
-        if (windowIt == businessWindows.end())
-        {
-            std::cerr << "未找到业务时间窗，flowId=" << flowId << std::endl;
-            return false;
-        }
-
-        client->SetStartTime(Seconds(windowIt->second.first + offsetSeconds));
-        client->SetStopTime(Seconds(windowIt->second.second + offsetSeconds));
-    }
-    return true;
-}
-
 Ptr<OspfApp>
 FindOspfApp(Ptr<Node> node)
 {
@@ -772,24 +498,6 @@ CaptureRouteSignatures(const NodeContainer& satellites,
     }
 }
 
-std::unordered_map<uint32_t, uint64_t>
-CaptureExportedRouteHashes(const NodeContainer& satellites)
-{
-    std::unordered_map<uint32_t, uint64_t> hashes;
-    hashes.reserve(satellites.GetN());
-    for (uint32_t i = 0; i < satellites.GetN(); ++i)
-    {
-        Ptr<Node> sat = satellites.Get(i);
-        Ptr<OspfApp> app = FindOspfApp(sat);
-        if (!app)
-        {
-            continue;
-        }
-        hashes[sat->GetId()] = HashRouteEntries(app->ExportRoutes());
-    }
-    return hashes;
-}
-
 uint32_t
 CountChangedHashes(const std::unordered_map<uint32_t, uint64_t>& before,
                    const std::unordered_map<uint32_t, uint64_t>& after)
@@ -867,287 +575,6 @@ CollectDirectedIslMetricSamples(const OspfApp::MetricsAdjList& injectedMetrics,
     return samples;
 }
 
-#if NS3_ENABLE_OSPF_INTERNAL_ROUTE_PROBE
-struct OspfRouteProbeResult
-{
-    uint32_t beforeRouterCount{0};
-    uint32_t afterRouterCount{0};
-    uint32_t changedRouterCount{0};
-    uint32_t missingAfterCount{0};
-    std::vector<uint32_t> changedRouterIds;
-};
-
-OspfRouteProbeResult
-CompareRouteSignatures(const std::unordered_map<uint32_t, uint64_t>& before,
-                       const std::unordered_map<uint32_t, uint64_t>& after)
-{
-    OspfRouteProbeResult result;
-    result.beforeRouterCount = before.size();
-    result.afterRouterCount = after.size();
-
-    for (const auto& [satId, beforeHash] : before)
-    {
-        auto afterIt = after.find(satId);
-        if (afterIt == after.end())
-        {
-            ++result.missingAfterCount;
-            continue;
-        }
-        if (afterIt->second != beforeHash)
-        {
-            ++result.changedRouterCount;
-            if (result.changedRouterIds.size() < 30)
-            {
-                result.changedRouterIds.push_back(satId);
-            }
-        }
-    }
-
-    std::sort(result.changedRouterIds.begin(), result.changedRouterIds.end());
-    return result;
-}
-
-using OspfDebugSnapshotMap = std::unordered_map<uint32_t, OspfApp::OspfDebugSnapshot>;
-
-struct OspfDebugSnapshotComparison
-{
-    uint32_t beforeRouterCount{0};
-    uint32_t afterRouterCount{0};
-    uint32_t missingAfterCount{0};
-    uint32_t localMetricHashChangedCount{0};
-    uint32_t localLsaHashChangedCount{0};
-    uint32_t lsdbHashChangedCount{0};
-    uint32_t l1SpfHashChangedCount{0};
-    uint32_t l1DistanceHashChangedCount{0};
-    uint32_t l1NextHopOnlyHashChangedCount{0};
-    uint32_t l1DistanceMetricHashChangedCount{0};
-    uint32_t l1DistanceMetricSumChangedCount{0};
-    uint32_t l2SpfHashChangedCount{0};
-    uint32_t routingHashChangedCount{0};
-    uint32_t routingMetricSumChangedCount{0};
-    uint32_t routerLsaType1LinkHashChangedCount{0};
-    uint32_t routerLsaType1MetricHashChangedCount{0};
-    uint32_t spfCandidateEdgeHashChangedCount{0};
-    uint32_t spfCandidateEdgeMetricHashChangedCount{0};
-    uint32_t spfCandidateEdgeMetricSumChangedCount{0};
-    uint32_t routerLsaType1ResolvableLinkCountChangedCount{0};
-    uint64_t beforeNeighborCount{0};
-    uint64_t beforeFullNeighborCount{0};
-    uint64_t afterNeighborCount{0};
-    uint64_t afterFullNeighborCount{0};
-    uint32_t routerLinksFromLiveNeighborsCountChangedCount{0};
-    uint32_t routerLinksFromSnapshotCountChangedCount{0};
-    uint64_t interfacesUsingSnapshotFallbackCount{0};
-    uint64_t usedSnapshotRouterLinksCount{0};
-    uint64_t usedLiveRouterLinksCount{0};
-    uint64_t totalL1SpfConsideredLinks{0};
-    uint64_t totalL1SpfUsedLinks{0};
-    uint64_t totalL1SpfSkippedNonType1{0};
-    uint64_t totalL1SpfSkippedUnresolvedLinkId{0};
-    uint64_t totalL1SpfSkippedAreaMismatch{0};
-    uint64_t totalL1SpfSkippedOther{0};
-    uint64_t beforeL1DistanceMetricSumTotal{0};
-    uint64_t afterL1DistanceMetricSumTotal{0};
-    uint64_t beforeSpfCandidateEdgeMetricSumTotal{0};
-    uint64_t afterSpfCandidateEdgeMetricSumTotal{0};
-    uint32_t updateRoutingCallCountIncreasedCount{0};
-    uint32_t updateL1SpfCallCountIncreasedCount{0};
-    uint32_t updateL2SpfCallCountIncreasedCount{0};
-    uint32_t exportedRouteHashChangedCount{0};
-    std::vector<uint32_t> changedRouterIds;
-};
-
-void
-CaptureOspfDebugSnapshots(const NodeContainer& satellites, OspfDebugSnapshotMap* out)
-{
-    if (!out)
-    {
-        return;
-    }
-    out->clear();
-    for (uint32_t i = 0; i < satellites.GetN(); ++i)
-    {
-        Ptr<Node> sat = satellites.Get(i);
-        Ptr<OspfApp> app = FindOspfApp(sat);
-        if (!sat || !app)
-        {
-            continue;
-        }
-        (*out)[sat->GetId()] = app->GetDebugSnapshot();
-    }
-}
-
-OspfDebugSnapshotComparison
-CompareOspfDebugSnapshots(const OspfDebugSnapshotMap& before,
-                          const OspfDebugSnapshotMap& after)
-{
-    OspfDebugSnapshotComparison result;
-    result.beforeRouterCount = before.size();
-    result.afterRouterCount = after.size();
-    for (const auto& [nodeId, snapshot] : before)
-    {
-        (void)nodeId;
-        result.beforeNeighborCount += snapshot.neighborCount;
-        result.beforeFullNeighborCount += snapshot.fullNeighborCount;
-    }
-    for (const auto& [nodeId, snapshot] : after)
-    {
-        (void)nodeId;
-        result.afterNeighborCount += snapshot.neighborCount;
-        result.afterFullNeighborCount += snapshot.fullNeighborCount;
-        result.interfacesUsingSnapshotFallbackCount +=
-            snapshot.interfacesUsingSnapshotFallbackCount;
-        result.usedSnapshotRouterLinksCount += snapshot.usedSnapshotRouterLinksCount;
-        result.usedLiveRouterLinksCount += snapshot.usedLiveRouterLinksCount;
-    }
-
-    for (const auto& [nodeId, beforeSnapshot] : before)
-    {
-        auto afterIt = after.find(nodeId);
-        if (afterIt == after.end())
-        {
-            ++result.missingAfterCount;
-            continue;
-        }
-
-        const auto& afterSnapshot = afterIt->second;
-        bool anyChanged = false;
-        if (beforeSnapshot.localMetricHash != afterSnapshot.localMetricHash)
-        {
-            ++result.localMetricHashChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.localLsaHash != afterSnapshot.localLsaHash)
-        {
-            ++result.localLsaHashChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.lsdbHash != afterSnapshot.lsdbHash)
-        {
-            ++result.lsdbHashChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.l1SpfHash != afterSnapshot.l1SpfHash)
-        {
-            ++result.l1SpfHashChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.l1DistanceHash != afterSnapshot.l1DistanceHash)
-        {
-            ++result.l1DistanceHashChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.l1NextHopOnlyHash != afterSnapshot.l1NextHopOnlyHash)
-        {
-            ++result.l1NextHopOnlyHashChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.l1DistanceMetricHash != afterSnapshot.l1DistanceMetricHash)
-        {
-            ++result.l1DistanceMetricHashChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.l1DistanceMetricSum != afterSnapshot.l1DistanceMetricSum)
-        {
-            ++result.l1DistanceMetricSumChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.l2SpfHash != afterSnapshot.l2SpfHash)
-        {
-            ++result.l2SpfHashChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.routingHash != afterSnapshot.routingHash)
-        {
-            ++result.routingHashChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.routingMetricSum != afterSnapshot.routingMetricSum)
-        {
-            ++result.routingMetricSumChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.routerLsaType1LinkHash != afterSnapshot.routerLsaType1LinkHash)
-        {
-            ++result.routerLsaType1LinkHashChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.routerLsaType1MetricHash != afterSnapshot.routerLsaType1MetricHash)
-        {
-            ++result.routerLsaType1MetricHashChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.spfCandidateEdgeHash != afterSnapshot.spfCandidateEdgeHash)
-        {
-            ++result.spfCandidateEdgeHashChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.spfCandidateEdgeMetricHash != afterSnapshot.spfCandidateEdgeMetricHash)
-        {
-            ++result.spfCandidateEdgeMetricHashChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.spfCandidateEdgeMetricSum != afterSnapshot.spfCandidateEdgeMetricSum)
-        {
-            ++result.spfCandidateEdgeMetricSumChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.routerLsaType1ResolvableLinkCount !=
-            afterSnapshot.routerLsaType1ResolvableLinkCount)
-        {
-            ++result.routerLsaType1ResolvableLinkCountChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.routerLinksFromLiveNeighborsCount !=
-            afterSnapshot.routerLinksFromLiveNeighborsCount)
-        {
-            ++result.routerLinksFromLiveNeighborsCountChangedCount;
-            anyChanged = true;
-        }
-        if (beforeSnapshot.routerLinksFromSnapshotCount !=
-            afterSnapshot.routerLinksFromSnapshotCount)
-        {
-            ++result.routerLinksFromSnapshotCountChangedCount;
-            anyChanged = true;
-        }
-        result.totalL1SpfConsideredLinks += afterSnapshot.lastL1SpfConsideredLinks;
-        result.totalL1SpfUsedLinks += afterSnapshot.lastL1SpfUsedLinks;
-        result.totalL1SpfSkippedNonType1 += afterSnapshot.lastL1SpfSkippedNonType1;
-        result.totalL1SpfSkippedUnresolvedLinkId +=
-            afterSnapshot.lastL1SpfSkippedUnresolvedLinkId;
-        result.totalL1SpfSkippedAreaMismatch += afterSnapshot.lastL1SpfSkippedAreaMismatch;
-        result.totalL1SpfSkippedOther += afterSnapshot.lastL1SpfSkippedOther;
-        result.beforeL1DistanceMetricSumTotal += beforeSnapshot.l1DistanceMetricSum;
-        result.afterL1DistanceMetricSumTotal += afterSnapshot.l1DistanceMetricSum;
-        result.beforeSpfCandidateEdgeMetricSumTotal += beforeSnapshot.spfCandidateEdgeMetricSum;
-        result.afterSpfCandidateEdgeMetricSumTotal += afterSnapshot.spfCandidateEdgeMetricSum;
-        if (afterSnapshot.updateRoutingCallCount > beforeSnapshot.updateRoutingCallCount)
-        {
-            ++result.updateRoutingCallCountIncreasedCount;
-        }
-        if (afterSnapshot.updateL1SpfCallCount > beforeSnapshot.updateL1SpfCallCount)
-        {
-            ++result.updateL1SpfCallCountIncreasedCount;
-        }
-        if (afterSnapshot.updateL2SpfCallCount > beforeSnapshot.updateL2SpfCallCount)
-        {
-            ++result.updateL2SpfCallCountIncreasedCount;
-        }
-        if (beforeSnapshot.exportedRouteHash != afterSnapshot.exportedRouteHash)
-        {
-            ++result.exportedRouteHashChangedCount;
-            anyChanged = true;
-        }
-        if (anyChanged && result.changedRouterIds.size() < 30)
-        {
-            result.changedRouterIds.push_back(nodeId);
-        }
-    }
-
-    std::sort(result.changedRouterIds.begin(), result.changedRouterIds.end());
-    return result;
-}
-#endif
 
 std::vector<std::vector<uint32_t>>
 BuildParticipatingIslInterfaces(
@@ -1203,87 +630,6 @@ BuildParticipatingIslInterfaces(
     }
 
     return participatingIfs;
-}
-
-OspfApp::MetricsAdjList
-BuildSatelliteMetricsFromRealTopology(const NodeContainer& satellites,
-                                      uint32_t islMetric,
-                                      uint32_t nonSatMetric)
-{
-    OspfApp::MetricsAdjList metrics(satellites.GetN());
-    std::unordered_set<uint32_t> satelliteNodeIds;
-    satelliteNodeIds.reserve(satellites.GetN());
-    for (uint32_t i = 0; i < satellites.GetN(); ++i)
-    {
-        Ptr<Node> sat = satellites.Get(i);
-        if (sat)
-        {
-            satelliteNodeIds.insert(sat->GetId());
-        }
-    }
-
-    for (uint32_t i = 0; i < satellites.GetN(); ++i)
-    {
-        Ptr<Node> sat = satellites.Get(i);
-        if (!sat)
-        {
-            continue;
-        }
-
-        const uint32_t satId = sat->GetId();
-        if (satId >= metrics.size())
-        {
-            NS_FATAL_ERROR("Satellite nodeId out of metrics range: nodeId="
-                           << satId << " metrics.size=" << metrics.size());
-        }
-
-        std::unordered_set<uint32_t> insertedNeighbors;
-        metrics[satId].push_back(std::make_pair(satId, nonSatMetric));
-        insertedNeighbors.insert(satId);
-
-        for (uint32_t d = 0; d < sat->GetNDevices(); ++d)
-        {
-            Ptr<NetDevice> localDev = sat->GetDevice(d);
-            if (!localDev || !localDev->IsPointToPoint())
-            {
-                continue;
-            }
-
-            Ptr<Channel> ch = localDev->GetChannel();
-            if (!ch)
-            {
-                continue;
-            }
-            for (uint32_t c = 0; c < ch->GetNDevices(); ++c)
-            {
-                Ptr<NetDevice> remoteDev = ch->GetDevice(c);
-                if (!remoteDev || remoteDev == localDev)
-                {
-                    continue;
-                }
-
-                Ptr<Node> remoteNode = remoteDev->GetNode();
-                if (!remoteNode)
-                {
-                    continue;
-                }
-
-                const uint32_t remoteId = remoteNode->GetId();
-                if (insertedNeighbors.find(remoteId) != insertedNeighbors.end())
-                {
-                    continue;
-                }
-
-                const bool isSatelliteNeighbor =
-                    satelliteNodeIds.find(remoteId) != satelliteNodeIds.end();
-                const uint32_t metric = isSatelliteNeighbor ? islMetric : nonSatMetric;
-                metrics[satId].push_back(std::make_pair(remoteId, metric));
-                insertedNeighbors.insert(remoteId);
-            }
-        }
-    }
-
-    return metrics;
 }
 
 double
@@ -2129,763 +1475,6 @@ ScheduleDirectedIslMetricSamplingAndPreview(
     });
 }
 
-#if NS3_ENABLE_OSPF_INTERNAL_ROUTE_PROBE
-OspfApp::MetricsAdjList
-BuildSatelliteMetricsFromStableRuntimeMetrics(
-    const NodeContainer& satellites,
-    const Graph& graph,
-    const OspfProbeHelper::NeighborMappingProbeResult& neighborProbe,
-    const OspfDynamicMetricParams& params,
-    const std::filesystem::path& dumpPath,
-    bool forceExtremeMetrics = false,
-    uint32_t extremeMetric = 1000,
-    bool forceAllIslExtremeMetrics = false,
-    uint32_t targetSrc = std::numeric_limits<uint32_t>::max(),
-    uint32_t targetDst = std::numeric_limits<uint32_t>::max())
-{
-    OspfApp::MetricsAdjList metrics(satellites.GetN());
-    const EffectiveDirectedIslSet effectiveDirectedIsls =
-        BuildEffectiveDirectedIslSet(satellites, graph);
-    const bool targetedProbeEnabled =
-        targetSrc != std::numeric_limits<uint32_t>::max() &&
-        targetDst != std::numeric_limits<uint32_t>::max();
-
-    uint32_t emittedMetricEdges = 0;
-    uint32_t missingRuntimeState = 0;
-    uint32_t forcedEdgeCount = 0;
-    std::vector<std::string> detailLines;
-
-    for (uint32_t i = 0; i < satellites.GetN(); ++i)
-    {
-        Ptr<Node> sat = satellites.Get(i);
-        if (!sat)
-        {
-            continue;
-        }
-
-        const uint32_t satId = sat->GetId();
-        if (satId >= metrics.size())
-        {
-            NS_FATAL_ERROR("Satellite nodeId out of metrics range: nodeId="
-                           << satId << " metrics.size=" << metrics.size());
-        }
-
-        std::unordered_set<uint32_t> insertedNeighbors;
-        metrics[satId].push_back(std::make_pair(satId, params.nonSatMetric));
-        insertedNeighbors.insert(satId);
-
-        auto ifMapIt = neighborProbe.satIfaceToNeighborSat.find(satId);
-        if (ifMapIt == neighborProbe.satIfaceToNeighborSat.end())
-        {
-            continue;
-        }
-
-        for (const auto& [ifIndex, neighborSatId] : ifMapIt->second)
-        {
-            DirectedIslKey key{satId, neighborSatId};
-            if (effectiveDirectedIsls.find(key) == effectiveDirectedIsls.end() ||
-                insertedNeighbors.find(neighborSatId) != insertedNeighbors.end())
-            {
-                continue;
-            }
-
-            auto stateIt = g_directedIslStates.find(key);
-            const bool hasRuntimeState = stateIt != g_directedIslStates.end();
-            uint32_t metric = params.maxMetric;
-            double usedBps = 0.0;
-            double remainingBps = params.defaultCapacityBps;
-            uint32_t initialMetric = 0;
-            uint32_t currentMetric = 0;
-            uint32_t stableMetric = metric;
-
-            if (hasRuntimeState)
-            {
-                const auto& state = stateIt->second;
-                metric = state.stableMetric;
-                usedBps = state.lastUsedBps;
-                remainingBps = state.lastRemainingBps;
-                initialMetric = state.initialMetric;
-                currentMetric = state.currentMetric;
-                stableMetric = state.stableMetric;
-            }
-            else
-            {
-                ++missingRuntimeState;
-            }
-
-            bool forceEdgeToExtreme = false;
-            std::string forcedBy = "none";
-            if (targetedProbeEnabled)
-            {
-                if (key.src == targetSrc && key.dst == targetDst)
-                {
-                    forceEdgeToExtreme = true;
-                    forcedBy = "targeted";
-                }
-            }
-            else if (forceAllIslExtremeMetrics)
-            {
-                forceEdgeToExtreme = true;
-                forcedBy = "all_isl";
-            }
-            else if (forceExtremeMetrics && hasRuntimeState && currentMetric != initialMetric)
-            {
-                forceEdgeToExtreme = true;
-                forcedBy = "changed_edge";
-            }
-            if (forceEdgeToExtreme)
-            {
-                metric = extremeMetric;
-                ++forcedEdgeCount;
-            }
-
-            metrics[satId].push_back(std::make_pair(neighborSatId, metric));
-            insertedNeighbors.insert(neighborSatId);
-            ++emittedMetricEdges;
-
-            std::ostringstream line;
-            line << std::fixed << std::setprecision(6)
-                 << "src=" << satId << " dst=" << neighborSatId
-                 << " ifIndex=" << ifIndex
-                 << " usedMbps=" << usedBps / 1e6
-                 << " remainingMbps=" << remainingBps / 1e6
-                 << " initialMetric=" << initialMetric
-                 << " currentMetric=" << currentMetric
-                 << " stableMetric=" << stableMetric
-                 << " injectedMetric=" << metric
-                 << " forcedToExtreme=" << (forceEdgeToExtreme ? "true" : "false")
-                 << " forcedBy=" << forcedBy;
-            detailLines.push_back(line.str());
-        }
-    }
-
-    try
-    {
-        const auto parent = dumpPath.parent_path();
-        if (!parent.empty())
-        {
-            std::filesystem::create_directories(parent);
-        }
-
-        std::ofstream dump(dumpPath, std::ios::out | std::ios::trunc);
-        if (!dump.is_open())
-        {
-            std::cerr << "[OspfStableMetricInjectionDump] failed to open dump file: "
-                      << dumpPath << std::endl;
-        }
-        else
-        {
-            dump << std::fixed << std::setprecision(6)
-                 << "[OspfStableMetricInjectionDump]\n"
-                 << "timeSeconds=" << Simulator::Now().GetSeconds() << "\n"
-                 << "expectedDirectedGraphEdges=" << effectiveDirectedIsls.size() << "\n"
-                 << "emittedMetricEdges=" << emittedMetricEdges << "\n"
-                 << "missingRuntimeState=" << missingRuntimeState << "\n"
-                 << "forceExtremeMetrics=" << (forceExtremeMetrics ? "true" : "false") << "\n"
-                 << "forceAllIslExtremeMetrics="
-                 << (forceAllIslExtremeMetrics ? "true" : "false") << "\n"
-                 << "targetedProbeEnabled=" << (targetedProbeEnabled ? "true" : "false") << "\n"
-                 << "targetSrc=" << targetSrc << "\n"
-                 << "targetDst=" << targetDst << "\n"
-                 << "extremeMetric=" << extremeMetric << "\n"
-                 << "forcedEdgeCount=" << forcedEdgeCount << "\n"
-                 << "----\n";
-            for (const auto& line : detailLines)
-            {
-                dump << line << "\n";
-            }
-            dump << "\n";
-        }
-    }
-    catch (const std::exception& e)
-    {
-        std::cerr << "[OspfStableMetricInjectionDump] failed to write " << dumpPath
-                  << ": " << e.what() << std::endl;
-    }
-
-    if (emittedMetricEdges != effectiveDirectedIsls.size())
-    {
-        std::cerr << "[OspfStableMetricInjectionDump] warning: emittedMetricEdges="
-                  << emittedMetricEdges
-                  << " expectedDirectedGraphEdges=" << effectiveDirectedIsls.size() << std::endl;
-    }
-
-    return metrics;
-}
-
-void
-RunOspfDynamicMetricRouteProbe(
-    ApplicationContainer ospfApps,
-    NodeContainer satellites,
-    const Graph& graph,
-    const OspfProbeHelper::NeighborMappingProbeResult& neighborProbe,
-    const OspfDynamicMetricParams& params,
-    const std::filesystem::path& outputPath,
-    double settleSeconds,
-    bool forceExtremeMetrics,
-    bool forceAllIslExtremeMetrics,
-    uint32_t targetSrc,
-    uint32_t targetDst,
-    uint32_t extremeMetric,
-    bool forceRebuildRoutes,
-    bool allowNeighborSnapshotFallback)
-{
-    try
-    {
-        const auto parent = outputPath.parent_path();
-        if (!parent.empty())
-        {
-            std::filesystem::create_directories(parent);
-        }
-    }
-    catch (const std::exception& e)
-    {
-        std::cerr << "[OspfDynamicMetricRouteProbe] failed to prepare output directory for "
-                  << outputPath << ": " << e.what() << std::endl;
-    }
-
-    const double probeStartTimeSeconds = Simulator::Now().GetSeconds();
-    std::unordered_map<uint32_t, uint64_t> before;
-    CaptureRouteSignatures(satellites, &before);
-    OspfDebugSnapshotMap beforeDebugSnapshots;
-    CaptureOspfDebugSnapshots(satellites, &beforeDebugSnapshots);
-    const std::filesystem::path routingDebugPath =
-        outputPath.parent_path() / "ospf_routing_debug_nodes.txt";
-    const std::filesystem::path routerLsaLinkDebugPath =
-        outputPath.parent_path() / "ospf_router_lsa_link_debug.txt";
-    const std::filesystem::path neighborDebugPath =
-        outputPath.parent_path() / "ospf_neighbor_debug_nodes.txt";
-    std::set<uint32_t> routingDebugNodeIds{0, 15, 250};
-    if (targetSrc != std::numeric_limits<uint32_t>::max())
-    {
-        routingDebugNodeIds.insert(targetSrc);
-    }
-    if (targetDst != std::numeric_limits<uint32_t>::max())
-    {
-        routingDebugNodeIds.insert(targetDst);
-    }
-    for (const auto& [key, state] : g_directedIslStates)
-    {
-        if (state.currentMetric != state.initialMetric)
-        {
-            routingDebugNodeIds.insert(key.src);
-            if (routingDebugNodeIds.size() >= 6)
-            {
-                break;
-            }
-        }
-    }
-    try
-    {
-        std::ofstream clearRoutingDebug(routingDebugPath, std::ios::out | std::ios::trunc);
-        (void)clearRoutingDebug;
-        std::ofstream clearRouterLsaLinkDebug(routerLsaLinkDebugPath,
-                                              std::ios::out | std::ios::trunc);
-        (void)clearRouterLsaLinkDebug;
-    }
-    catch (const std::exception& e)
-    {
-        std::cerr << "[OspfDynamicMetricRouteProbe] failed to clear debug output files: "
-                  << e.what() << std::endl;
-    }
-    for (uint32_t nodeId : routingDebugNodeIds)
-    {
-        if (nodeId >= satellites.GetN())
-        {
-            continue;
-        }
-        Ptr<OspfApp> app = FindOspfApp(satellites.Get(nodeId));
-        if (app)
-        {
-            app->DumpRoutingDebug(routingDebugPath, "before");
-            app->DumpRouterLsaLinkDebug(routerLsaLinkDebugPath.string(), "before", 100);
-            app->DumpNeighborDebug(neighborDebugPath.string(), "probe_before_metric_update");
-        }
-    }
-
-    OspfApp::MetricsAdjList metrics =
-        BuildSatelliteMetricsFromStableRuntimeMetrics(
-            satellites,
-            graph,
-            neighborProbe,
-            params,
-            outputPath.parent_path() / "ospf_stable_metric_injection_dump.txt",
-            forceExtremeMetrics,
-            extremeMetric,
-            forceAllIslExtremeMetrics,
-            targetSrc,
-            targetDst);
-
-    OspfApp::UpdateAllNodesMetrices(ospfApps, satellites, &metrics);
-    const bool metricUpdateCalled = true;
-    const bool triggerMethodFound = true;
-    const std::string triggerMethodName = "UpdateAllNodesMetricesOnly";
-    bool explicitRefreshMethodCalled = false;
-    const std::string explicitRefreshMethodName =
-        forceRebuildRoutes ? "ForceRebuildRoutesAfterMetricChange"
-                           : "RefreshRoutesAfterMetricChange";
-    for (uint32_t i = 0; i < satellites.GetN(); ++i)
-    {
-        Ptr<OspfApp> app = FindOspfApp(satellites.Get(i));
-        if (!app)
-        {
-            continue;
-        }
-        const bool refreshed =
-            forceRebuildRoutes
-                ? app->ForceRebuildRoutesAfterMetricChange(allowNeighborSnapshotFallback)
-                : app->RefreshRoutesAfterMetricChange(allowNeighborSnapshotFallback);
-        explicitRefreshMethodCalled = refreshed || explicitRefreshMethodCalled;
-    }
-    for (uint32_t nodeId : routingDebugNodeIds)
-    {
-        if (nodeId >= satellites.GetN())
-        {
-            continue;
-        }
-        Ptr<OspfApp> app = FindOspfApp(satellites.Get(nodeId));
-        if (app)
-        {
-            app->DumpNeighborDebug(neighborDebugPath.string(), "probe_after_refresh");
-        }
-    }
-
-    try
-    {
-        std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
-        if (!out.is_open())
-        {
-            std::cerr << "[OspfDynamicMetricRouteProbe] failed to open output file: "
-                      << outputPath << std::endl;
-        }
-        else
-        {
-            out << std::fixed << std::setprecision(6)
-                << "[OspfDynamicMetricRouteProbe]\n"
-                << "probeStartTimeSeconds=" << probeStartTimeSeconds << "\n"
-                << "settleSeconds=" << settleSeconds << "\n"
-                << "beforeRouterCount=" << before.size() << "\n"
-                << "metricUpdateCalled=" << (metricUpdateCalled ? "true" : "false") << "\n"
-                << "triggerMethodFound=" << (triggerMethodFound ? "true" : "false") << "\n"
-                << "triggerMethodName=" << triggerMethodName << "\n"
-                << "explicitRefreshMethodCalled="
-                << (explicitRefreshMethodCalled ? "true" : "false") << "\n"
-                << "explicitRefreshMethodName=" << explicitRefreshMethodName << "\n"
-                << "forceExtremeMetrics=" << (forceExtremeMetrics ? "true" : "false") << "\n"
-                << "forceAllIslExtremeMetrics="
-                << (forceAllIslExtremeMetrics ? "true" : "false") << "\n"
-                << "targetSrc=" << targetSrc << "\n"
-                << "targetDst=" << targetDst << "\n"
-                << "extremeMetric=" << extremeMetric << "\n"
-                << "forceRebuildRoutes=" << (forceRebuildRoutes ? "true" : "false") << "\n"
-                << "allowNeighborSnapshotFallback="
-                << (allowNeighborSnapshotFallback ? "true" : "false") << "\n"
-                << "----\n";
-        }
-    }
-    catch (const std::exception& e)
-    {
-        std::cerr << "[OspfDynamicMetricRouteProbe] failed to write start section to "
-                  << outputPath << ": " << e.what() << std::endl;
-    }
-
-    Simulator::Schedule(Seconds(settleSeconds), [=]() {
-        std::unordered_map<uint32_t, uint64_t> after;
-        CaptureRouteSignatures(satellites, &after);
-        OspfDebugSnapshotMap afterDebugSnapshots;
-        CaptureOspfDebugSnapshots(satellites, &afterDebugSnapshots);
-        const OspfRouteProbeResult result = CompareRouteSignatures(before, after);
-
-        std::string interpretation;
-        if (result.changedRouterCount > 0)
-        {
-            interpretation = "exported_routes_changed_after_dynamic_metric_update";
-        }
-        else if (!triggerMethodFound)
-        {
-            interpretation = "no_route_change_and_no_explicit_trigger_method_found";
-        }
-        else
-        {
-            interpretation = "no_route_change_even_after_metric_update_trigger";
-        }
-
-        try
-        {
-            std::ofstream out(outputPath, std::ios::out | std::ios::app);
-            if (!out.is_open())
-            {
-                std::cerr << "[OspfDynamicMetricRouteProbe] failed to append output file: "
-                          << outputPath << std::endl;
-                return;
-            }
-
-            out << std::fixed << std::setprecision(6)
-                << "[OspfDynamicMetricRouteProbeResult]\n"
-                << "probeCheckTimeSeconds=" << Simulator::Now().GetSeconds() << "\n"
-                << "afterRouterCount=" << result.afterRouterCount << "\n"
-                << "changedRouterCount=" << result.changedRouterCount << "\n"
-                << "missingAfterCount=" << result.missingAfterCount << "\n"
-                << "changedRouterIds=";
-            for (std::size_t i = 0; i < result.changedRouterIds.size(); ++i)
-            {
-                if (i != 0)
-                {
-                    out << ",";
-                }
-                out << result.changedRouterIds[i];
-            }
-            out << "\n"
-                << "interpretation=" << interpretation << "\n\n";
-        }
-        catch (const std::exception& e)
-        {
-            std::cerr << "[OspfDynamicMetricRouteProbe] failed to write result section to "
-                      << outputPath << ": " << e.what() << std::endl;
-        }
-    });
-
-    const std::filesystem::path internalOutputPath =
-        outputPath.parent_path() / "ospf_dynamic_metric_internal_probe.txt";
-    Simulator::Schedule(Seconds(settleSeconds), [=]() {
-        OspfDebugSnapshotMap afterDebugSnapshots;
-        CaptureOspfDebugSnapshots(satellites, &afterDebugSnapshots);
-        for (uint32_t nodeId : routingDebugNodeIds)
-        {
-            if (nodeId >= satellites.GetN())
-            {
-                continue;
-            }
-            Ptr<OspfApp> app = FindOspfApp(satellites.Get(nodeId));
-            if (app)
-            {
-                app->DumpRoutingDebug(routingDebugPath, "after");
-                app->DumpRouterLsaLinkDebug(routerLsaLinkDebugPath.string(), "after", 100);
-                app->DumpNeighborDebug(neighborDebugPath.string(), "probe_after_refresh");
-            }
-        }
-        std::unordered_map<uint32_t, uint64_t> afterRouteSignatures;
-        CaptureRouteSignatures(satellites, &afterRouteSignatures);
-
-        const OspfDebugSnapshotComparison debugResult =
-            CompareOspfDebugSnapshots(beforeDebugSnapshots, afterDebugSnapshots);
-        const OspfRouteProbeResult routeResult =
-            CompareRouteSignatures(before, afterRouteSignatures);
-
-        std::string interpretation;
-        if (debugResult.beforeFullNeighborCount > 0 && debugResult.afterFullNeighborCount == 0)
-        {
-            interpretation =
-                "ospf_neighbors_were_full_during_warmup_but_not_full_during_dynamic_probe";
-        }
-        else if (!allowNeighborSnapshotFallback &&
-                 debugResult.afterFullNeighborCount == 0 &&
-                 debugResult.totalL1SpfUsedLinks == 0)
-        {
-            interpretation = "local_router_lsa_empty_because_no_live_full_neighbors";
-        }
-        else if (allowNeighborSnapshotFallback &&
-                 debugResult.totalL1SpfUsedLinks > 0 &&
-                 debugResult.l1SpfHashChangedCount > 0)
-        {
-            interpretation = "neighbor_snapshot_fallback_restored_spf_input";
-        }
-        else if (debugResult.spfCandidateEdgeMetricHashChangedCount == 0)
-        {
-            interpretation = "dynamic_metric_not_reaching_spf_candidate_edge_metrics";
-        }
-        else if (debugResult.spfCandidateEdgeMetricHashChangedCount > 0 &&
-                 debugResult.l1DistanceMetricHashChangedCount == 0)
-        {
-            interpretation = "spf_input_metrics_changed_but_shortest_distances_unchanged";
-        }
-        else if (debugResult.l1DistanceMetricHashChangedCount > 0 &&
-                 debugResult.l1NextHopOnlyHashChangedCount == 0)
-        {
-            interpretation = "spf_distances_changed_but_next_hops_unchanged";
-        }
-        else if (debugResult.l1DistanceMetricHashChangedCount > 0 &&
-                 debugResult.routingHashChangedCount == 0)
-        {
-            interpretation = "spf_distance_changed_but_routing_cache_not_updated";
-        }
-        else if (debugResult.routingHashChangedCount > 0 &&
-                 debugResult.exportedRouteHashChangedCount == 0)
-        {
-            interpretation = "routing_cache_changed_but_exported_routes_not_updated";
-        }
-        else if (debugResult.exportedRouteHashChangedCount > 0)
-        {
-            interpretation = "exported_routes_changed_after_spf_metric_refresh";
-        }
-        else if (allowNeighborSnapshotFallback && debugResult.totalL1SpfUsedLinks == 0)
-        {
-            interpretation = "neighbor_snapshot_fallback_failed_to_restore_spf_input";
-        }
-        else if (debugResult.updateRoutingCallCountIncreasedCount == 0 ||
-                 debugResult.updateL1SpfCallCountIncreasedCount == 0 ||
-                 debugResult.updateL2SpfCallCountIncreasedCount == 0)
-        {
-            interpretation = "refresh_method_did_not_execute_expected_update_functions";
-        }
-        else if (debugResult.localMetricHashChangedCount > 0 &&
-            debugResult.localLsaHashChangedCount == 0)
-        {
-            interpretation = "metric_updated_but_router_lsa_not_recomputed";
-        }
-        else if (debugResult.localLsaHashChangedCount > 0 &&
-                 debugResult.lsdbHashChangedCount == 0)
-        {
-            interpretation = "router_lsa_changed_but_lsdb_not_refreshed";
-        }
-        else if (debugResult.lsdbHashChangedCount > 0 &&
-                 debugResult.totalL1SpfConsideredLinks == 0)
-        {
-            interpretation = "local_router_lsa_has_no_spf_candidate_links";
-        }
-        else if (debugResult.lsdbHashChangedCount > 0 &&
-                 debugResult.totalL1SpfSkippedNonType1 > 0 &&
-                 debugResult.totalL1SpfUsedLinks == 0)
-        {
-            interpretation = "router_lsa_links_not_type1_for_l1_spf";
-        }
-        else if (debugResult.lsdbHashChangedCount > 0 &&
-                 debugResult.totalL1SpfSkippedUnresolvedLinkId > 0 &&
-                 debugResult.totalL1SpfUsedLinks == 0)
-        {
-            interpretation = "router_lsa_link_id_not_resolvable_in_lsdb";
-        }
-        else if (debugResult.totalL1SpfUsedLinks > 0 &&
-                 debugResult.l1SpfHashChangedCount == 0 &&
-                 debugResult.l2SpfHashChangedCount == 0)
-        {
-            interpretation = "spf_used_edges_but_result_unchanged";
-        }
-        else if ((debugResult.l1SpfHashChangedCount > 0 ||
-                  debugResult.l2SpfHashChangedCount > 0) &&
-                 debugResult.routingHashChangedCount == 0)
-        {
-            interpretation = "spf_changed_but_routing_cache_not_rebuilt";
-        }
-        else if (debugResult.routingHashChangedCount > 0 &&
-                 debugResult.exportedRouteHashChangedCount == 0)
-        {
-            interpretation = "routing_cache_changed_but_export_cache_not_updated";
-        }
-        else if (debugResult.routingHashChangedCount > 0 &&
-                 debugResult.exportedRouteHashChangedCount > 0)
-        {
-            interpretation = "exported_routes_changed_after_route_rebuild";
-        }
-        else if (debugResult.lsdbHashChangedCount > 0 &&
-                 debugResult.exportedRouteHashChangedCount == 0)
-        {
-            interpretation = "lsdb_changed_but_exported_routes_not_recomputed";
-        }
-        else if (debugResult.exportedRouteHashChangedCount > 0)
-        {
-            interpretation = "exported_routes_changed_after_explicit_refresh";
-        }
-        else
-        {
-            interpretation = "metric_update_did_not_reach_ospf_internal_state";
-        }
-
-        try
-        {
-            std::ofstream out(internalOutputPath, std::ios::out | std::ios::trunc);
-            if (!out.is_open())
-            {
-                std::cerr << "[OspfDynamicMetricInternalProbe] failed to open output file: "
-                          << internalOutputPath << std::endl;
-                return;
-            }
-
-            out << std::fixed << std::setprecision(6)
-                << "[OspfDynamicMetricInternalProbe]\n"
-                << "probeStartTimeSeconds=" << probeStartTimeSeconds << "\n"
-                << "probeCheckTimeSeconds=" << Simulator::Now().GetSeconds() << "\n"
-                << "settleSeconds=" << settleSeconds << "\n"
-                << "metricUpdateCalled=" << (metricUpdateCalled ? "true" : "false") << "\n"
-                << "explicitRefreshMethodCalled="
-                << (explicitRefreshMethodCalled ? "true" : "false") << "\n"
-                << "explicitRefreshMethodName=" << explicitRefreshMethodName << "\n"
-                << "forceExtremeMetrics=" << (forceExtremeMetrics ? "true" : "false") << "\n"
-                << "forceAllIslExtremeMetrics="
-                << (forceAllIslExtremeMetrics ? "true" : "false") << "\n"
-                << "targetSrc=" << targetSrc << "\n"
-                << "targetDst=" << targetDst << "\n"
-                << "extremeMetric=" << extremeMetric << "\n"
-                << "forceRebuildRoutes=" << (forceRebuildRoutes ? "true" : "false") << "\n"
-                << "allowNeighborSnapshotFallback="
-                << (allowNeighborSnapshotFallback ? "true" : "false") << "\n"
-                << "beforeRouterCount=" << beforeDebugSnapshots.size() << "\n"
-                << "----\n"
-                << "[BeforeDebugSummary]\n"
-                << "routerCount=" << beforeDebugSnapshots.size() << "\n"
-                << "changedLocalMetricHashCount=not_applicable\n"
-                << "----\n"
-                << "[AfterDebugSummary]\n"
-                << "routerCount=" << afterDebugSnapshots.size() << "\n"
-                << "localMetricHashChangedCount=" << debugResult.localMetricHashChangedCount
-                << "\n"
-                << "localLsaHashChangedCount=" << debugResult.localLsaHashChangedCount << "\n"
-                << "lsdbHashChangedCount=" << debugResult.lsdbHashChangedCount << "\n"
-                << "l1SpfHashChangedCount=" << debugResult.l1SpfHashChangedCount << "\n"
-                << "l1DistanceHashChangedCount=" << debugResult.l1DistanceHashChangedCount
-                << "\n"
-                << "l1NextHopOnlyHashChangedCount="
-                << debugResult.l1NextHopOnlyHashChangedCount << "\n"
-                << "l1DistanceMetricHashChangedCount="
-                << debugResult.l1DistanceMetricHashChangedCount << "\n"
-                << "l1DistanceMetricSumChangedCount="
-                << debugResult.l1DistanceMetricSumChangedCount << "\n"
-                << "l2SpfHashChangedCount=" << debugResult.l2SpfHashChangedCount << "\n"
-                << "routingHashChangedCount=" << debugResult.routingHashChangedCount << "\n"
-                << "routingMetricSumChangedCount=" << debugResult.routingMetricSumChangedCount
-                << "\n"
-                << "routerLsaType1LinkHashChangedCount="
-                << debugResult.routerLsaType1LinkHashChangedCount << "\n"
-                << "routerLsaType1MetricHashChangedCount="
-                << debugResult.routerLsaType1MetricHashChangedCount << "\n"
-                << "spfCandidateEdgeHashChangedCount="
-                << debugResult.spfCandidateEdgeHashChangedCount << "\n"
-                << "spfCandidateEdgeMetricHashChangedCount="
-                << debugResult.spfCandidateEdgeMetricHashChangedCount << "\n"
-                << "spfCandidateEdgeMetricSumChangedCount="
-                << debugResult.spfCandidateEdgeMetricSumChangedCount << "\n"
-                << "routerLsaType1ResolvableLinkCountChangedCount="
-                << debugResult.routerLsaType1ResolvableLinkCountChangedCount << "\n"
-                << "beforeNeighborCount=" << debugResult.beforeNeighborCount << "\n"
-                << "beforeFullNeighborCount=" << debugResult.beforeFullNeighborCount << "\n"
-                << "afterNeighborCount=" << debugResult.afterNeighborCount << "\n"
-                << "afterFullNeighborCount=" << debugResult.afterFullNeighborCount << "\n"
-                << "routerLinksFromLiveNeighborsCountChangedCount="
-                << debugResult.routerLinksFromLiveNeighborsCountChangedCount << "\n"
-                << "routerLinksFromSnapshotCountChangedCount="
-                << debugResult.routerLinksFromSnapshotCountChangedCount << "\n"
-                << "interfacesUsingSnapshotFallbackCount="
-                << debugResult.interfacesUsingSnapshotFallbackCount << "\n"
-                << "usedSnapshotRouterLinksCount=" << debugResult.usedSnapshotRouterLinksCount
-                << "\n"
-                << "usedLiveRouterLinksCount=" << debugResult.usedLiveRouterLinksCount << "\n"
-                << "totalL1SpfConsideredLinks=" << debugResult.totalL1SpfConsideredLinks
-                << "\n"
-                << "totalL1SpfUsedLinks=" << debugResult.totalL1SpfUsedLinks << "\n"
-                << "totalL1SpfSkippedNonType1=" << debugResult.totalL1SpfSkippedNonType1
-                << "\n"
-                << "totalL1SpfSkippedUnresolvedLinkId="
-                << debugResult.totalL1SpfSkippedUnresolvedLinkId << "\n"
-                << "totalL1SpfSkippedAreaMismatch="
-                << debugResult.totalL1SpfSkippedAreaMismatch << "\n"
-                << "totalL1SpfSkippedOther=" << debugResult.totalL1SpfSkippedOther << "\n"
-                << "beforeL1DistanceMetricSumTotal="
-                << debugResult.beforeL1DistanceMetricSumTotal << "\n"
-                << "afterL1DistanceMetricSumTotal="
-                << debugResult.afterL1DistanceMetricSumTotal << "\n"
-                << "beforeSpfCandidateEdgeMetricSumTotal="
-                << debugResult.beforeSpfCandidateEdgeMetricSumTotal << "\n"
-                << "afterSpfCandidateEdgeMetricSumTotal="
-                << debugResult.afterSpfCandidateEdgeMetricSumTotal << "\n"
-                << "updateRoutingCallCountIncreasedCount="
-                << debugResult.updateRoutingCallCountIncreasedCount << "\n"
-                << "updateL1SpfCallCountIncreasedCount="
-                << debugResult.updateL1SpfCallCountIncreasedCount << "\n"
-                << "updateL2SpfCallCountIncreasedCount="
-                << debugResult.updateL2SpfCallCountIncreasedCount << "\n"
-                << "exportedRouteHashChangedCount="
-                << debugResult.exportedRouteHashChangedCount << "\n"
-                << "exportedRouteSignatureChangedCount=" << routeResult.changedRouterCount
-                << "\n"
-                << "changedRouterCount=" << routeResult.changedRouterCount << "\n"
-                << "missingAfterCount=" << debugResult.missingAfterCount << "\n"
-                << "----\n"
-                << "[ChangedRoutersSample]\n";
-
-            for (uint32_t nodeId : debugResult.changedRouterIds)
-            {
-                const auto beforeIt = beforeDebugSnapshots.find(nodeId);
-                const auto afterIt = afterDebugSnapshots.find(nodeId);
-                if (beforeIt == beforeDebugSnapshots.end() || afterIt == afterDebugSnapshots.end())
-                {
-                    continue;
-                }
-                const auto& beforeSnapshot = beforeIt->second;
-                const auto& afterSnapshot = afterIt->second;
-                out << "nodeId=" << nodeId
-                    << " localMetricHashBefore=" << beforeSnapshot.localMetricHash
-                    << " localMetricHashAfter=" << afterSnapshot.localMetricHash
-                    << " localLsaHashBefore=" << beforeSnapshot.localLsaHash
-                    << " localLsaHashAfter=" << afterSnapshot.localLsaHash
-                    << " lsdbHashBefore=" << beforeSnapshot.lsdbHash
-                    << " lsdbHashAfter=" << afterSnapshot.lsdbHash
-                    << " l1SpfHashBefore=" << beforeSnapshot.l1SpfHash
-                    << " l1SpfHashAfter=" << afterSnapshot.l1SpfHash
-                    << " l1DistanceHashBefore=" << beforeSnapshot.l1DistanceHash
-                    << " l1DistanceHashAfter=" << afterSnapshot.l1DistanceHash
-                    << " l1NextHopOnlyHashBefore=" << beforeSnapshot.l1NextHopOnlyHash
-                    << " l1NextHopOnlyHashAfter=" << afterSnapshot.l1NextHopOnlyHash
-                    << " l1DistanceMetricHashBefore=" << beforeSnapshot.l1DistanceMetricHash
-                    << " l1DistanceMetricHashAfter=" << afterSnapshot.l1DistanceMetricHash
-                    << " l1DistanceMetricSumBefore=" << beforeSnapshot.l1DistanceMetricSum
-                    << " l1DistanceMetricSumAfter=" << afterSnapshot.l1DistanceMetricSum
-                    << " l2SpfHashBefore=" << beforeSnapshot.l2SpfHash
-                    << " l2SpfHashAfter=" << afterSnapshot.l2SpfHash
-                    << " routerLsaType1LinkHashBefore="
-                    << beforeSnapshot.routerLsaType1LinkHash
-                    << " routerLsaType1LinkHashAfter="
-                    << afterSnapshot.routerLsaType1LinkHash
-                    << " routerLsaType1MetricHashBefore="
-                    << beforeSnapshot.routerLsaType1MetricHash
-                    << " routerLsaType1MetricHashAfter="
-                    << afterSnapshot.routerLsaType1MetricHash
-                    << " spfCandidateEdgeHashBefore=" << beforeSnapshot.spfCandidateEdgeHash
-                    << " spfCandidateEdgeHashAfter=" << afterSnapshot.spfCandidateEdgeHash
-                    << " spfCandidateEdgeMetricHashBefore="
-                    << beforeSnapshot.spfCandidateEdgeMetricHash
-                    << " spfCandidateEdgeMetricHashAfter="
-                    << afterSnapshot.spfCandidateEdgeMetricHash
-                    << " spfCandidateEdgeMetricSumBefore="
-                    << beforeSnapshot.spfCandidateEdgeMetricSum
-                    << " spfCandidateEdgeMetricSumAfter="
-                    << afterSnapshot.spfCandidateEdgeMetricSum
-                    << " routerLsaType1ResolvableBefore="
-                    << beforeSnapshot.routerLsaType1ResolvableLinkCount
-                    << " routerLsaType1ResolvableAfter="
-                    << afterSnapshot.routerLsaType1ResolvableLinkCount
-                    << " lastL1SpfConsideredLinksAfter="
-                    << afterSnapshot.lastL1SpfConsideredLinks
-                    << " lastL1SpfUsedLinksAfter=" << afterSnapshot.lastL1SpfUsedLinks
-                    << " lastL1SpfSkippedNonType1After="
-                    << afterSnapshot.lastL1SpfSkippedNonType1
-                    << " lastL1SpfSkippedUnresolvedLinkIdAfter="
-                    << afterSnapshot.lastL1SpfSkippedUnresolvedLinkId
-                    << " routingHashBefore=" << beforeSnapshot.routingHash
-                    << " routingHashAfter=" << afterSnapshot.routingHash
-                    << " routingMetricSumBefore=" << beforeSnapshot.routingMetricSum
-                    << " routingMetricSumAfter=" << afterSnapshot.routingMetricSum
-                    << " updateRoutingCallCountBefore=" << beforeSnapshot.updateRoutingCallCount
-                    << " updateRoutingCallCountAfter=" << afterSnapshot.updateRoutingCallCount
-                    << " updateL1SpfCallCountBefore=" << beforeSnapshot.updateL1SpfCallCount
-                    << " updateL1SpfCallCountAfter=" << afterSnapshot.updateL1SpfCallCount
-                    << " updateL2SpfCallCountBefore=" << beforeSnapshot.updateL2SpfCallCount
-                    << " updateL2SpfCallCountAfter=" << afterSnapshot.updateL2SpfCallCount
-                    << " exportedRouteHashBefore=" << beforeSnapshot.exportedRouteHash
-                    << " exportedRouteHashAfter=" << afterSnapshot.exportedRouteHash << "\n";
-            }
-
-            out << "----\n"
-                << "[Interpretation]\n"
-                << "interpretation=" << interpretation << "\n";
-        }
-        catch (const std::exception& e)
-        {
-            std::cerr << "[OspfDynamicMetricInternalProbe] failed to write output file "
-                      << internalOutputPath << ": " << e.what() << std::endl;
-        }
-    });
-}
-#endif
 
 void
 DumpSat0FlowTableSnapshot(const NodeContainer& satellites,
@@ -3431,7 +2020,7 @@ DumpSatelliteFlowTablesWithIndex(const NodeContainer& satellites,
                 const uint32_t entryCount = CountFlowtableEntriesInText(flowtableText);
                 totalEntryCount += entryCount;
                 ofs << "entryCount: " << entryCount << "\n";
-                if (TrimLocal(flowtableText).empty())
+                if (flowtableText.find_first_not_of(" \t\r\n") == std::string::npos)
                 {
                     ofs << "Flowtable empty\n";
                 }
@@ -4314,7 +2903,7 @@ void UpdateStatistics(StatisticsCollector& collector, BusinessManagerHelper& bm)
 void UpdateStatistics_NoneZero(StatisticsCollector& collector,
                                BusinessManagerHelper& bm,
                                std::vector<uint32_t>& droppacketcount);
-
+                              
 void printtime();
 
 void
@@ -4702,78 +3291,11 @@ RunLiveOspfMetricUpdateProbe(const NodeContainer& satellites,
 static double g_printTimeIntervalSeconds = 30.0;
 // ISL 负载均衡评估：按固定时间窗统计每条星间链路的发送字节数。
 static double g_islLoadBalanceSamplingIntervalSeconds = 1.0;
-static double g_islLoadBalanceThreshold = 0.8;
 // 网络性能恢复比率评估：当前 single_DGM300 里先保留参数入口，
 // 后续接入“故障前/故障后”两次容量结果时直接复用。
-static double g_faultProbability = 0.0;
-static double g_recoveryDelaySeconds = 60.0;
-static double g_recoveryWindowSeconds = 10.0;
-static double g_recoveryBoundaryThreshold = -1.0;
 // 结构韧性评估：对应文档中的 alpha / beta / gamma 组合参数。
-static double g_structAlpha = 1.0;
-static double g_structBeta = 1.0;
-static double g_structGamma = 0.0;
-static uint32_t g_structTopK = 10;
 // 单域网络效费比中每星馈电波束数，当前配置文件未单独给出，先保留为可调参数。
-static uint32_t g_singleFeederBeamCount = 1;
-uint32_t BusinessCount = 0;
-std::vector<uint32_t> p2p_drop_count;
 static bool firstFlowTableWrite = true; // 用于标记是否是第一次写入流表文件
-static bool firstSatPosWrite = true; // 用于标记是否第一次写入卫星位置
-
-void
-DumpSatelliteConnectionsToFile(const Graph& graph,
-                               const NodeContainer& satellites,
-                               const std::string& outputPath)
-{
-    std::filesystem::create_directories(std::filesystem::path(outputPath).parent_path());
-    std::ofstream out(outputPath, std::ios::trunc);
-    if (!out.is_open())
-    {
-        std::cerr << "无法写入卫星连接关系文件: " << outputPath << std::endl;
-        return;
-    }
-
-    std::unordered_set<uint32_t> satIds;
-    for (uint32_t i = 0; i < satellites.GetN(); ++i)
-    {
-        satIds.insert(satellites.Get(i)->GetId());
-    }
-
-    std::set<std::pair<uint32_t, uint32_t>> uniqueLinks;
-    uint64_t linkCount = 0;
-
-    out << "# DGM 卫星连接关系（去重后无向边）" << std::endl;
-    out << "# 格式: satA satB distance_m" << std::endl;
-
-    for (uint32_t i = 0; i < satellites.GetN(); ++i)
-    {
-        uint32_t satId = satellites.Get(i)->GetId();
-        const auto& neighbors = graph.getNeighbors(static_cast<int>(satId));
-        for (const auto& neighbor : neighbors)
-        {
-            uint32_t neighborId = static_cast<uint32_t>(neighbor.first);
-            if (satIds.find(neighborId) == satIds.end())
-            {
-                continue;
-            }
-            uint32_t a = std::min(satId, neighborId);
-            uint32_t b = std::max(satId, neighborId);
-            auto key = std::make_pair(a, b);
-            if (a == b || uniqueLinks.find(key) != uniqueLinks.end())
-            {
-                continue;
-            }
-            uniqueLinks.insert(key);
-            out << a << " " << b << " " << neighbor.second << std::endl;
-            ++linkCount;
-        }
-    }
-
-    out << "# total_links " << linkCount << std::endl;
-    out.close();
-    std::cout << "卫星连接关系已写入: " << outputPath << "，链路数: " << linkCount << std::endl;
-}
 
 void
 DumpFullGraphToFile(const Graph& graph, const std::string& outputPath)
@@ -4803,39 +3325,6 @@ DumpFullGraphToFile(const Graph& graph, const std::string& outputPath)
 }
 
 // 每5秒打印0号卫星位置
-void PrintSat0Position(NodeContainer& satellites)
-{
-    try
-    {
-        std::filesystem::create_directories("Statistics_874/output");
-        std::string algoForFile = (algo_type == "LBBD") ? std::string("FlowTrace") : algo_type;
-        std::string posFile = "Statistics_874/output/sat0_position_" + algoForFile + "_" + std::to_string(numBusinesses) + ".txt";
-
-        if (satellites.GetN() > 0)
-        {
-            Ptr<Node> sat0 = satellites.Get(0);
-            Ptr<MobilityModel> mob = sat0->GetObject<MobilityModel>();
-            if (mob)
-            {
-                Vector p = mob->GetPosition();
-                std::ios_base::openmode mode = firstSatPosWrite ? std::ios::trunc : std::ios::app;
-                std::ofstream ofs(posFile, mode);
-                if (ofs.is_open())
-                {
-                    ofs << "time " << Simulator::Now().GetSeconds() << "s: "
-                        << "x=" << p.x << ", y=" << p.y << ", z=" << p.z << "\n";
-                    ofs.close();
-                    firstSatPosWrite = false;
-                }
-            }
-        }
-    }
-    catch (const std::exception&)
-    {
-    }
-    Simulator::Schedule(Seconds(5.0), &PrintSat0Position, satellites);
-}
-
 void
 ScheduleOspfNeighborSnapshotLog(const NodeContainer& satellites, double atSeconds, bool logRouterLsaLinkCount)
 {
@@ -4890,10 +3379,6 @@ ScheduleOspfNeighborSnapshotLog(const NodeContainer& satellites, double atSecond
     });
 }
 
-// void MacTxDropCallback(Ptr<const Packet> packet)
-// {
-//     p2p_drop_count.push_back(packet->GetUid());
-// }
 int
 main(int argc, char* argv[])
 {
@@ -4910,20 +3395,9 @@ main(int argc, char* argv[])
     double ospfMetricChangeHysteresisRatio = 0.10;
     uint32_t ospfMetricChangeHysteresisAbsolute = 2;
     bool keepOspfAliveDuringBusiness = false;
-    bool enableMrRsvp = false;
     double mrRsvpStartTime = 31.0;
     double mrRsvpStopTime = -1.0;
-    double mrRsvpBandwidth = 200.0;
-    uint32_t mrRsvpBaseSessionId = 1000;
-    uint32_t mrRsvpGroupId = 1;
     uint32_t mrRsvpPathCount = 2;
-    int mrRsvpSrcNode = -1;
-    int mrRsvpDstNode = -1;
-    uint16_t mrRsvpDataPort = 11001;
-    uint16_t mrRsvpControlPort = 10000;
-    bool mrRsvpEnableDataFlow = false;
-    bool mrRsvpInstallApps = true;
-    bool mrRsvpStrictAppInstall = false;
     double highPriorityRsvpBandwidthKbps = 500.0;
     double highPriorityRsvpReceiverDrainSeconds = 5.0; // 高优先级MR-RSVP接收端额外保留时间，用于排空在途副本和设备层队列
     uint32_t highPriorityRsvpSessionBase = 100000;
@@ -4952,34 +3426,13 @@ main(int argc, char* argv[])
     cmd.AddValue("keepOspfAliveDuringBusiness",
                  "Keep OSPF apps running during the whole business stage",
                  keepOspfAliveDuringBusiness);
-    cmd.AddValue("enableMrRsvp", "Enable MR-RSVP integration block", enableMrRsvp);
     cmd.AddValue("mrRsvpStartTime",
                  "MR-RSVP install/start time; must be later than OSPF warmup",
                  mrRsvpStartTime);
     cmd.AddValue("mrRsvpStopTime",
                  "MR-RSVP stop time; negative means business end",
                  mrRsvpStopTime);
-    cmd.AddValue("mrRsvpBandwidth",
-                 "Requested MR-RSVP bandwidth in Kbps",
-                 mrRsvpBandwidth);
-    cmd.AddValue("mrRsvpBaseSessionId",
-                 "Base MR-RSVP session id",
-                 mrRsvpBaseSessionId);
-    cmd.AddValue("mrRsvpGroupId", "MR-RSVP group id", mrRsvpGroupId);
     cmd.AddValue("mrRsvpPathCount", "Requested MR-RSVP path count", mrRsvpPathCount);
-    cmd.AddValue("mrRsvpSrcNode", "Preferred MR-RSVP source satellite node id", mrRsvpSrcNode);
-    cmd.AddValue("mrRsvpDstNode", "Preferred MR-RSVP destination satellite node id", mrRsvpDstNode);
-    cmd.AddValue("mrRsvpDataPort", "MR-RSVP receiver data port", mrRsvpDataPort);
-    cmd.AddValue("mrRsvpControlPort", "MR-RSVP control port", mrRsvpControlPort);
-    cmd.AddValue("mrRsvpEnableDataFlow",
-                 "Enable MR-RSVP tagged UDP data flow in addition to signaling",
-                 mrRsvpEnableDataFlow);
-    cmd.AddValue("mrRsvpInstallApps",
-                 "Install RsvpApp/RsvpSessionQueueDisc/RsvpMrUdpReceiver; false means BuildMrPaths-only",
-                 mrRsvpInstallApps);
-    cmd.AddValue("mrRsvpStrictAppInstall",
-                 "If true, app install failure is fatal; if false, fallback to BuildMrPaths-only",
-                 mrRsvpStrictAppInstall);
     cmd.AddValue("highPriorityRsvpBandwidthKbps",
                  "High priority MR-RSVP reserved bandwidth in Kbps, default 5000 Kbps",
                  highPriorityRsvpBandwidthKbps);
@@ -5034,9 +3487,6 @@ main(int argc, char* argv[])
     cmd.Parse(argc, argv);
 
     // 新业务模型：高优先级业务全部走 MR-RSVP，普通业务走 MyUdpClient/MyUdpServer。
-    enableMrRsvp = true;
-    mrRsvpEnableDataFlow = true;
-    mrRsvpInstallApps = true;
     keepOspfAliveDuringBusiness = true;
 
     if (mrRsvpPathCount == 0)
@@ -5116,7 +3566,6 @@ main(int argc, char* argv[])
 
     std::cout << "开始创建仿真节点..." << std::endl;
     // 若外部配置为 FlowTrace，则内部逻辑视为 LBBD（仅影响算法交互，不影响文件命名）
-    algo_type_internal = (algo_type == "FlowTrace") ? std::string("LBBD") : algo_type;
 
 
     //***********************  3. 创建仿真节点  ***********************
@@ -5153,7 +3602,6 @@ main(int argc, char* argv[])
 
     //***********************  3. end  ***********************
 
-    // DGM星座初始化完成（实际调度时会在UpdateState中按GenerateGraphDGM建图）
     std::cout << "DGM星座初始化完成，包含 " << satellites_DGM.GetN() << " 颗卫星" << std::endl;
 
 
@@ -5252,7 +3700,6 @@ main(int argc, char* argv[])
     {
         mrRsvpStopTime = businessStartOffsetSeconds + std::max(1.0, simulate_end);
     }
-
 
 
     /******* 创建业务 *******/
@@ -5433,9 +3880,6 @@ main(int argc, char* argv[])
 
     noccMgr.SetAllBusinesses(businessesExt);
     numBusinesses = businessesExt.size();
-    BusinessCount = businessesExt.size();
-    inputdata.Businesses = ConvertBusinessExtToSimple(businessesExt);
-    inputdata.CurrentTime = static_cast<int>(Simulator::Now().GetSeconds());
 
     std::map<uint32_t, uint32_t> dropbusiness_map;
     for (const auto& business : businessesExt)
@@ -6002,34 +4446,6 @@ UpdateState(NoccManagerHelper* noccMgr,
 
     noccMgr->SendToPythonLBBD(lbbdInputData);
 
-    // if (algo_type == "LBBD")
-    // {
-    //     // 使用LBBD算法
-    //     std::cout << "UpdateState: 使用算法，发送数据到Python服务器" << std::endl;
-
-    //     // 获取当前时间（秒）
-    //     int currentTime = static_cast<int>(Simulator::Now().GetSeconds());
-
-    //     // 获取所有业务信息
-    //     const auto& allBusinessesExt = noccMgr->GetAllBusinessesExt();
-    //     std::vector<BusinessExt> businessesExt;
-    //     for (const auto& [id, business] : allBusinessesExt)
-    //     {
-    //         businessesExt.push_back(business);
-    //     }
-
-    //     // 转换为LBBD格式
-    //     AlgorithmInputDataLBBD lbbdInputData =
-    //         ConvertToLBBDInputData(inputdata.Graph, businessesExt, currentTime, algo_type);
-
-    //     noccMgr->SendToPythonLBBD(lbbdInputData);
-    // }
-    // else
-    // {
-    //     // 使用WL算法（默认）
-    //     std::cout << "UpdateState: 使用WL算法，发送数据到Python服务器" << std::endl;
-    //     noccMgr->SendToPython(inputdata);
-    // }
 
     // 阻塞等待Python服务器返回数据
     std::cout << "UpdateState: 开始等待Python服务器响应..." << std::endl;
