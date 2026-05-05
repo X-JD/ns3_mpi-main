@@ -41,6 +41,7 @@
 #include <filesystem>
 #include <string>
 #include <limits>
+#include <cmath>
 #include <algorithm>
 
 
@@ -111,6 +112,10 @@ MyUdpServer::MyUdpServer()
    m_delaySumMs = 0.0;
    m_delayMinMs = std::numeric_limits<double>::max();
    m_delayMaxMs = 0.0;
+   m_jitterSampleCount = 0;
+   m_jitterSumMs = 0.0;
+   m_hasPreviousDelaySample = false;
+   m_previousDelayMs = 0.0;
 }
 
 MyUdpServer::~MyUdpServer()
@@ -187,6 +192,44 @@ MyUdpServer::GetMaxDelayMs() const
    return m_delaySampleCount == 0 ? 0.0 : m_delayMaxMs;
 }
 
+double
+MyUdpServer::GetP95DelayMs() const
+{
+   if (m_delaySamplesMs.empty())
+   {
+      return 0.0;
+   }
+   std::vector<double> samples = m_delaySamplesMs;
+   std::sort(samples.begin(), samples.end());
+   const std::size_t index = static_cast<std::size_t>(
+      std::ceil(0.95 * static_cast<double>(samples.size()))) - 1;
+   return samples[std::min(index, samples.size() - 1)];
+}
+
+uint64_t
+MyUdpServer::GetJitterSampleCount() const
+{
+   return m_jitterSampleCount;
+}
+
+double
+MyUdpServer::GetJitterSumMs() const
+{
+   return m_jitterSumMs;
+}
+
+double
+MyUdpServer::GetJitterMs() const
+{
+   return m_jitterSampleCount == 0 ? 0.0 : m_jitterSumMs / static_cast<double>(m_jitterSampleCount);
+}
+
+std::vector<double>
+MyUdpServer::GetDelaySamplesMs() const
+{
+   return m_delaySamplesMs;
+}
+
 uint64_t
 MyUdpServer::GetDelaySampleCountByFlowId(uint32_t flowId) const
 {
@@ -218,6 +261,53 @@ MyUdpServer::GetMaxDelayMsByFlowId(uint32_t flowId) const
 {
    auto it = m_delayMaxMsByFlowId.find(flowId);
    return it == m_delayMaxMsByFlowId.end() ? 0.0 : it->second;
+}
+
+double
+MyUdpServer::GetP95DelayMsByFlowId(uint32_t flowId) const
+{
+   auto it = m_delaySamplesMsByFlowId.find(flowId);
+   if (it == m_delaySamplesMsByFlowId.end() || it->second.empty())
+   {
+      return 0.0;
+   }
+   std::vector<double> samples = it->second;
+   std::sort(samples.begin(), samples.end());
+   const std::size_t index = static_cast<std::size_t>(
+      std::ceil(0.95 * static_cast<double>(samples.size()))) - 1;
+   return samples[std::min(index, samples.size() - 1)];
+}
+
+uint64_t
+MyUdpServer::GetJitterSampleCountByFlowId(uint32_t flowId) const
+{
+   auto it = m_jitterSampleCountByFlowId.find(flowId);
+   return it == m_jitterSampleCountByFlowId.end() ? 0 : it->second;
+}
+
+double
+MyUdpServer::GetJitterSumMsByFlowId(uint32_t flowId) const
+{
+   auto it = m_jitterSumMsByFlowId.find(flowId);
+   return it == m_jitterSumMsByFlowId.end() ? 0.0 : it->second;
+}
+
+double
+MyUdpServer::GetJitterMsByFlowId(uint32_t flowId) const
+{
+   const uint64_t samples = GetJitterSampleCountByFlowId(flowId);
+   return samples == 0 ? 0.0 : GetJitterSumMsByFlowId(flowId) / static_cast<double>(samples);
+}
+
+std::vector<double>
+MyUdpServer::GetDelaySamplesMsByFlowId(uint32_t flowId) const
+{
+   auto it = m_delaySamplesMsByFlowId.find(flowId);
+   if (it == m_delaySamplesMsByFlowId.end())
+   {
+      return {};
+   }
+   return it->second;
 }
 
 uint64_t
@@ -342,6 +432,14 @@ MyUdpServer::HandleRead(Ptr<Socket> socket)
            m_delaySumMs += delayMs;
            m_delayMinMs = std::min(m_delayMinMs, delayMs);
            m_delayMaxMs = std::max(m_delayMaxMs, delayMs);
+           m_delaySamplesMs.push_back(delayMs);
+           if (m_hasPreviousDelaySample)
+           {
+               m_jitterSumMs += std::abs(delayMs - m_previousDelayMs);
+               ++m_jitterSampleCount;
+           }
+           m_previousDelayMs = delayMs;
+           m_hasPreviousDelaySample = true;
            FlowIdTag flowIdTag;
            uint32_t flowId = 0;
            if (packet->PeekPacketTag(flowIdTag))
@@ -370,6 +468,14 @@ MyUdpServer::HandleRead(Ptr<Socket> socket)
            }
            ++flowDelayCount;
            flowDelaySum += delayMs;
+           m_delaySamplesMsByFlowId[flowId].push_back(delayMs);
+           auto previousDelayIt = m_previousDelayMsByFlowId.find(flowId);
+           if (previousDelayIt != m_previousDelayMsByFlowId.end())
+           {
+               m_jitterSumMsByFlowId[flowId] += std::abs(delayMs - previousDelayIt->second);
+               ++m_jitterSampleCountByFlowId[flowId];
+           }
+           m_previousDelayMsByFlowId[flowId] = delayMs;
            
            // 按 flowID 统计收包情况
            auto receivedIt = m_receivedByFlowId.find(flowId);

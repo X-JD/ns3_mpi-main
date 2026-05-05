@@ -42,11 +42,12 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 using namespace ns3;
 std::unordered_map<int, int> GatewayToSatelliteMap;
 std::unordered_map<int, int> UserToSatelliteMap;
 std::string algo_type;
-std::string algo_type_internal; // FlowTrace 归一化为 LBBD 的内部算法标识
 uint32_t numBusinesses = 0;
 int orbitNum = 0;
 int orbitSat = 0;
@@ -2098,7 +2099,6 @@ struct NormalUdpFlowContext
     double stopSeconds{0.0};
     double configuredRateMbps{0.0};
     uint32_t packetSizeBytes{200};
-    double plannedSendIntervalMs{0.0};
     Ptr<MyUdpClient> client;
     Ptr<MyUdpServer> server;
 };
@@ -2121,7 +2121,6 @@ struct HighPriorityRsvpFlowContext
     double startSeconds{0.0};
     double stopSeconds{0.0};
     uint32_t packetSizeBytes{200};
-    double plannedSendIntervalMs{0.0};
     Ptr<OspfRsvpRouteProvider> provider;
     Ptr<RsvpApp> senderRsvp;
     Ptr<RsvpApp> receiverRsvp;
@@ -2143,6 +2142,36 @@ struct MixedBusinessApps
     std::vector<HighPriorityRsvpFlowContext> highPriorityFlows;
 };
 
+struct BusinessFlowE2eStats
+{
+    std::string trafficClass;
+    uint32_t businessId{0};
+    uint32_t flowId{0};
+    uint32_t srcNodeId{0};
+    uint32_t dstNodeId{0};
+    uint64_t txPackets{0};
+    uint64_t rxPackets{0};
+    uint64_t lostPackets{0};
+    uint64_t rxBytes{0};
+    double deliveryRatio{0.0};
+    uint64_t delaySampleCount{0};
+    double delaySumMs{0.0};
+    double avgDelayMs{0.0};
+    double minDelayMs{0.0};
+    double maxDelayMs{0.0};
+    double p95DelayMs{0.0};
+    uint64_t jitterSampleCount{0};
+    double jitterSumMs{0.0};
+    double jitterMs{0.0};
+    double effectiveThroughputMbps{0.0};
+    uint64_t originalTxPackets{0};
+    uint64_t replicaTxPackets{0};
+    uint64_t uniqueRxPackets{0};
+    uint64_t duplicateRxPackets{0};
+    uint64_t totalReplicaRxPackets{0};
+    std::vector<double> delaySamplesMs;
+};
+
 struct TrafficClassStats
 {
     std::string name;
@@ -2150,27 +2179,32 @@ struct TrafficClassStats
     uint64_t txPackets{0};
     uint64_t rxPackets{0};
     uint64_t lostPackets{0};
-    double lossRate{0.0};
-    double avgPlannedSendIntervalMs{0.0};
-    double minPlannedSendIntervalMs{0.0};
-    double maxPlannedSendIntervalMs{0.0};
-    double avgConfiguredSendWindowSeconds{0.0};
+    uint64_t rxBytes{0};
+    double deliveryRatio{0.0};
     uint64_t delaySampleCount{0};
     double delaySumMs{0.0};
     double avgDelayMs{0.0};
     double minDelayMs{0.0};
     double maxDelayMs{0.0};
+    double p95DelayMs{0.0};
+    uint64_t jitterSampleCount{0};
+    double jitterSumMs{0.0};
+    double jitterMs{0.0};
+    double effectiveThroughputMbps{0.0};
     uint64_t originalTxPackets{0};
     uint64_t replicaTxPackets{0};
     uint64_t uniqueRxPackets{0};
     uint64_t duplicateRxPackets{0};
     uint64_t totalReplicaRxPackets{0};
-    double replicaLossRate{0.0};
+    double replicaDeliveryRatio{0.0};
     double duplicateRatio{0.0};
+    std::vector<double> delaySamplesMs;
 };
 
 struct TwoClassTrafficStats
 {
+    std::vector<BusinessFlowE2eStats> normalUdpFlows;
+    std::vector<BusinessFlowE2eStats> highPriorityFlows;
     TrafficClassStats normalUdp;
     TrafficClassStats highPriorityRsvp;
     TrafficClassStats overall;
@@ -2188,16 +2222,6 @@ FindNodeByIdLocal(const NodeContainer& nodes, uint32_t nodeId)
         }
     }
     return nullptr;
-}
-
-double
-ComputePlannedSendIntervalMs(uint32_t packetSizeBytes, double rateBps)
-{
-    if (rateBps <= 0.0)
-    {
-        return 0.0;
-    }
-    return static_cast<double>(packetSizeBytes) * 8.0 * 1000.0 / rateBps;
 }
 
 MixedBusinessApps
@@ -2268,9 +2292,6 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
             flow.startSeconds = startSeconds;
             flow.stopSeconds = stopSeconds;
             flow.packetSizeBytes = highPriorityPacketSizeBytes;
-            flow.plannedSendIntervalMs = ComputePlannedSendIntervalMs(
-                highPriorityPacketSizeBytes,
-                static_cast<double>(flow.reservedBandwidthKbps) * 1000.0);
 
             if (flow.srcAddress == Ipv4Address::GetAny())
             {
@@ -2297,9 +2318,6 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
             flow.configuredRateMbps = std::min(flow.configuredRateMbps, normalUdpRateCapMbps);
         }
         flow.packetSizeBytes = normalPacketSizeBytes;
-        flow.plannedSendIntervalMs = ComputePlannedSendIntervalMs(
-            normalPacketSizeBytes,
-            flow.configuredRateMbps * 1e6);
 
         NodeContainer serverNode;
         serverNode.Add(dstNode);
@@ -2580,126 +2598,302 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
               << "，安装失败数量 failedCount=" << failedCount << std::endl;
 }
 
+
 void
-AccumulateSendTiming(double intervalMs, double windowSeconds, TrafficClassStats& stats)
+InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
+                                             NodeContainer& allNodes,
+                                             double startSeconds,
+                                             double stopSeconds,
+                                             double highPriorityReceiverDrainSeconds,
+                                             const std::filesystem::path& summaryPath)
 {
-    if (stats.flowCount == 1)
+    uint32_t successCount = 0;
+    uint32_t failedCount = 0;
+
+    for (auto& flow : mixedApps.highPriorityFlows)
     {
-        stats.minPlannedSendIntervalMs = intervalMs;
-        stats.maxPlannedSendIntervalMs = intervalMs;
+        Ptr<Node> srcNode = FindNodeByIdLocal(allNodes, flow.srcNodeId);
+        Ptr<Node> dstNode = FindNodeByIdLocal(allNodes, flow.dstNodeId);
+        if (!srcNode || !dstNode)
+        {
+            flow.installResult.success = false;
+            flow.installResult.reason = "源节点或目的节点不存在，无法安装Tagged UDP数据应用";
+            ++failedCount;
+            continue;
+        }
+
+        flow.installResult.requestedPathCount = 0;
+        flow.installResult.installedPathCount = 0;
+        flow.installResult.realDistinctPathCount = 0;
+        flow.installResult.installedPathIds.clear();
+        flow.installResult.childSessionIdByPathId.clear();
+        flow.installResult.installedHops.clear();
+        flow.pathNodesById.clear();
+        flow.qosNodeIds.clear();
+
+        flow.receiver = CreateObject<RsvpMrUdpReceiver>();
+        flow.receiver->SetAttribute("ListenPort", UintegerValue(flow.dataPort));
+        flow.receiver->SetAttribute("WindowSize", UintegerValue(10000));
+        dstNode->AddApplication(flow.receiver);
+        flow.receiver->SetStartTime(Seconds(startSeconds));
+        flow.receiver->SetStopTime(Seconds(stopSeconds + highPriorityReceiverDrainSeconds));
+        mixedApps.rsvpReceiverApps.Add(flow.receiver);
+
+        flow.client = CreateObject<RsvpTaggedUdpClient>();
+        flow.client->SetAttribute("RemoteAddress",
+                                  AddressValue(InetSocketAddress(flow.dstAddress, flow.dataPort)));
+        flow.client->SetAttribute("RemotePort", UintegerValue(flow.dataPort));
+        flow.client->SetAttribute("PacketSize", UintegerValue(flow.packetSizeBytes));
+        flow.client->SetAttribute("DataRate",
+                                  DataRateValue(DataRate(std::to_string(flow.reservedBandwidthKbps) + "Kbps")));
+        flow.client->SetAttribute("SessionId", UintegerValue(flow.sessionId));
+        flow.client->SetAttribute("IsReserved", BooleanValue(false));
+        flow.client->SetAttribute("EnableMrRsvp", BooleanValue(false));
+        flow.client->SetAttribute("MrGroupId", UintegerValue(flow.mrGroupId));
+        flow.client->SetAttribute("MrReplicaCount", UintegerValue(1));
+        srcNode->AddApplication(flow.client);
+        flow.client->SetStartTime(Seconds(startSeconds + 2.0));
+        flow.client->SetStopTime(Seconds(std::max(startSeconds + 2.0, stopSeconds - 1.0)));
+        mixedApps.rsvpClientApps.Add(flow.client);
+
+        flow.installResult.success = true;
+        flow.installResult.reason = "MR-RSVP关闭：仅安装RsvpTaggedUdpClient/RsvpMrUdpReceiver数据应用，数据按OSPF路由转发";
+        ++successCount;
+    }
+
+    std::ofstream out(summaryPath, std::ios::out | std::ios::trunc);
+    if (out.is_open())
+    {
+        out << "[高优先级Tagged UDP-only安装汇总]\n";
+        out << "enableMrRsvp=false\n";
+        out << "说明：关闭MR-RSVP协议时，不安装RsvpApp、MR路径、QoS预留和RsvpSessionQueueDisc；高优先级业务仅保留RsvpTaggedUdpClient/RsvpMrUdpReceiver收发包。\n";
+        out << "安装成功数量 successCount=" << successCount << "\n";
+        out << "安装失败数量 failedCount=" << failedCount << "\n";
+        out << "高优先级业务总数 highPriorityFlowCount=" << mixedApps.highPriorityFlows.size() << "\n";
+        out << "----\n";
+        for (const auto& flow : mixedApps.highPriorityFlows)
+        {
+            out << "业务ID businessId=" << flow.businessId
+                << " 源节点ID srcNodeId=" << flow.srcNodeId
+                << " 目的节点ID dstNodeId=" << flow.dstNodeId
+                << " SessionId=" << flow.sessionId
+                << " 数据端口 dataPort=" << flow.dataPort
+                << " 安装是否成功 installSuccess=" << (flow.installResult.success ? "true" : "false")
+                << " 原因 reason=" << flow.installResult.reason << "\n";
+        }
+    }
+
+    std::cout << "MR-RSVP已关闭：高优先级业务仅安装RsvpTaggedUdpClient/RsvpMrUdpReceiver。"
+              << "安装成功数量 successCount=" << successCount
+              << "，安装失败数量 failedCount=" << failedCount << std::endl;
+}
+
+double
+ComputePercentileMs(std::vector<double> samples, double percentile)
+{
+    if (samples.empty())
+    {
+        return 0.0;
+    }
+    std::sort(samples.begin(), samples.end());
+    const double bounded = std::min(100.0, std::max(0.0, percentile));
+    const std::size_t index = static_cast<std::size_t>(
+        std::ceil((bounded / 100.0) * static_cast<double>(samples.size()))) - 1;
+    return samples[std::min(index, samples.size() - 1)];
+}
+
+double
+ComputeEffectiveThroughputMbps(uint64_t rxBytes, double startSeconds, double stopSeconds)
+{
+    const double durationSeconds = std::max(1e-9, stopSeconds - startSeconds);
+    return static_cast<double>(rxBytes) * 8.0 / durationSeconds / 1e6;
+}
+
+void
+FinalizeBusinessFlowE2eStats(BusinessFlowE2eStats& stats, double startSeconds, double stopSeconds)
+{
+    stats.lostPackets = stats.txPackets > stats.rxPackets ? stats.txPackets - stats.rxPackets : 0;
+    stats.deliveryRatio = stats.txPackets == 0 ? 0.0 : static_cast<double>(stats.rxPackets) / stats.txPackets;
+    if (stats.delaySampleCount > 0)
+    {
+        stats.avgDelayMs = stats.delaySumMs / static_cast<double>(stats.delaySampleCount);
+        stats.p95DelayMs = ComputePercentileMs(stats.delaySamplesMs, 95.0);
     }
     else
     {
-        stats.minPlannedSendIntervalMs = std::min(stats.minPlannedSendIntervalMs, intervalMs);
-        stats.maxPlannedSendIntervalMs = std::max(stats.maxPlannedSendIntervalMs, intervalMs);
+        stats.minDelayMs = 0.0;
+        stats.maxDelayMs = 0.0;
+        stats.p95DelayMs = 0.0;
     }
-    stats.avgPlannedSendIntervalMs += intervalMs;
-    stats.avgConfiguredSendWindowSeconds += windowSeconds;
+    stats.jitterMs = stats.jitterSampleCount == 0
+                         ? 0.0
+                         : stats.jitterSumMs / static_cast<double>(stats.jitterSampleCount);
+    stats.effectiveThroughputMbps = ComputeEffectiveThroughputMbps(stats.rxBytes, startSeconds, stopSeconds);
 }
 
-TrafficClassStats
-CollectNormalUdpStats(const std::vector<NormalUdpFlowContext>& flows)
+std::vector<BusinessFlowE2eStats>
+CollectNormalUdpFlowE2eStats(const std::vector<NormalUdpFlowContext>& flows)
 {
-    TrafficClassStats stats;
-    stats.name = "普通UDP业务";
+    std::vector<BusinessFlowE2eStats> results;
+    results.reserve(flows.size());
+
     for (const auto& flow : flows)
     {
-        ++stats.flowCount;
+        BusinessFlowE2eStats stats;
+        stats.trafficClass = "普通业务";
+        stats.businessId = flow.businessId;
+        stats.flowId = flow.flowId;
+        stats.srcNodeId = flow.srcNodeId;
+        stats.dstNodeId = flow.dstNodeId;
+
         if (flow.client)
         {
-            stats.txPackets += flow.client->GetSent();
+            stats.txPackets = flow.client->GetSent();
         }
         if (flow.server)
         {
-            stats.rxPackets += flow.server->GetReceived();
-            const uint64_t samples = flow.server->GetDelaySampleCount();
-            if (samples > 0)
+            stats.rxPackets = flow.server->GetReceivedByFlowId(flow.flowId);
+            stats.rxBytes = flow.server->GetReceivedBytesByFlowId(flow.flowId);
+            stats.delaySampleCount = flow.server->GetDelaySampleCountByFlowId(flow.flowId);
+            stats.delaySumMs = stats.delaySampleCount == 0
+                                   ? 0.0
+                                   : flow.server->GetAverageDelayMsByFlowId(flow.flowId) *
+                                         static_cast<double>(stats.delaySampleCount);
+            stats.minDelayMs = flow.server->GetMinDelayMsByFlowId(flow.flowId);
+            stats.maxDelayMs = flow.server->GetMaxDelayMsByFlowId(flow.flowId);
+            stats.p95DelayMs = flow.server->GetP95DelayMsByFlowId(flow.flowId);
+            stats.jitterSampleCount = flow.server->GetJitterSampleCountByFlowId(flow.flowId);
+            stats.jitterSumMs = flow.server->GetJitterSumMsByFlowId(flow.flowId);
+            stats.jitterMs = flow.server->GetJitterMsByFlowId(flow.flowId);
+            stats.delaySamplesMs = flow.server->GetDelaySamplesMsByFlowId(flow.flowId);
+
+            // 每条普通业务单独安装一个 MyUdpServer；如果 FlowIdTag 没有写入，退回到该 server 的整体统计。
+            if (stats.rxPackets == 0 && flow.server->GetReceived() > 0)
             {
-                if (stats.delaySampleCount == 0)
-                {
-                    stats.minDelayMs = flow.server->GetMinDelayMs();
-                    stats.maxDelayMs = flow.server->GetMaxDelayMs();
-                }
-                else
-                {
-                    stats.minDelayMs = std::min(stats.minDelayMs, flow.server->GetMinDelayMs());
-                    stats.maxDelayMs = std::max(stats.maxDelayMs, flow.server->GetMaxDelayMs());
-                }
-                stats.delaySampleCount += samples;
-                stats.delaySumMs += flow.server->GetDelaySumMs();
+                stats.rxPackets = flow.server->GetReceived();
+                stats.rxBytes = flow.server->GetReceivedBytes();
+                stats.delaySampleCount = flow.server->GetDelaySampleCount();
+                stats.delaySumMs = flow.server->GetDelaySumMs();
+                stats.minDelayMs = flow.server->GetMinDelayMs();
+                stats.maxDelayMs = flow.server->GetMaxDelayMs();
+                stats.p95DelayMs = flow.server->GetP95DelayMs();
+                stats.jitterSampleCount = flow.server->GetJitterSampleCount();
+                stats.jitterSumMs = flow.server->GetJitterSumMs();
+                stats.jitterMs = flow.server->GetJitterMs();
+                stats.delaySamplesMs = flow.server->GetDelaySamplesMs();
             }
         }
-        AccumulateSendTiming(flow.plannedSendIntervalMs, flow.stopSeconds - flow.startSeconds, stats);
+
+        FinalizeBusinessFlowE2eStats(stats, flow.startSeconds, flow.stopSeconds);
+        results.push_back(std::move(stats));
     }
-    stats.lostPackets = stats.txPackets > stats.rxPackets ? stats.txPackets - stats.rxPackets : 0;
-    stats.lossRate = stats.txPackets == 0 ? 0.0 : static_cast<double>(stats.lostPackets) / stats.txPackets;
-    if (stats.flowCount > 0)
-    {
-        stats.avgPlannedSendIntervalMs /= stats.flowCount;
-        stats.avgConfiguredSendWindowSeconds /= stats.flowCount;
-    }
-    if (stats.delaySampleCount > 0)
-    {
-        stats.avgDelayMs = stats.delaySumMs / static_cast<double>(stats.delaySampleCount);
-    }
-    return stats;
+
+    return results;
 }
 
-TrafficClassStats
-CollectHighPriorityRsvpStats(const std::vector<HighPriorityRsvpFlowContext>& flows)
+std::vector<BusinessFlowE2eStats>
+CollectHighPriorityFlowE2eStats(const std::vector<HighPriorityRsvpFlowContext>& flows)
 {
-    TrafficClassStats stats;
-    stats.name = "高优先级MR-RSVP业务";
+    std::vector<BusinessFlowE2eStats> results;
+    results.reserve(flows.size());
+
     for (const auto& flow : flows)
     {
-        ++stats.flowCount;
+        BusinessFlowE2eStats stats;
+        stats.trafficClass = "高优先级业务";
+        stats.businessId = flow.businessId;
+        stats.flowId = flow.flowId;
+        stats.srcNodeId = flow.srcNodeId;
+        stats.dstNodeId = flow.dstNodeId;
+
         if (flow.client)
         {
-            stats.originalTxPackets += flow.client->GetOriginalTxPackets();
-            stats.replicaTxPackets += flow.client->GetReplicaTxPackets();
+            stats.originalTxPackets = flow.client->GetOriginalTxPackets();
+            stats.replicaTxPackets = flow.client->GetReplicaTxPackets();
+            stats.txPackets = stats.originalTxPackets;
         }
         if (flow.receiver)
         {
-            stats.uniqueRxPackets += flow.receiver->GetUniqueRx();
-            stats.duplicateRxPackets += flow.receiver->GetDuplicateRx();
-            stats.totalReplicaRxPackets += flow.receiver->GetTotalRx();
-            const uint64_t samples = flow.receiver->GetDelaySampleCount();
-            if (samples > 0)
+            stats.uniqueRxPackets = flow.receiver->GetUniqueRx();
+            stats.duplicateRxPackets = flow.receiver->GetDuplicateRx();
+            stats.totalReplicaRxPackets = flow.receiver->GetTotalRx();
+            stats.rxPackets = stats.uniqueRxPackets;
+            stats.rxBytes = flow.receiver->GetUniqueRxBytes();
+            stats.delaySampleCount = flow.receiver->GetDelaySampleCount();
+            stats.delaySumMs = flow.receiver->GetDelaySumMs();
+            stats.minDelayMs = flow.receiver->GetMinDelayMs();
+            stats.maxDelayMs = flow.receiver->GetMaxDelayMs();
+            stats.p95DelayMs = flow.receiver->GetP95DelayMs();
+            stats.jitterSampleCount = flow.receiver->GetJitterSampleCount();
+            stats.jitterSumMs = flow.receiver->GetJitterSumMs();
+            stats.jitterMs = flow.receiver->GetJitterMs();
+            stats.delaySamplesMs = flow.receiver->GetDelaySamplesMs();
+        }
+
+        FinalizeBusinessFlowE2eStats(stats, flow.startSeconds, flow.stopSeconds);
+        results.push_back(std::move(stats));
+    }
+
+    return results;
+}
+
+TrafficClassStats
+BuildTrafficClassStatsFromFlows(const std::string& name, const std::vector<BusinessFlowE2eStats>& flows)
+{
+    TrafficClassStats stats;
+    stats.name = name;
+    stats.flowCount = static_cast<uint32_t>(flows.size());
+
+    for (const auto& flow : flows)
+    {
+        stats.txPackets += flow.txPackets;
+        stats.rxPackets += flow.rxPackets;
+        stats.rxBytes += flow.rxBytes;
+        stats.delaySampleCount += flow.delaySampleCount;
+        stats.delaySumMs += flow.delaySumMs;
+        stats.jitterSampleCount += flow.jitterSampleCount;
+        stats.jitterSumMs += flow.jitterSumMs;
+        stats.effectiveThroughputMbps += flow.effectiveThroughputMbps;
+        stats.originalTxPackets += flow.originalTxPackets;
+        stats.replicaTxPackets += flow.replicaTxPackets;
+        stats.uniqueRxPackets += flow.uniqueRxPackets;
+        stats.duplicateRxPackets += flow.duplicateRxPackets;
+        stats.totalReplicaRxPackets += flow.totalReplicaRxPackets;
+        stats.delaySamplesMs.insert(stats.delaySamplesMs.end(),
+                                    flow.delaySamplesMs.begin(),
+                                    flow.delaySamplesMs.end());
+
+        if (flow.delaySampleCount > 0)
+        {
+            if (stats.delaySampleCount == flow.delaySampleCount)
             {
-                if (stats.delaySampleCount == 0)
-                {
-                    stats.minDelayMs = flow.receiver->GetMinDelayMs();
-                    stats.maxDelayMs = flow.receiver->GetMaxDelayMs();
-                }
-                else
-                {
-                    stats.minDelayMs = std::min(stats.minDelayMs, flow.receiver->GetMinDelayMs());
-                    stats.maxDelayMs = std::max(stats.maxDelayMs, flow.receiver->GetMaxDelayMs());
-                }
-                stats.delaySampleCount += samples;
-                stats.delaySumMs += flow.receiver->GetDelaySumMs();
+                stats.minDelayMs = flow.minDelayMs;
+                stats.maxDelayMs = flow.maxDelayMs;
+            }
+            else
+            {
+                stats.minDelayMs = std::min(stats.minDelayMs, flow.minDelayMs);
+                stats.maxDelayMs = std::max(stats.maxDelayMs, flow.maxDelayMs);
             }
         }
-        AccumulateSendTiming(flow.plannedSendIntervalMs, flow.stopSeconds - flow.startSeconds, stats);
     }
-    stats.txPackets = stats.originalTxPackets;
-    stats.rxPackets = stats.uniqueRxPackets;
+
     stats.lostPackets = stats.txPackets > stats.rxPackets ? stats.txPackets - stats.rxPackets : 0;
-    stats.lossRate = stats.txPackets == 0 ? 0.0 : static_cast<double>(stats.lostPackets) / stats.txPackets;
-    const uint64_t replicaLost = stats.replicaTxPackets > stats.totalReplicaRxPackets
-                                     ? stats.replicaTxPackets - stats.totalReplicaRxPackets
-                                     : 0;
-    stats.replicaLossRate = stats.replicaTxPackets == 0 ? 0.0 : static_cast<double>(replicaLost) / stats.replicaTxPackets;
-    stats.duplicateRatio = stats.totalReplicaRxPackets == 0 ? 0.0 : static_cast<double>(stats.duplicateRxPackets) / stats.totalReplicaRxPackets;
-    if (stats.flowCount > 0)
-    {
-        stats.avgPlannedSendIntervalMs /= stats.flowCount;
-        stats.avgConfiguredSendWindowSeconds /= stats.flowCount;
-    }
+    stats.deliveryRatio = stats.txPackets == 0 ? 0.0 : static_cast<double>(stats.rxPackets) / stats.txPackets;
     if (stats.delaySampleCount > 0)
     {
         stats.avgDelayMs = stats.delaySumMs / static_cast<double>(stats.delaySampleCount);
+        stats.p95DelayMs = ComputePercentileMs(stats.delaySamplesMs, 95.0);
     }
+    stats.jitterMs = stats.jitterSampleCount == 0
+                         ? 0.0
+                         : stats.jitterSumMs / static_cast<double>(stats.jitterSampleCount);
+    stats.replicaDeliveryRatio = stats.replicaTxPackets == 0
+                                     ? 0.0
+                                     : static_cast<double>(stats.totalReplicaRxPackets) / stats.replicaTxPackets;
+    stats.duplicateRatio = stats.totalReplicaRxPackets == 0
+                               ? 0.0
+                               : static_cast<double>(stats.duplicateRxPackets) / stats.totalReplicaRxPackets;
     return stats;
 }
 
@@ -2707,17 +2901,32 @@ TrafficClassStats
 BuildOverallStats(const TrafficClassStats& normalUdp, const TrafficClassStats& highPriorityRsvp)
 {
     TrafficClassStats stats;
-    stats.name = "整体业务";
+    stats.name = "全部业务总汇总";
     stats.flowCount = normalUdp.flowCount + highPriorityRsvp.flowCount;
     stats.txPackets = normalUdp.txPackets + highPriorityRsvp.txPackets;
     stats.rxPackets = normalUdp.rxPackets + highPriorityRsvp.rxPackets;
+    stats.rxBytes = normalUdp.rxBytes + highPriorityRsvp.rxBytes;
     stats.lostPackets = stats.txPackets > stats.rxPackets ? stats.txPackets - stats.rxPackets : 0;
-    stats.lossRate = stats.txPackets == 0 ? 0.0 : static_cast<double>(stats.lostPackets) / stats.txPackets;
+    stats.deliveryRatio = stats.txPackets == 0 ? 0.0 : static_cast<double>(stats.rxPackets) / stats.txPackets;
     stats.delaySampleCount = normalUdp.delaySampleCount + highPriorityRsvp.delaySampleCount;
     stats.delaySumMs = normalUdp.delaySumMs + highPriorityRsvp.delaySumMs;
+    stats.jitterSampleCount = normalUdp.jitterSampleCount + highPriorityRsvp.jitterSampleCount;
+    stats.jitterSumMs = normalUdp.jitterSumMs + highPriorityRsvp.jitterSumMs;
+    stats.effectiveThroughputMbps = normalUdp.effectiveThroughputMbps + highPriorityRsvp.effectiveThroughputMbps;
+    stats.originalTxPackets = highPriorityRsvp.originalTxPackets;
+    stats.replicaTxPackets = highPriorityRsvp.replicaTxPackets;
+    stats.uniqueRxPackets = highPriorityRsvp.uniqueRxPackets;
+    stats.duplicateRxPackets = highPriorityRsvp.duplicateRxPackets;
+    stats.totalReplicaRxPackets = highPriorityRsvp.totalReplicaRxPackets;
+    stats.delaySamplesMs = normalUdp.delaySamplesMs;
+    stats.delaySamplesMs.insert(stats.delaySamplesMs.end(),
+                                highPriorityRsvp.delaySamplesMs.begin(),
+                                highPriorityRsvp.delaySamplesMs.end());
+
     if (stats.delaySampleCount > 0)
     {
         stats.avgDelayMs = stats.delaySumMs / static_cast<double>(stats.delaySampleCount);
+        stats.p95DelayMs = ComputePercentileMs(stats.delaySamplesMs, 95.0);
         if (normalUdp.delaySampleCount > 0 && highPriorityRsvp.delaySampleCount > 0)
         {
             stats.minDelayMs = std::min(normalUdp.minDelayMs, highPriorityRsvp.minDelayMs);
@@ -2734,42 +2943,83 @@ BuildOverallStats(const TrafficClassStats& normalUdp, const TrafficClassStats& h
             stats.maxDelayMs = highPriorityRsvp.maxDelayMs;
         }
     }
-    if (stats.flowCount > 0)
-    {
-        stats.avgPlannedSendIntervalMs =
-            (normalUdp.avgPlannedSendIntervalMs * normalUdp.flowCount +
-             highPriorityRsvp.avgPlannedSendIntervalMs * highPriorityRsvp.flowCount) /
-            stats.flowCount;
-        stats.avgConfiguredSendWindowSeconds =
-            (normalUdp.avgConfiguredSendWindowSeconds * normalUdp.flowCount +
-             highPriorityRsvp.avgConfiguredSendWindowSeconds * highPriorityRsvp.flowCount) /
-            stats.flowCount;
-    }
-    if (normalUdp.flowCount > 0 && highPriorityRsvp.flowCount > 0)
-    {
-        stats.minPlannedSendIntervalMs = std::min(normalUdp.minPlannedSendIntervalMs,
-                                                  highPriorityRsvp.minPlannedSendIntervalMs);
-        stats.maxPlannedSendIntervalMs = std::max(normalUdp.maxPlannedSendIntervalMs,
-                                                  highPriorityRsvp.maxPlannedSendIntervalMs);
-    }
-    else if (normalUdp.flowCount > 0)
-    {
-        stats.minPlannedSendIntervalMs = normalUdp.minPlannedSendIntervalMs;
-        stats.maxPlannedSendIntervalMs = normalUdp.maxPlannedSendIntervalMs;
-    }
-    else
-    {
-        stats.minPlannedSendIntervalMs = highPriorityRsvp.minPlannedSendIntervalMs;
-        stats.maxPlannedSendIntervalMs = highPriorityRsvp.maxPlannedSendIntervalMs;
-    }
+    stats.jitterMs = stats.jitterSampleCount == 0
+                         ? 0.0
+                         : stats.jitterSumMs / static_cast<double>(stats.jitterSampleCount);
     return stats;
+}
+
+std::string
+CsvEscape(const std::string& value)
+{
+    if (value.find_first_of(",\"\n\r") == std::string::npos)
+    {
+        return value;
+    }
+    std::string escaped = "\"";
+    for (char c : value)
+    {
+        if (c == '\"')
+        {
+            escaped += "\"\"";
+        }
+        else
+        {
+            escaped += c;
+        }
+    }
+    escaped += "\"";
+    return escaped;
+}
+
+void
+WritePerFlowE2eStatsCsv(const std::filesystem::path& outputPath,
+                        const std::vector<BusinessFlowE2eStats>& normalFlows,
+                        const std::vector<BusinessFlowE2eStats>& highPriorityFlows)
+{
+    std::filesystem::create_directories(outputPath.parent_path());
+    std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        std::cerr << "无法写入端到端业务统计CSV文件: " << outputPath << std::endl;
+        return;
+    }
+
+    out << "业务ID,业务类型,源节点,目的节点,发送包数,接收包数,丢包数,投递率,";
+    out << "平均端到端时延ms,最小时延ms,最大时延ms,P95时延ms,抖动ms,有效吞吐量Mbps\n";
+
+    auto writeFlow = [&out](const BusinessFlowE2eStats& f) {
+        out << f.businessId << ','
+            << CsvEscape(f.trafficClass) << ','
+            << f.srcNodeId << ','
+            << f.dstNodeId << ','
+            << f.txPackets << ','
+            << f.rxPackets << ','
+            << f.lostPackets << ','
+            << f.deliveryRatio << ','
+            << f.avgDelayMs << ','
+            << f.minDelayMs << ','
+            << f.maxDelayMs << ','
+            << f.p95DelayMs << ','
+            << f.jitterMs << ','
+            << f.effectiveThroughputMbps << '\n';
+    };
+
+    for (const auto& flow : highPriorityFlows)
+    {
+        writeFlow(flow);
+    }
+    for (const auto& flow : normalFlows)
+    {
+        writeFlow(flow);
+    }
 }
 
 
 void
 WriteHighPriorityMrRsvpQosDiagnosis(const std::filesystem::path& outputPath,
-                                           const std::vector<HighPriorityRsvpFlowContext>& flows,
-                                           Ptr<RsvpQosState> qosState)
+                                      const std::vector<HighPriorityRsvpFlowContext>& flows,
+                                      Ptr<RsvpQosState> qosState)
 {
     std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
     if (!out.is_open())
@@ -2779,7 +3029,7 @@ WriteHighPriorityMrRsvpQosDiagnosis(const std::filesystem::path& outputPath,
     }
 
     out << "[高优先级MR-RSVP设备层QoS诊断]\n";
-    out << "说明：本诊断检查设备层RsvpSessionQueueDisc + RsvpQosState，不再依赖应用层转发器。\n";
+    out << "说明：本诊断检查设备层RsvpSessionQueueDisc + RsvpQosState，不依赖应用层转发器。\n";
     out << "说明：qosReservationCount表示指定MR子会话在设备层接口队列状态中的预留条目数量。\n";
     out << "----\n";
 
@@ -2840,7 +3090,6 @@ WriteHighPriorityMrRsvpQosDiagnosis(const std::filesystem::path& outputPath,
     }
 }
 
-
 void
 WriteTwoClassTrafficStats(const std::filesystem::path& outputPath, const TwoClassTrafficStats& stats)
 {
@@ -2854,56 +3103,60 @@ WriteTwoClassTrafficStats(const std::filesystem::path& outputPath, const TwoClas
     auto writeClass = [&out](const TrafficClassStats& s) {
         out << "[" << s.name << "]\n";
         out << "业务流数量 flowCount=" << s.flowCount << "\n";
-        out << "发送包数量 txPackets=" << s.txPackets << "\n";
-        out << "接收包数量 rxPackets=" << s.rxPackets << "\n";
-        out << "丢失包数量 lostPackets=" << s.lostPackets << "\n";
-        out << "丢包率 lossRate=" << s.lossRate << "\n";
-        out << "平均计划发送间隔毫秒 avgPlannedSendIntervalMs=" << s.avgPlannedSendIntervalMs << "\n";
-        out << "最小计划发送间隔毫秒 minPlannedSendIntervalMs=" << s.minPlannedSendIntervalMs << "\n";
-        out << "最大计划发送间隔毫秒 maxPlannedSendIntervalMs=" << s.maxPlannedSendIntervalMs << "\n";
-        out << "平均配置发送窗口秒 avgConfiguredSendWindowSeconds=" << s.avgConfiguredSendWindowSeconds << "\n";
-        out << "时延样本数量 delaySampleCount=" << s.delaySampleCount << "\n";
-        out << "时延总和毫秒 delaySumMs=" << s.delaySumMs << "\n";
-        out << "平均端到端时延毫秒 avgDelayMs=" << s.avgDelayMs << "\n";
-        out << "最小端到端时延毫秒 minDelayMs=" << s.minDelayMs << "\n";
-        out << "最大端到端时延毫秒 maxDelayMs=" << s.maxDelayMs << "\n";
-        if (s.name == "高优先级MR-RSVP业务")
+        out << "发送包数 txPackets=" << s.txPackets << "\n";
+        out << "接收包数 rxPackets=" << s.rxPackets << "\n";
+        out << "丢包数 lostPackets=" << s.lostPackets << "\n";
+        out << "投递率 deliveryRatio=" << s.deliveryRatio << "\n";
+        out << "平均端到端时延ms avgDelayMs=" << s.avgDelayMs << "\n";
+        out << "最小端到端时延ms minDelayMs=" << s.minDelayMs << "\n";
+        out << "最大端到端时延ms maxDelayMs=" << s.maxDelayMs << "\n";
+        out << "P95端到端时延ms p95DelayMs=" << s.p95DelayMs << "\n";
+        out << "抖动ms jitterMs=" << s.jitterMs << "\n";
+        out << "有效吞吐量Mbps effectiveThroughputMbps=" << s.effectiveThroughputMbps << "\n";
+        if (s.name.find("高优先级") != std::string::npos)
         {
             out << "原始发送包数量 originalTxPackets=" << s.originalTxPackets << "\n";
             out << "副本发送包数量 replicaTxPackets=" << s.replicaTxPackets << "\n";
             out << "去重后接收包数量 uniqueRxPackets=" << s.uniqueRxPackets << "\n";
             out << "重复接收包数量 duplicateRxPackets=" << s.duplicateRxPackets << "\n";
             out << "副本总接收包数量 totalReplicaRxPackets=" << s.totalReplicaRxPackets << "\n";
-            out << "副本丢包率 replicaLossRate=" << s.replicaLossRate << "\n";
+            out << "副本投递率 replicaDeliveryRatio=" << s.replicaDeliveryRatio << "\n";
             out << "重复包比例 duplicateRatio=" << s.duplicateRatio << "\n";
         }
         out << "----\n";
     };
 
-    out << "说明：当前普通UDP业务使用MyUdpClient/MyUdpServer；端到端时延来自MyUdpServer解析SeqTsHeader后的统计getter。\n";
-    out << "说明：当前高优先级业务使用RsvpTaggedUdpClient和RsvpMrUdpReceiver；端到端时延按MR-RSVP去重后的首个到达副本统计。\n";
-    out << "说明：MR-RSVP业务丢包率按原始包和去重接收包计算，副本丢包率按副本发送包和副本接收包计算。\n";
+    out << "说明：端到端时延统计口径为应用发包时间戳到接收应用收包时刻。\n";
+    out << "说明：普通业务来自MyUdpClient/MyUdpServer；高优先级业务来自RsvpTaggedUdpClient/RsvpMrUdpReceiver。\n";
+    out << "说明：高优先级业务开启MR-RSVP时按去重后的首个到达副本计算接收包、时延和吞吐量。\n";
     out << "----\n";
-    writeClass(stats.normalUdp);
     writeClass(stats.highPriorityRsvp);
+    writeClass(stats.normalUdp);
     writeClass(stats.overall);
 }
+
+void
+PrintTrafficClassSummary(const TrafficClassStats& s)
+{
+    std::cout << "[" << s.name << "]"
+              << " 业务流数量 flowCount=" << s.flowCount
+              << "，发送包数 txPackets=" << s.txPackets
+              << "，接收包数 rxPackets=" << s.rxPackets
+              << "，丢包数 lostPackets=" << s.lostPackets
+              << "，投递率 deliveryRatio=" << s.deliveryRatio
+              << "，平均端到端时延ms avgDelayMs=" << s.avgDelayMs
+              << "，最小端到端时延ms minDelayMs=" << s.minDelayMs
+              << "，最大端到端时延ms maxDelayMs=" << s.maxDelayMs
+              << "，P95端到端时延ms p95DelayMs=" << s.p95DelayMs
+              << "，抖动ms jitterMs=" << s.jitterMs
+              << "，有效吞吐量Mbps effectiveThroughputMbps=" << s.effectiveThroughputMbps
+              << std::endl;
+}
+
 
 } // namespace
 
 // 前向声明
-void UpdateState(NoccManagerHelper* noccMgr,
-                 AlgorithmInputData inputdata,
-                 BusinessManagerHelper& bm,
-                 NodeContainer& allNodes,
-                 UserManagerHelper& userMgr,
-                 std::vector<NodeContainer>& allNodes_vector);
-
-void UpdateStatistics(StatisticsCollector& collector, BusinessManagerHelper& bm);
-void UpdateStatistics_NoneZero(StatisticsCollector& collector,
-                               BusinessManagerHelper& bm,
-                               std::vector<uint32_t>& droppacketcount);
-                              
 void printtime();
 
 void
@@ -3395,6 +3648,7 @@ main(int argc, char* argv[])
     double ospfMetricChangeHysteresisRatio = 0.10;
     uint32_t ospfMetricChangeHysteresisAbsolute = 2;
     bool keepOspfAliveDuringBusiness = false;
+    bool enableMrRsvp = true;
     double mrRsvpStartTime = 31.0;
     double mrRsvpStopTime = -1.0;
     uint32_t mrRsvpPathCount = 2;
@@ -3426,6 +3680,9 @@ main(int argc, char* argv[])
     cmd.AddValue("keepOspfAliveDuringBusiness",
                  "Keep OSPF apps running during the whole business stage",
                  keepOspfAliveDuringBusiness);
+    cmd.AddValue("enableMrRsvp",
+                 "Enable MR-RSVP protocol for high priority traffic. true: install RsvpApp/MR paths/QoS; false: keep OSPF and only use RsvpTaggedUdpClient/RsvpMrUdpReceiver for high priority data",
+                 enableMrRsvp);
     cmd.AddValue("mrRsvpStartTime",
                  "MR-RSVP install/start time; must be later than OSPF warmup",
                  mrRsvpStartTime);
@@ -3486,7 +3743,8 @@ main(int argc, char* argv[])
                  liveOspfMetricProbeWindowSeconds);
     cmd.Parse(argc, argv);
 
-    // 新业务模型：高优先级业务全部走 MR-RSVP，普通业务走 MyUdpClient/MyUdpServer。
+    // 新业务模型：普通业务走 MyUdpClient/MyUdpServer；高优先级业务默认走MR-RSVP，
+    // 当 enableMrRsvp=false 时只保留 RsvpTaggedUdpClient/RsvpMrUdpReceiver 数据收发，OSPF仍保留。
     keepOspfAliveDuringBusiness = true;
 
     if (mrRsvpPathCount == 0)
@@ -3503,6 +3761,12 @@ main(int argc, char* argv[])
     {
         keepOspfAliveDuringBusiness = true;
         std::cout << "Live OSPF metric update probe enabled: automatically setting keepOspfAliveDuringBusiness=true"
+                  << std::endl;
+    }
+    if (!enableMrRsvp)
+    {
+        std::cout << "MR-RSVP protocol disabled by enableMrRsvp=false: OSPF remains enabled; "
+                  << "high-priority traffic keeps only RsvpTaggedUdpClient/RsvpMrUdpReceiver data apps."
                   << std::endl;
     }
 
@@ -3842,6 +4106,7 @@ main(int argc, char* argv[])
     //bm.PrintBusinessList(businessesExt);
     bm.PrintBusinessStatistics(businessesExt);
 
+    std::cout << "MR-RSVP开关 enableMrRsvp=" << (enableMrRsvp ? "true" : "false") << std::endl;
     std::cout << "普通UDP速率参数：普通UDP速率缩放系数 normalUdpRateScale=" << normalUdpRateScale
               << "，普通UDP单流速率上限Mbps normalUdpRateCapMbps=" << normalUdpRateCapMbps
               << "，普通UDP包大小字节 normalUdpPacketSizeBytes=" << normalUdpPacketSizeBytes
@@ -3916,19 +4181,28 @@ main(int argc, char* argv[])
     const auto participatingIfs =
         BuildParticipatingIslInterfaces(satellites, graph_init, physicalNeighborProbe);
 
-    // RSVP/MR-RSVP QoS state and queue discs must be ready before the first
-    // Simulator::Run(), because OSPF and later MR-RSVP control packets use
-    // these graph_init/participatingIfs links during warmup and at 30s.
-    Ptr<RsvpQosState> rsvpQosState = CreateObject<RsvpQosState>();
-    NetDeviceContainer rsvpOspfQdiscDevices =
-        CollectParticipatingIpv4NetDevices(satellites, participatingIfs);
-    const uint32_t installedOspfRsvpQdiscs =
-        InstallRsvpSessionQueueDiscs(rsvpOspfQdiscDevices,
-                                     rsvpQosState,
-                                     "single-dgm300-mr-rsvp-ospf-links");
-    std::cout << "[MR-RSVP-QDISC-SETUP] Installed " << installedOspfRsvpQdiscs
-              << " RsvpSessionQueueDisc instances on graph_init/OSPF participating links before warmup"
-              << std::endl;
+    // RSVP/MR-RSVP QoS state and queue discs are only installed when the
+    // MR-RSVP protocol is enabled.  With enableMrRsvp=false, OSPF still runs
+    // on the original devices and no RSVP queueing/protocol state is added.
+    Ptr<RsvpQosState> rsvpQosState;
+    if (enableMrRsvp)
+    {
+        rsvpQosState = CreateObject<RsvpQosState>();
+        NetDeviceContainer rsvpOspfQdiscDevices =
+            CollectParticipatingIpv4NetDevices(satellites, participatingIfs);
+        const uint32_t installedOspfRsvpQdiscs =
+            InstallRsvpSessionQueueDiscs(rsvpOspfQdiscDevices,
+                                         rsvpQosState,
+                                         "single-dgm300-mr-rsvp-ospf-links");
+        std::cout << "[MR-RSVP-QDISC-SETUP] Installed " << installedOspfRsvpQdiscs
+                  << " RsvpSessionQueueDisc instances on graph_init/OSPF participating links before warmup"
+                  << std::endl;
+    }
+    else
+    {
+        std::cout << "[MR-RSVP-DISABLED] Skip RsvpQosState and RsvpSessionQueueDisc setup before OSPF warmup"
+                  << std::endl;
+    }
 
     StaticRoutingProbe staticBeforeMyRouting = ProbeStaticRoutingAvailability(satellites);
     OspfAppHelper ospfHelper;
@@ -4012,8 +4286,8 @@ main(int argc, char* argv[])
     ospfApps.Start(Seconds(1.0));
     ospfApps.Stop(Seconds(ospfStopSeconds));
 
-    // 高优先级 MR-RSVP 应用不在OSPF预热前安装；
-    // 它们会在OSPF初始收敛完成后，按每条高优先级业务调用 InstallHighPriorityMrRsvpApplications()。
+    // 高优先级应用不在OSPF预热前安装；
+    // OSPF初始收敛完成后，根据enableMrRsvp选择安装完整MR-RSVP协议或仅安装Tagged UDP数据应用。
 
 
     std::unordered_map<uint32_t, uint64_t> routeSigSnapshot1;
@@ -4077,15 +4351,27 @@ main(int argc, char* argv[])
     Simulator::Stop(Seconds(ospfWarmupSeconds));
     Simulator::Run();
 
-    // ===== 高优先级 MR-RSVP 应用安装与路径表安装 =====
-    InstallHighPriorityMrRsvpApplications(mixedApps,
-                                          allNodes,
-                                          rsvpQosState,
-                                          mrRsvpStartTime,
-                                          mrRsvpStopTime,
-                                          highPriorityRsvpReceiverDrainSeconds,
-                                          dirName / "high_priority_mr_rsvp_install_summary.txt");
-    // ===== 高优先级 MR-RSVP 安装结束 =====
+    // ===== 高优先级应用安装 =====
+    if (enableMrRsvp)
+    {
+        InstallHighPriorityMrRsvpApplications(mixedApps,
+                                              allNodes,
+                                              rsvpQosState,
+                                              mrRsvpStartTime,
+                                              mrRsvpStopTime,
+                                              highPriorityRsvpReceiverDrainSeconds,
+                                              dirName / "high_priority_mr_rsvp_install_summary.txt");
+    }
+    else
+    {
+        InstallHighPriorityTaggedUdpOnlyApplications(mixedApps,
+                                                     allNodes,
+                                                     mrRsvpStartTime,
+                                                     mrRsvpStopTime,
+                                                     highPriorityRsvpReceiverDrainSeconds,
+                                                     dirName / "high_priority_tagged_udp_only_install_summary.txt");
+    }
+    // ===== 高优先级应用安装结束 =====
 
     bool routeSignaturesStable = true;
     if (routeSigSnapshot1.size() != routeSigSnapshot2.size() || routeSigSnapshot1.empty())
@@ -4164,13 +4450,21 @@ main(int argc, char* argv[])
 
     NetDeviceContainer switches =
         noccMgr.InitializeSwitch(gsl, isl, gnl, satellites, users, gateways, nocc);
-    const uint32_t installedSwitchRsvpQdiscs =
-        InstallRsvpSessionQueueDiscs(switches,
-                                     rsvpQosState,
-                                     "single-dgm300-mr-rsvp-switches");
-    std::cout << "[MR-RSVP-QDISC-SETUP] Installed " << installedSwitchRsvpQdiscs
-              << " RsvpSessionQueueDisc instances on switch devices after InitializeSwitch"
-              << std::endl;
+    if (enableMrRsvp)
+    {
+        const uint32_t installedSwitchRsvpQdiscs =
+            InstallRsvpSessionQueueDiscs(switches,
+                                         rsvpQosState,
+                                         "single-dgm300-mr-rsvp-switches");
+        std::cout << "[MR-RSVP-QDISC-SETUP] Installed " << installedSwitchRsvpQdiscs
+                  << " RsvpSessionQueueDisc instances on switch devices after InitializeSwitch"
+                  << std::endl;
+    }
+    else
+    {
+        std::cout << "[MR-RSVP-DISABLED] Skip RsvpSessionQueueDisc setup on switch devices"
+                  << std::endl;
+    }
     const auto gatewayAttachments = BuildGatewayAttachmentInfo(gateways, GatewayToSatelliteMap);
     const auto fullFibResult = BuildFullSatelliteFibFromBridgeTable(
         satellites, gateways, bridgeTable, GatewayToSatelliteMap, gatewayAttachments);
@@ -4309,39 +4603,35 @@ main(int argc, char* argv[])
     std::cout << "仿真结束" << std::endl;
 
     TwoClassTrafficStats twoClassStats;
-    twoClassStats.normalUdp = CollectNormalUdpStats(mixedApps.normalUdpFlows);
-    twoClassStats.highPriorityRsvp = CollectHighPriorityRsvpStats(mixedApps.highPriorityFlows);
+    twoClassStats.normalUdpFlows = CollectNormalUdpFlowE2eStats(mixedApps.normalUdpFlows);
+    twoClassStats.highPriorityFlows = CollectHighPriorityFlowE2eStats(mixedApps.highPriorityFlows);
+    twoClassStats.normalUdp = BuildTrafficClassStatsFromFlows("普通业务汇总", twoClassStats.normalUdpFlows);
+    twoClassStats.highPriorityRsvp = BuildTrafficClassStatsFromFlows(
+        enableMrRsvp ? "高优先级业务汇总(MR-RSVP)" : "高优先级业务汇总(OSPF-only Tagged UDP)",
+        twoClassStats.highPriorityFlows);
     twoClassStats.overall = BuildOverallStats(twoClassStats.normalUdp, twoClassStats.highPriorityRsvp);
+    const std::filesystem::path e2eFlowCsvPath =
+        std::filesystem::path("Statistics_874/output") / "e2e_business_flow_stats.csv";
+    WritePerFlowE2eStatsCsv(e2eFlowCsvPath,
+                            twoClassStats.normalUdpFlows,
+                            twoClassStats.highPriorityFlows);
     WriteTwoClassTrafficStats(dirName / "two_class_traffic_stats.txt", twoClassStats);
-    WriteHighPriorityMrRsvpQosDiagnosis(dirName / "high_priority_mr_rsvp_qos_diagnosis.txt",
-                                              mixedApps.highPriorityFlows,
-                                              rsvpQosState);
+    if (enableMrRsvp)
+    {
+        WriteHighPriorityMrRsvpQosDiagnosis(dirName / "high_priority_mr_rsvp_qos_diagnosis.txt",
+                                                  mixedApps.highPriorityFlows,
+                                                  rsvpQosState);
+    }
+    else
+    {
+        std::cout << "[MR-RSVP-DISABLED] Skip high_priority_mr_rsvp_qos_diagnosis.txt because no RSVP QoS state was installed"
+                  << std::endl;
+    }
 
-    std::cout << "[普通UDP业务统计] 发送包数量 txPackets=" << twoClassStats.normalUdp.txPackets
-              << "，接收包数量 rxPackets=" << twoClassStats.normalUdp.rxPackets
-              << "，丢失包数量 lostPackets=" << twoClassStats.normalUdp.lostPackets
-              << "，丢包率 lossRate=" << twoClassStats.normalUdp.lossRate
-              << "，平均计划发送间隔毫秒 avgPlannedSendIntervalMs="
-              << twoClassStats.normalUdp.avgPlannedSendIntervalMs << std::endl;
-
-    std::cout << "[高优先级MR-RSVP业务统计] 原始发送包数量 originalTxPackets="
-              << twoClassStats.highPriorityRsvp.originalTxPackets
-              << "，去重后接收包数量 uniqueRxPackets=" << twoClassStats.highPriorityRsvp.uniqueRxPackets
-              << "，丢失包数量 lostPackets=" << twoClassStats.highPriorityRsvp.lostPackets
-              << "，丢包率 lossRate=" << twoClassStats.highPriorityRsvp.lossRate
-              << "，副本发送包数量 replicaTxPackets=" << twoClassStats.highPriorityRsvp.replicaTxPackets
-              << "，副本总接收包数量 totalReplicaRxPackets="
-              << twoClassStats.highPriorityRsvp.totalReplicaRxPackets
-              << "，重复包比例 duplicateRatio=" << twoClassStats.highPriorityRsvp.duplicateRatio
-              << "，平均计划发送间隔毫秒 avgPlannedSendIntervalMs="
-              << twoClassStats.highPriorityRsvp.avgPlannedSendIntervalMs << std::endl;
-
-    std::cout << "[整体业务统计] 发送包数量 txPackets=" << twoClassStats.overall.txPackets
-              << "，接收包数量 rxPackets=" << twoClassStats.overall.rxPackets
-              << "，丢失包数量 lostPackets=" << twoClassStats.overall.lostPackets
-              << "，丢包率 lossRate=" << twoClassStats.overall.lossRate
-              << "，平均计划发送间隔毫秒 avgPlannedSendIntervalMs="
-              << twoClassStats.overall.avgPlannedSendIntervalMs << std::endl;
+    std::cout << "端到端每流业务统计CSV: " << e2eFlowCsvPath.string() << std::endl;
+    PrintTrafficClassSummary(twoClassStats.highPriorityRsvp);
+    PrintTrafficClassSummary(twoClassStats.normalUdp);
+    PrintTrafficClassSummary(twoClassStats.overall);
 
     std::ofstream file("gsl_count.txt");
 
@@ -4353,197 +4643,6 @@ main(int argc, char* argv[])
     auto duration = std::chrono::duration_cast<std::chrono::seconds>(end_time - start_time);
     std::cout << "仿真时间: " << duration.count() << "秒" << std::endl;
     return 0;
-}
-
-void
-UpdateState(NoccManagerHelper* noccMgr,
-            AlgorithmInputData inputdata,
-            BusinessManagerHelper& bm,
-            NodeContainer& allNodes,
-            UserManagerHelper& userMgr,
-            std::vector<NodeContainer>& allNodes_vector)
-{
-    if (noccMgr)
-    {
-        noccMgr->ScheduleUnifiedUpdateAt(Simulator::Now() + noccMgr->GetUnifiedUpdateDelay());
-    }
-
-    // 主进程：发送数据到Python服务器并等待响应
-    std::cout << "UpdateState: 当前仿真时间: " << Simulator::Now().GetSeconds() << " 秒"
-              << std::endl;
-    std::cout << "UpdateState: 发送数据到Python服务器" << std::endl;
-    
-    // 记录交互信息到文件（LBBD 在文件名中替换为 FlowTrace）
-    std::string algoForFile = (algo_type == "LBBD") ? std::string("FlowTrace") : algo_type;
-    std::string dataDir = "Statistics_874/data-" + std::to_string(numBusinesses);
-    std::string interactionFile = dataDir + "/simulation_algorithm_interaction_" + 
-                                  std::to_string(orbitNum) + "_" + std::to_string(orbitSat) + 
-                                  "_" + algoForFile + "_" + std::to_string(numBusinesses) + ".txt";
-    std::ofstream interactionOut(interactionFile, std::ios::app);
-    if (interactionOut.is_open()) {
-        interactionOut << "\n--- UpdateState 周期开始 ---" << std::endl;
-        interactionOut << "时间: " << Simulator::Now().GetSeconds() << "秒" << std::endl;
-        interactionOut << "准备发送数据到算法服务器" << std::endl;
-    }
-    // 建立整个网络的图
-    Graph graph_all = GenerateGraphDGM(allNodes_vector[0],
-                                    allNodes_vector[1],
-                                    allNodes_vector[2],
-                                    allNodes_vector[3],
-                                    orbitNum,
-                                    orbitSat,
-                                    phaseFactor,
-                                    interOrbitLinkCount);
-    inputdata.Graph = ConvertGraphToMap(graph_all);
-
-    // 使用LBBD算法
-    std::cout << "UpdateState: 使用算法"<<algo_type<<",发送数据到Python服务器" << std::endl;
-
-    // 获取当前时间（秒）
-    int currentTime = static_cast<int>(Simulator::Now().GetSeconds());
-
-    // 获取所有业务信息
-    const auto& allBusinessesExt = noccMgr->GetAllBusinessesExt();
-    std::vector<BusinessExt> businessesExt;
-    for (const auto& [id, business] : allBusinessesExt)
-    {
-        businessesExt.push_back(business);
-    }
-
-    // 记录算法输入信息
-    if (interactionOut.is_open()) {
-        interactionOut << "算法类型: " << algo_type << std::endl;
-        interactionOut << "当前时间: " << currentTime << "秒" << std::endl;
-        interactionOut << "业务数量: " << businessesExt.size() << std::endl;
-        interactionOut << "图节点数量: " << inputdata.Graph.size() << std::endl;
-        
-        // 记录详细的业务信息
-        interactionOut << "当前周期业务详细信息:" << std::endl;
-        for (const auto& business : businessesExt) {
-            interactionOut << "  业务ID: " << business.BusinessID 
-                          << ", 源节点: " << business.SourceUserID 
-                          << ", 目标节点: " << business.DestinationUserID 
-                          << ", 类型: " << business.Type 
-                          << ", 主要类型: " << business.MajorType 
-                          << ", 子类型: " << business.Subtype 
-                          << ", QoS级别: " << business.QoSLevel 
-                          << ", 带宽需求: " << business.RequiredBandwidth 
-                          << ", 权重: " << business.Weight 
-                          << ", 上行比例: " << business.UplinkRatio 
-                          << ", 下行比例: " << business.DownlinkRatio 
-                          << ", 配对ID: " << business.PairID << std::endl;
-        }
-        
-        // 记录图结构信息（仅记录节点数量，不输出详细连接）
-        interactionOut << "当前周期图结构信息: 节点数量=" << inputdata.Graph.size() << std::endl;
-        
-        interactionOut << "发送数据到Python服务器..." << std::endl;
-    }
-
-    // 转换为LBBD格式
-    AlgorithmInputDataLBBD lbbdInputData =
-        ConvertToLBBDInputData(inputdata.Graph, businessesExt, currentTime, algo_type_internal, orbitNum, orbitSat);
-
-    noccMgr->SendToPythonLBBD(lbbdInputData);
-
-
-    // 阻塞等待Python服务器返回数据
-    std::cout << "UpdateState: 开始等待Python服务器响应..." << std::endl;
-    if (interactionOut.is_open()) {
-        interactionOut << "等待算法响应..." << std::endl;
-    }
-    noccMgr->WaitForDataReceived();
-    std::cout << "UpdateState: Python服务器响应完成，继续执行" << std::endl;
-    if (interactionOut.is_open()) {
-        interactionOut << "算法响应完成，开始更新流表" << std::endl;
-    }
-
-    // 将0号卫星的流表输出到文件（每个周期一次）
-    try
-    {
-        // 确保输出目录存在
-        std::filesystem::create_directories("Statistics_874/output");
-        std::string algoForFile2 = (algo_type == "LBBD") ? std::string("FlowTrace") : algo_type;
-        std::string flowtablePath = "Statistics_874/output/sat0_flowtable_" + algoForFile2 + "_" + std::to_string(numBusinesses) + ".txt";
-
-        // 获取0号卫星节点并查找其satelliteNetDevice
-        if (allNodes_vector.size() > 0 && allNodes_vector[0].GetN() > 0)
-        {
-            Ptr<Node> sat0 = allNodes_vector[0].Get(0);
-            Ptr<NetDevice> satDev;
-            for (uint32_t d = 0; d < sat0->GetNDevices(); ++d)
-            {
-                Ptr<NetDevice> dev = sat0->GetDevice(d);
-                if (DynamicCast<satelliteNetDevice>(dev))
-                {
-                    satDev = dev;
-                    break;
-                }
-            }
-
-            if (satDev)
-            {
-                // 第一次运行清空文件，之后追加
-                std::ios_base::openmode mode = firstFlowTableWrite ? std::ios::trunc : std::ios::app;
-                std::ofstream ofs(flowtablePath, mode);
-                if (ofs.is_open())
-                {
-                    ofs << "=== 时间 " << Simulator::Now().GetSeconds() << "s 的0号卫星流表 ===\n";
-                    // 临时重定向cout到文件，复用设备自带的打印函数
-                    std::streambuf* oldBuf = std::cout.rdbuf(ofs.rdbuf());
-                    DynamicCast<satelliteNetDevice>(satDev)->GetFlowtable();
-                    std::cout.rdbuf(oldBuf);
-                    ofs << "=== 结束 ===\n";
-                    ofs.close();
-                    
-                    // 标记第一次写入已完成
-                    firstFlowTableWrite = false;
-                }
-            }
-        }
-    }
-    catch (const std::exception&)
-    {
-        // 静默失败，不影响仿真
-    }
-    std::cout << "UpdateState: 更新客户端" << std::endl;
-    if (interactionOut.is_open()) {
-        interactionOut << "调度下一次UpdateState (10秒后)" << std::endl;
-        interactionOut << "--- UpdateState 周期结束 ---\n" << std::endl;
-        interactionOut.close();
-    }
-    Simulator::Schedule(Seconds(10.0),
-                        &UpdateState,
-                        noccMgr,
-                        inputdata,
-                        bm,
-                        allNodes,
-                        userMgr,
-                        allNodes_vector);
-}
-
-void
-UpdateStatistics(StatisticsCollector& collector, BusinessManagerHelper& bm)
-{
-    ApplicationContainer serverApps = bm.GetServerApps();
-    ApplicationContainer clientApps = bm.GetClientApps();
-    collector.SetServers(serverApps);
-    collector.SetClients(clientApps);
-    collector.CollectAndOutputStatistics();
-    Simulator::Schedule(Seconds(10.0), &UpdateStatistics, collector, bm);
-}
-
-void
-UpdateStatistics_NoneZero(StatisticsCollector& collector,
-                          BusinessManagerHelper& bm,
-                          std::vector<uint32_t>& droppacketcount)
-{
-    // ApplicationContainer serverApps = bm.GetServerApps();
-    // ApplicationContainer clientApps = bm.GetClientApps();
-    // collector.SetServers(serverApps);
-    // collector.SetClients(clientApps);
-    collector.CollectAndOutputStatistics_NoneZero();
-    Simulator::Schedule(Seconds(10.0), &UpdateStatistics_NoneZero, collector, bm, droppacketcount);
 }
 
 void

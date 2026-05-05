@@ -109,6 +109,31 @@ class MyUdpServer : public Application
    double GetMaxDelayMs() const;
 
    /**
+    * \brief Returns the P95 packet delay in milliseconds.
+    */
+   double GetP95DelayMs() const;
+
+   /**
+    * \brief Returns the number of jitter samples.
+    */
+   uint64_t GetJitterSampleCount() const;
+
+   /**
+    * \brief Returns the sum of absolute inter-packet delay variation in milliseconds.
+    */
+   double GetJitterSumMs() const;
+
+   /**
+    * \brief Returns average absolute inter-packet delay variation in milliseconds.
+    */
+   double GetJitterMs() const;
+
+   /**
+    * \brief Returns all packet delay samples in milliseconds.
+    */
+   std::vector<double> GetDelaySamplesMs() const;
+
+   /**
     * \brief Returns the number of delay samples for a specific flow ID.
     */
    uint64_t GetDelaySampleCountByFlowId(uint32_t flowId) const;
@@ -127,6 +152,31 @@ class MyUdpServer : public Application
     * \brief Returns maximum delay for a specific flow ID in milliseconds.
     */
    double GetMaxDelayMsByFlowId(uint32_t flowId) const;
+
+   /**
+    * \brief Returns P95 delay for a specific flow ID in milliseconds.
+    */
+   double GetP95DelayMsByFlowId(uint32_t flowId) const;
+
+   /**
+    * \brief Returns the number of jitter samples for a specific flow ID.
+    */
+   uint64_t GetJitterSampleCountByFlowId(uint32_t flowId) const;
+
+   /**
+    * \brief Returns jitter sum for a specific flow ID in milliseconds.
+    */
+   double GetJitterSumMsByFlowId(uint32_t flowId) const;
+
+   /**
+    * \brief Returns average jitter for a specific flow ID in milliseconds.
+    */
+   double GetJitterMsByFlowId(uint32_t flowId) const;
+
+   /**
+    * \brief Returns delay samples for a specific flow ID in milliseconds.
+    */
+   std::vector<double> GetDelaySamplesMsByFlowId(uint32_t flowId) const;
 
    /**
     * \brief Returns the number of received packets for a specific flow ID
@@ -204,6 +254,11 @@ class MyUdpServer : public Application
    double m_delaySumMs;             //!< Sum of packet delays in milliseconds
    double m_delayMinMs;             //!< Minimum packet delay in milliseconds
    double m_delayMaxMs;             //!< Maximum packet delay in milliseconds
+   std::vector<double> m_delaySamplesMs; //!< Packet delay samples in milliseconds
+   uint64_t m_jitterSampleCount;    //!< Number of jitter samples
+   double m_jitterSumMs;            //!< Sum of absolute inter-packet delay variation in milliseconds
+   bool m_hasPreviousDelaySample;   //!< Whether a previous delay sample exists
+   double m_previousDelayMs;        //!< Previous delay sample for jitter calculation
    PacketLossCounter m_lossCounter; //!< Lost packet counter
    // 将文件名中的LBBD替换为FlowTrace，并改存到 data-业务数 目录
    std::string outfile = "Statistics_874/data-" + std::to_string(numBusinesses) + "/Server_Trace_" + std::to_string(orbitNum) + "_" + std::to_string(orbitSat) + "_" + (algo_type == "LBBD" ? std::string("FlowTrace") : algo_type) + "_" + std::to_string(numBusinesses) + ".txt";
@@ -216,6 +271,10 @@ class MyUdpServer : public Application
    std::map<uint32_t, double> m_delaySumMsByFlowId; //!< Delay sum by flow ID in milliseconds
    std::map<uint32_t, double> m_delayMinMsByFlowId; //!< Minimum delay by flow ID in milliseconds
    std::map<uint32_t, double> m_delayMaxMsByFlowId; //!< Maximum delay by flow ID in milliseconds
+   std::map<uint32_t, std::vector<double>> m_delaySamplesMsByFlowId; //!< Delay samples by flow ID
+   std::map<uint32_t, uint64_t> m_jitterSampleCountByFlowId; //!< Jitter samples by flow ID
+   std::map<uint32_t, double> m_jitterSumMsByFlowId; //!< Jitter sum by flow ID in milliseconds
+   std::map<uint32_t, double> m_previousDelayMsByFlowId; //!< Previous delay by flow ID for jitter
    std::map<uint32_t, std::unique_ptr<PacketLossCounter>> m_lossCounterByFlowId;  //!< Lost packet counter by flow ID
 
    // 文件写入相关成员变量

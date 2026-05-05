@@ -15,6 +15,7 @@
 #include "ns3/ipv4-address.h"
 #include "ns3/log.h"
 #include "ns3/packet.h"
+#include "ns3/seq-ts-header.h"
 #include "ns3/random-variable-stream.h"
 #include "ns3/simulator.h"
 #include "ns3/socket.h"
@@ -266,7 +267,14 @@ RsvpTaggedUdpClient::SendPacket()
 
     for (uint32_t pathId : pathIds)
     {
-        Ptr<Packet> packet = Create<Packet>(m_packetSize);
+        SeqTsHeader seqTs;
+        seqTs.SetSeq(m_mrSequence);
+        const uint32_t seqTsHeaderSize = seqTs.GetSerializedSize();
+        const uint32_t payloadSize =
+            (m_packetSize > seqTsHeaderSize) ? (m_packetSize - seqTsHeaderSize) : 0;
+        Ptr<Packet> packet = Create<Packet>(payloadSize);
+        packet->AddHeader(seqTs);
+
         RsvpFlowTag flowTag;
         uint32_t sessionId = m_sessionId;
         if (m_enableMrRsvp)
@@ -347,10 +355,7 @@ RsvpTaggedUdpClient::SendPacket()
 
         ++m_replicaTxPackets;
     }
-    if (m_enableMrRsvp)
-    {
-        ++m_mrSequence;
-    }
+    ++m_mrSequence;
 
     ScheduleNextTx();
 }

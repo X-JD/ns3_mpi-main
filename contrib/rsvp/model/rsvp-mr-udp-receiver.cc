@@ -13,6 +13,7 @@
 #include "ns3/uinteger.h"
 #include "ns3/udp-socket-factory.h"
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace ns3
@@ -49,10 +50,15 @@ RsvpMrUdpReceiver::RsvpMrUdpReceiver()
       m_totalRx(0),
       m_uniqueRx(0),
       m_duplicateRx(0),
+      m_uniqueRxBytes(0),
       m_delaySampleCount(0),
       m_delaySumMs(0.0),
       m_delayMinMs(std::numeric_limits<double>::max()),
-      m_delayMaxMs(0.0)
+      m_delayMaxMs(0.0),
+      m_jitterSampleCount(0),
+      m_jitterSumMs(0.0),
+      m_hasPreviousDelaySample(false),
+      m_previousDelayMs(0.0)
 {
 }
 
@@ -89,7 +95,26 @@ RsvpMrUdpReceiver::DoDispose()
     m_pathRxCount.clear();
     m_recentKeys.clear();
     m_recentKeySet.clear();
+    m_delaySamplesMs.clear();
     Application::DoDispose();
+}
+
+void
+RsvpMrUdpReceiver::RecordUniqueDelaySample(double delayMs)
+{
+    ++m_delaySampleCount;
+    m_delaySumMs += delayMs;
+    m_delayMinMs = std::min(m_delayMinMs, delayMs);
+    m_delayMaxMs = std::max(m_delayMaxMs, delayMs);
+    m_delaySamplesMs.push_back(delayMs);
+
+    if (m_hasPreviousDelaySample)
+    {
+        m_jitterSumMs += std::abs(delayMs - m_previousDelayMs);
+        ++m_jitterSampleCount;
+    }
+    m_previousDelayMs = delayMs;
+    m_hasPreviousDelaySample = true;
 }
 
 void
@@ -106,6 +131,7 @@ RsvpMrUdpReceiver::HandleRead(Ptr<Socket> socket)
         }
 
         ++m_totalRx;
+        const uint64_t receivedSize = packet->GetSize();
         SeqTsHeader seqTs;
         bool hasSeqTsHeader = false;
         Time txTime = Seconds(0);
@@ -121,13 +147,11 @@ RsvpMrUdpReceiver::HandleRead(Ptr<Socket> socket)
         if (!packet->PeekPacketTag(flowTag) || !flowTag.IsMrEnabled())
         {
             ++m_uniqueRx;
+            m_uniqueRxBytes += receivedSize;
             if (hasSeqTsHeader)
             {
                 const double delayMs = (Simulator::Now() - txTime).GetSeconds() * 1000.0;
-                ++m_delaySampleCount;
-                m_delaySumMs += delayMs;
-                m_delayMinMs = std::min(m_delayMinMs, delayMs);
-                m_delayMaxMs = std::max(m_delayMaxMs, delayMs);
+                RecordUniqueDelaySample(delayMs);
             }
             continue;
         }
@@ -140,13 +164,11 @@ RsvpMrUdpReceiver::HandleRead(Ptr<Socket> socket)
         if (m_recentKeySet.find(key) == m_recentKeySet.end())
         {
             ++m_uniqueRx;
+            m_uniqueRxBytes += receivedSize;
             if (hasSeqTsHeader)
             {
                 const double delayMs = (Simulator::Now() - txTime).GetSeconds() * 1000.0;
-                ++m_delaySampleCount;
-                m_delaySumMs += delayMs;
-                m_delayMinMs = std::min(m_delayMinMs, delayMs);
-                m_delayMaxMs = std::max(m_delayMaxMs, delayMs);
+                RecordUniqueDelaySample(delayMs);
             }
             m_recentKeys.push_back(key);
             m_recentKeySet.insert(key);
@@ -181,6 +203,12 @@ uint64_t
 RsvpMrUdpReceiver::GetTotalRx() const
 {
     return m_totalRx;
+}
+
+uint64_t
+RsvpMrUdpReceiver::GetUniqueRxBytes() const
+{
+    return m_uniqueRxBytes;
 }
 
 uint64_t
@@ -223,6 +251,44 @@ double
 RsvpMrUdpReceiver::GetMaxDelayMs() const
 {
     return m_delaySampleCount == 0 ? 0.0 : m_delayMaxMs;
+}
+
+double
+RsvpMrUdpReceiver::GetP95DelayMs() const
+{
+    if (m_delaySamplesMs.empty())
+    {
+        return 0.0;
+    }
+    std::vector<double> samples = m_delaySamplesMs;
+    std::sort(samples.begin(), samples.end());
+    const std::size_t index = static_cast<std::size_t>(
+        std::ceil(0.95 * static_cast<double>(samples.size()))) - 1;
+    return samples[std::min(index, samples.size() - 1)];
+}
+
+uint64_t
+RsvpMrUdpReceiver::GetJitterSampleCount() const
+{
+    return m_jitterSampleCount;
+}
+
+double
+RsvpMrUdpReceiver::GetJitterSumMs() const
+{
+    return m_jitterSumMs;
+}
+
+double
+RsvpMrUdpReceiver::GetJitterMs() const
+{
+    return m_jitterSampleCount == 0 ? 0.0 : m_jitterSumMs / static_cast<double>(m_jitterSampleCount);
+}
+
+const std::vector<double>&
+RsvpMrUdpReceiver::GetDelaySamplesMs() const
+{
+    return m_delaySamplesMs;
 }
 
 } // namespace ns3
