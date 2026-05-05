@@ -25,8 +25,6 @@
 #include "ns3/traffic-control-module.h"
 #include "ns3/ospf-app.h"
 #include "ns3/ospf-app-helper.h"
-#include "ns3/rsvp-verify-log.h"
-
 using namespace ns3;
 
 NS_LOG_COMPONENT_DEFINE("RsvpOspfMrPerSubpathSignalingVerifyExample");
@@ -152,7 +150,7 @@ PrintVerificationSummary()
 void
 PrintQosStateDump(Ptr<RsvpQosState> qosState)
 {
-    std::cout << "\n[VERIFY-QOS-STATE-DUMP] time=" << Simulator::Now().GetSeconds() << std::endl;
+    std::cout << "\n[QOS-STATE-DUMP] time=" << Simulator::Now().GetSeconds() << std::endl;
 
     std::set<uint32_t> interfaces = qosState->GetInterfacesWithReservations();
     for (uint32_t ifIndex : interfaces)
@@ -211,12 +209,6 @@ main(int argc, char* argv[])
     uint32_t path2CapacityKbps = 2; // Default: 2 Kbps bottleneck for pathId=2 failure case
 
     // Verification logging control flags
-    bool enableVerifyLogs = false;
-    bool verifyRsvpControl = false;
-    bool verifyMrData = false;
-    bool verifyQdisc = false;
-    bool verifyHighFreq = false;
-
     CommandLine cmd;
     cmd.AddValue("verbose", "Enable verbose logging", verbose);
     cmd.AddValue("ospfStart", "OSPF start time", ospfStart);
@@ -229,27 +221,7 @@ main(int argc, char* argv[])
     cmd.AddValue("mrPathCount", "Number of MR paths", mrPathCount);
     cmd.AddValue("reservedBandwidthKbps", "Reserved bandwidth per path in Kbps", reservedBandwidthKbps);
     cmd.AddValue("path2CapacityKbps", "Path2 (r2->agg) link capacity in Kbps", path2CapacityKbps);
-    cmd.AddValue("enableVerifyLogs", "Enable all VERIFY-* logs", enableVerifyLogs);
-    cmd.AddValue("verifyRsvpControl", "Enable RSVP control plane VERIFY logs", verifyRsvpControl);
-    cmd.AddValue("verifyMrData", "Enable MR data plane VERIFY logs", verifyMrData);
-    cmd.AddValue("verifyQdisc", "Enable QueueDisc VERIFY logs", verifyQdisc);
-    cmd.AddValue("verifyHighFreq", "Enable high-frequency VERIFY logs", verifyHighFreq);
     cmd.Parse(argc, argv);
-
-    // Configure verification logging based on command-line flags
-    if (enableVerifyLogs)
-    {
-        RsvpVerifyLog::EnableAll();
-    }
-    else
-    {
-        RsvpVerifyLog::enableVerifyLogs = (verifyRsvpControl || verifyMrData || verifyQdisc || verifyHighFreq);
-        RsvpVerifyLog::verifyRsvpControl = verifyRsvpControl;
-        RsvpVerifyLog::verifyMrData = verifyMrData;
-        RsvpVerifyLog::verifyQdisc = verifyQdisc;
-        RsvpVerifyLog::verifyHighFreq = verifyHighFreq;
-    }
-
     if (verbose)
     {
         LogComponentEnable("RsvpApp", LOG_LEVEL_INFO);
@@ -267,9 +239,9 @@ main(int argc, char* argv[])
         return 1;
     }
 
-    std::cout << "[VERIFY-TIMELINE] ospfStart=" << ospfStart << " rsvpStart=" << rsvpStart
+    std::cout << "[TIMELINE] ospfStart=" << ospfStart << " rsvpStart=" << rsvpStart
               << " firstPathTime=" << firstPathTime << " dataStart=" << dataStart << std::endl;
-    std::cout << "[VERIFY-CONFIG] path2CapacityKbps=" << path2CapacityKbps
+    std::cout << "[CONFIG] path2CapacityKbps=" << path2CapacityKbps
               << " reservedBandwidthKbps=" << reservedBandwidthKbps << std::endl;
 
     // Create nodes
@@ -460,7 +432,7 @@ main(int argc, char* argv[])
         Ptr<NetDevice> device = devices.Get(deviceIdx);
         uint32_t ifIndex = ipv4->GetInterfaceForDevice(device);
 
-        std::cout << "[VERIFY-QDISC-SETUP] Installing RsvpSessionQueueDisc on node=" << nodeIndex
+        std::cout << "[QDISC-SETUP] Installing RsvpSessionQueueDisc on node=" << nodeIndex
                   << " interface=" << ifIndex << " link=" << linkName << std::endl;
 
         // Create a fresh TrafficControlHelper for each installation
@@ -485,7 +457,7 @@ main(int argc, char* argv[])
 
             Ipv4Address localAddr = ipv4->GetAddress(ifIndex, 0).GetLocal();
 
-            std::cout << "[VERIFY-QDISC-INSTALLED] nodeId=" << nodeIndex
+            std::cout << "[QDISC-INSTALLED] nodeId=" << nodeIndex
                       << " device=" << device->GetIfIndex()
                       << " interfaceIndex=" << ifIndex
                       << " localAddress=" << localAddr
@@ -504,7 +476,7 @@ main(int argc, char* argv[])
     // Install on agg->receiver interface (to observe aggregated traffic)
     installQdisc(aggIndex, d_agg_receiver, 0, "agg->receiver");
 
-    std::cout << "[VERIFY-QDISC-SETUP] All RsvpSessionQueueDisc instances installed and connected to QosState" << std::endl;
+    std::cout << "[QDISC-SETUP] All RsvpSessionQueueDisc instances installed and connected to QosState" << std::endl;
 
 
     // Wait for OSPF apps to be created, then bind them to providers and configure reachable addresses
@@ -535,18 +507,18 @@ main(int argc, char* argv[])
 
     // OSPF ready check and MR path build
     Simulator::Schedule(Seconds(firstPathTime - 0.5), [&]() {
-        std::cout << "[VERIFY-OSPF-WAIT] firstPathTime=" << firstPathTime
+        std::cout << "[OSPF-WAIT] firstPathTime=" << firstPathTime
                   << " checking OSPF convergence..." << std::endl;
 
         auto route = providers[senderIndex]->Lookup(receiverAddress);
-        std::cout << "[VERIFY-OSPF-READY-CHECK] sender->receiver route found="
+        std::cout << "[OSPF-READY-CHECK] sender->receiver route found="
                   << (route.found ? "true" : "false")
                   << " nextHop=" << route.nextHop
                   << " metric=" << route.metric << std::endl;
 
         if (!route.found)
         {
-            NS_FATAL_ERROR("[VERIFY-ERROR-OSPF-NOT-CONVERGED] time="
+            NS_FATAL_ERROR("[ERROR-OSPF-NOT-CONVERGED] time="
                            << Simulator::Now().GetSeconds()
                            << " sender=" << senderIndex
                            << " receiver=" << receiverAddress
@@ -555,7 +527,7 @@ main(int argc, char* argv[])
         }
 
         // Build MR paths on all nodes
-        std::cout << "[VERIFY-MR-PATH-BUILD] Building " << mrPathCount << " MR paths on all nodes..." << std::endl;
+        std::cout << "[MR-PATH-BUILD] Building " << mrPathCount << " MR paths on all nodes..." << std::endl;
 
         // Build on all nodes so intermediate routers can forward MR PATH messages
         for (uint32_t i = 0; i < nodes.GetN(); ++i)
@@ -563,7 +535,7 @@ main(int argc, char* argv[])
             bool ok = providers[i]->BuildMrPaths(senderIndex, receiverIndex, mrPathCount);
             if (!ok && i == senderIndex)
             {
-                NS_FATAL_ERROR("[VERIFY-ERROR-MR-PATH-BUILD-FAILED] Cannot build MR paths on sender");
+                NS_FATAL_ERROR("[ERROR-MR-PATH-BUILD-FAILED] Cannot build MR paths on sender");
             }
         }
 
@@ -571,7 +543,7 @@ main(int argc, char* argv[])
         for (uint32_t pathId = 1; pathId <= mrPathCount; ++pathId)
         {
             auto pathNodes = providers[senderIndex]->GetMrPathNodes(senderIndex, receiverIndex, pathId);
-            std::cout << "[VERIFY-MR-PATH-COMPUTED] pathId=" << pathId << " nodes=[";
+            std::cout << "[MR-PATH-COMPUTED] pathId=" << pathId << " nodes=[";
             for (size_t i = 0; i < pathNodes.size(); ++i)
             {
                 if (i > 0) std::cout << ",";
@@ -583,7 +555,7 @@ main(int argc, char* argv[])
 
     // Verify routing tables before RSVP starts
     Simulator::Schedule(Seconds(firstPathTime - 0.1), [&]() {
-        std::cout << "[VERIFY-ROUTING-TABLE] Dumping routing tables before RSVP PATH send..." << std::endl;
+        std::cout << "[ROUTING-TABLE] Dumping routing tables before RSVP PATH send..." << std::endl;
 
         // Check sender's routing table
         Ptr<Node> senderNode = nodes.Get(senderIndex);
@@ -593,7 +565,7 @@ main(int argc, char* argv[])
 
         if (staticRouting)
         {
-            std::cout << "[VERIFY-ROUTING-TABLE] Sender node " << senderIndex << " has "
+            std::cout << "[ROUTING-TABLE] Sender node " << senderIndex << " has "
                       << staticRouting->GetNRoutes() << " routes:" << std::endl;
             for (uint32_t i = 0; i < staticRouting->GetNRoutes(); ++i)
             {
@@ -605,7 +577,7 @@ main(int argc, char* argv[])
         }
         else
         {
-            std::cout << "[VERIFY-ROUTING-TABLE-ERROR] Sender has no Ipv4StaticRouting!" << std::endl;
+            std::cout << "[ROUTING-TABLE-ERROR] Sender has no Ipv4StaticRouting!" << std::endl;
         }
 
         // Check r1's routing table
@@ -616,7 +588,7 @@ main(int argc, char* argv[])
 
         if (r1StaticRouting)
         {
-            std::cout << "[VERIFY-ROUTING-TABLE] R1 node " << r1Index << " has "
+            std::cout << "[ROUTING-TABLE] R1 node " << r1Index << " has "
                       << r1StaticRouting->GetNRoutes() << " routes:" << std::endl;
             for (uint32_t i = 0; i < r1StaticRouting->GetNRoutes(); ++i)
             {
@@ -628,18 +600,12 @@ main(int argc, char* argv[])
         }
         else
         {
-            std::cout << "[VERIFY-ROUTING-TABLE-ERROR] R1 has no Ipv4StaticRouting!" << std::endl;
+            std::cout << "[ROUTING-TABLE-ERROR] R1 has no Ipv4StaticRouting!" << std::endl;
         }
     });
 
     // Send MR PATH set
     Simulator::Schedule(Seconds(firstPathTime), [&]() {
-        if (RsvpVerifyLog::IsRsvpControlEnabled())
-        {
-            std::cout << "[VERIFY-PATH-SEND] time=" << Simulator::Now().GetSeconds()
-                      << " baseSessionId=" << sessionId << " mrGroupId=" << mrGroupId
-                      << " pathCount=" << mrPathCount << std::endl;
-        }
         rsvpApps[senderIndex]->SendMrPathSet(sessionId);
     });
 
@@ -684,7 +650,7 @@ main(int argc, char* argv[])
     beServer->SetStartTime(Seconds(0.0));
     beServer->SetStopTime(Seconds(simTime));
 
-    std::cout << "[VERIFY-BE-TRAFFIC-SETUP] Best-effort UDP traffic installed: sender->receiver port 11002" << std::endl;
+    std::cout << "[BE-TRAFFIC-SETUP] Best-effort UDP traffic installed: sender->receiver port 11002" << std::endl;
 
     // Schedule statistics collection and verification summary
     Simulator::Schedule(Seconds(simTime - 0.5), [&]() {
@@ -733,10 +699,4 @@ main(int argc, char* argv[])
 
 void Ipv4TxTrace(Ptr<const Packet> packet, Ptr<Ipv4> ipv4, uint32_t interface)
 {
-    if (RsvpVerifyLog::IsHighFreqEnabled())
-    {
-        std::cout << "[VERIFY-IPV4-TX] time=" << Simulator::Now().GetSeconds()
-                  << " node=sender interface=" << interface
-                  << " packetSize=" << packet->GetSize() << std::endl;
-    }
 }

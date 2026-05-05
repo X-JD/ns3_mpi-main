@@ -18,7 +18,6 @@
 
 #include "rsvp-session-queue-disc.h"
 #include "rsvp-flow-tag.h"
-#include "rsvp-verify-log.h"
 #include "ns3/socket.h"
 
 #include "ns3/drop-tail-queue.h"
@@ -230,14 +229,6 @@ RsvpSessionQueueDisc::GetOrCreateSessionQueue(uint32_t sessionId)
                                                     << " interface=" << m_interfaceIndex);
 
     // VERIFICATION LOG: Session queue created
-    std::cout << "[VERIFY-QDISC-SESSION-INSTALL] time=" << Simulator::Now().GetSeconds()
-              << " node=" << GetNodeId()
-              << " device=" << m_interfaceIndex
-              << " interface=" << m_interfaceIndex
-              << " childSessionId=" << sessionId
-              << " baseSessionId=" << (sessionId / 100)
-              << " bandwidth=" << state.reservedRate.GetBitRate()
-              << " source=RESERVATION_ACTIVE" << std::endl;
 
     m_sessionQueueCreatedTrace(sessionId);
 
@@ -287,10 +278,6 @@ RsvpSessionQueueDisc::PruneInactiveSessions()
             NS_LOG_INFO("Pruning inactive empty session queue: session=" << it->first);
 
             // VERIFICATION LOG: Session queue removed
-            std::cout << "[VERIFY-QDISC-SESSION-REMOVE] time=" << Simulator::Now().GetSeconds()
-                      << " node=" << GetNodeId()
-                      << " childSessionId=" << it->first
-                      << " reason=INACTIVE_AND_EMPTY" << std::endl;
 
             m_rrOrder.erase(
                 std::remove(m_rrOrder.begin(), m_rrOrder.end(), it->first),
@@ -419,32 +406,6 @@ RsvpSessionQueueDisc::DoEnqueue(Ptr<QueueDiscItem> item)
     RsvpFlowTag flowTag;
     bool hasFlowTag = packet->PeekPacketTag(flowTag);
 
-    if (RsvpVerifyLog::IsQdiscEnabled())
-    {
-        std::cout << "[VERIFY-QDISC-ENQUEUE-ENTRY] count=" << enqueueCallCount
-                  << " time=" << Simulator::Now().GetSeconds()
-                  << " nodeId=" << GetNodeId()
-                  << " interface=" << m_interfaceIndex
-                  << " packetSize=" << packet->GetSize()
-                  << " hasDscp=" << (hasDscp ? "true" : "false")
-                  << " dscp=" << (uint32_t)dscp
-                  << " hasRsvpFlowTag=" << (hasFlowTag ? "true" : "false");
-
-        if (hasDscp)
-        {
-            std::cout << " dscpChildSessionId=" << dscpChildSessionId
-                      << " dscpPathId=" << dscpPathId;
-        }
-
-        if (hasFlowTag)
-        {
-            std::cout << " flowTagSessionId=" << flowTag.GetSessionId()
-                      << " flowTagPathId=" << flowTag.GetMrPathId()
-                      << " flowTagMrGroupId=" << flowTag.GetMrGroupId()
-                      << " flowTagIsReserved=" << (flowTag.IsReserved() ? "true" : "false");
-        }
-        std::cout << std::endl;
-    }
 
     const PacketClassification cls = ClassifyPacket(packet);
 
@@ -463,19 +424,6 @@ RsvpSessionQueueDisc::DoEnqueue(Ptr<QueueDiscItem> item)
         reason = "has_tag_but_no_reservation";
     }
 
-    if (RsvpVerifyLog::IsQdiscEnabled())
-    {
-        std::cout << "[VERIFY-QDISC-CLASSIFY] time=" << Simulator::Now().GetSeconds()
-                  << " nodeId=" << GetNodeId()
-                  << " interface=" << m_interfaceIndex
-                  << " childSessionId=" << cls.sessionId
-                  << " pathId=" << (hasFlowTag ? flowTag.GetMrPathId() : 0)
-                  << " hasRsvpFlowTag=" << (hasFlowTag ? "true" : "false")
-                  << " flowTagIsReserved=" << (cls.reservedFlag ? "true" : "false")
-                  << " qosStateReserved=" << (cls.hasActiveReservation ? "true" : "false")
-                  << " class=" << classStr
-                  << " reason=" << reason << std::endl;
-    }
 
     // Packets without RsvpFlowTag are treated as control-plane / normal
     // network-control traffic, e.g. OSPF and RSVP control messages.
@@ -513,11 +461,6 @@ RsvpSessionQueueDisc::DoEnqueue(Ptr<QueueDiscItem> item)
                                                                 << " packets=" << session->queue->GetNPackets());
 
             // VERIFICATION LOG: Protected enqueue
-            std::cout << "[VERIFY-QDISC-PROTECTED-ENQUEUE] time=" << Simulator::Now().GetSeconds()
-                      << " node=" << GetNodeId()
-                      << " childSessionId=" << cls.sessionId
-                      << " queueSize=" << session->queue->GetNPackets()
-                      << " packetSize=" << item->GetSize() << std::endl;
 
             m_sessionItemEnqueueTrace(cls.sessionId, item);
 
@@ -553,10 +496,6 @@ RsvpSessionQueueDisc::DoEnqueue(Ptr<QueueDiscItem> item)
         NS_LOG_DEBUG("Enqueued to best-effort queue: packets=" << m_bestEffortQueue->GetNPackets());
 
         // VERIFICATION LOG: Best-effort enqueue
-        std::cout << "[VERIFY-QDISC-BE-ENQUEUE] time=" << Simulator::Now().GetSeconds()
-                  << " node=" << GetNodeId()
-                  << " queueSize=" << m_bestEffortQueue->GetNPackets()
-                  << " packetSize=" << item->GetSize();
         if (cls.hasTag)
         {
             std::cout << " sessionId=" << cls.sessionId;
@@ -656,11 +595,6 @@ RsvpSessionQueueDisc::DequeueFromSessions()
                 session.dequeuedBytes += item->GetSize();
 
                 // VERIFICATION LOG: Protected dequeue
-                std::cout << "[VERIFY-QDISC-PROTECTED-DEQUEUE] time=" << Simulator::Now().GetSeconds()
-                          << " node=" << GetNodeId()
-                          << " childSessionId=" << sessionId
-                          << " queueSize=" << session.queue->GetNPackets()
-                          << " packetSize=" << item->GetSize() << std::endl;
 
                 m_sessionItemDequeueTrace(sessionId, item);
 
@@ -699,10 +633,6 @@ RsvpSessionQueueDisc::DequeueFromBestEffort()
         m_beDequeuedBytes += item->GetSize();
 
         // VERIFICATION LOG: Best-effort dequeue
-        std::cout << "[VERIFY-QDISC-BE-DEQUEUE] time=" << Simulator::Now().GetSeconds()
-                  << " node=" << GetNodeId()
-                  << " queueSize=" << m_bestEffortQueue->GetNPackets()
-                  << " packetSize=" << item->GetSize() << std::endl;
 
         m_bestEffortItemDequeueTrace(item);
 
@@ -851,9 +781,6 @@ RsvpSessionQueueDisc::InitializeParams()
     }
 
     NS_LOG_INFO("Initialized RsvpSessionQueueDisc on interface=" << m_interfaceIndex);
-    std::cout << "[VERIFY-QDISC-INIT] time=" << Simulator::Now().GetSeconds()
-              << " interface=" << m_interfaceIndex
-              << " qosState=" << (m_qosState ? "connected" : "null") << std::endl;
 }
 
 bool

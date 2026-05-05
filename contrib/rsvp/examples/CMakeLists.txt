@@ -333,6 +333,7 @@ build_lib_example(
         ${libinternet}
         ${libpoint-to-point}
 )
+
 build_lib_example(
     NAME rsvp-ospf-mr-per-subpath-signaling-verify-example
     SOURCE_FILES rsvp-ospf-mr-per-subpath-signaling-verify-example.cc
@@ -346,4 +347,3 @@ build_lib_example(
         ${libpoint-to-point}
         ${libtraffic-control}
 )
-

@@ -4,7 +4,6 @@
 
 #include "rsvp-app.h"
 #include "rsvp-flow-tag.h"
-#include "rsvp-verify-log.h"
 
 #include "ns3/address.h"
 #include "ns3/boolean.h"
@@ -234,10 +233,6 @@ RsvpTaggedUdpClient::SendPacket()
         pathIds = m_rsvpApp->GetMrEstablishedPathIds(m_sessionId, m_mrGroupId);
 
         // VERIFICATION LOG: Data plane using established pathIds
-        std::cout << "[VERIFY-DATA-PLANE-PATHS] time=" << Simulator::Now().GetSeconds()
-                  << " baseSessionId=" << m_sessionId
-                  << " mrGroupId=" << m_mrGroupId
-                  << " establishedPathIds=[";
         for (size_t i = 0; i < pathIds.size(); ++i)
         {
             if (i > 0) std::cout << ",";
@@ -297,19 +292,6 @@ RsvpTaggedUdpClient::SendPacket()
         // VERIFICATION LOG: Building data replica with RsvpFlowTag
         if (m_enableMrRsvp && m_originalTxPackets <= 3)
         {
-            if (RsvpVerifyLog::IsMrDataEnabled())
-            {
-                std::cout << "[VERIFY-DATA-REPLICA-BUILD] time=" << Simulator::Now().GetSeconds()
-                          << " baseSessionId=" << m_sessionId
-                          << " childSessionId=" << sessionId
-                          << " mrGroupId=" << m_mrGroupId
-                          << " pathId=" << pathId
-                          << " mrSequence=" << m_mrSequence
-                          << " replicaCount=" << replicaCount
-                          << " hasRsvpFlowTag=true"
-                          << " flowTagIsReserved=" << (m_isReserved ? "true" : "false")
-                          << " packetSize=" << packet->GetSize() << std::endl;
-            }
         }
 
         // Set DSCP for device-layer classification
@@ -376,19 +358,6 @@ RsvpTaggedUdpClient::SendPacket()
         // VERIFICATION LOG: Sending data replica with per-path routing
         if (m_enableMrRsvp && m_originalTxPackets <= 3)
         {
-            if (RsvpVerifyLog::IsMrDataEnabled())
-            {
-                std::cout << "[VERIFY-DATA-REPLICA-SEND] time=" << Simulator::Now().GetSeconds()
-                          << " baseSessionId=" << m_sessionId
-                          << " childSessionId=" << sessionId
-                          << " mrGroupId=" << m_mrGroupId
-                          << " pathId=" << pathId
-                          << " mrSequence=" << m_mrSequence
-                          << " nextHopAddress=" << nextHop
-                          << " outgoingInterface=" << outInterface
-                          << " dscp=" << (uint32_t)dscp
-                          << " sendResult=" << sendResult;
-            }
 
             if (nextHop == Ipv4Address::GetAny())
             {
