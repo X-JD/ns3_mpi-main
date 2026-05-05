@@ -581,7 +581,16 @@ RsvpQosForwarder::IsReceiverNodeAddress(uint32_t sessionId, Ipv4Address nextHop)
         return false;
     }
 
-    Ptr<Node> receiverNode = NodeList::GetNode(Ipv4AddressToNodeId(receiver));
+    const uint32_t receiverNodeId = Ipv4AddressToNodeId(receiver);
+    if (receiverNodeId == std::numeric_limits<uint32_t>::max() ||
+        receiverNodeId >= NodeList::GetNNodes())
+    {
+        NS_LOG_DEBUG("IsReceiverNodeAddress miss: receiver address "
+                     << receiver << " is not bound to any existing node");
+        return false;
+    }
+
+    Ptr<Node> receiverNode = NodeList::GetNode(receiverNodeId);
     if (!receiverNode)
     {
         return false;

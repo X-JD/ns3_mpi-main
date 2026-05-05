@@ -3,6 +3,8 @@ build_lib(
     SOURCE_FILES
         model/rsvp-flow-tag.cc
         model/rsvp-qos-forwarder.cc
+        model/rsvp-qos-state.cc
+        model/rsvp-session-queue-disc.cc
         model/rsvp-tagged-udp-client.cc
         model/rsvp-tagged-udp-server.cc
         model/rsvp-mr-udp-receiver.cc
@@ -10,12 +12,15 @@ build_lib(
         model/rsvp-header.cc
         model/rsvp-route-provider.cc
         model/ospf-rsvp-route-provider.cc
+        model/rsvp-verify-log.cc
         helper/rsvp-app-helper.cc
         helper/rsvp-scenario-helper.cc
         helper/rsvp-mr-path-installer.cc
     HEADER_FILES
         model/rsvp-flow-tag.h
         model/rsvp-qos-forwarder.h
+        model/rsvp-qos-state.h
+        model/rsvp-session-queue-disc.h
         model/rsvp-tagged-udp-client.h
         model/rsvp-tagged-udp-server.h
         model/rsvp-mr-udp-receiver.h
@@ -23,6 +28,7 @@ build_lib(
         model/rsvp-header.h
         model/rsvp-route-provider.h
         model/ospf-rsvp-route-provider.h
+        model/rsvp-verify-log.h
         helper/rsvp-app-helper.h
         helper/rsvp-scenario-helper.h
         helper/rsvp-mr-path-installer.h
@@ -33,6 +39,7 @@ build_lib(
         ${libinternet}
         ${libpoint-to-point}
         ${libospf}
+        ${libtraffic-control}
     TEST_SOURCES
         test/rsvp-test-suite.cc
         test/rsvp-functional-test.cc

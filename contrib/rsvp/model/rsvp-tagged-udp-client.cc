@@ -4,6 +4,7 @@
 
 #include "rsvp-app.h"
 #include "rsvp-flow-tag.h"
+#include "rsvp-verify-log.h"
 
 #include "ns3/address.h"
 #include "ns3/boolean.h"
@@ -11,6 +12,8 @@
 #include "ns3/double.h"
 #include "ns3/inet-socket-address.h"
 #include "ns3/inet6-socket-address.h"
+#include "ns3/ipv4.h"
+#include "ns3/ipv4-address.h"
 #include "ns3/log.h"
 #include "ns3/packet.h"
 #include "ns3/random-variable-stream.h"
@@ -20,6 +23,7 @@
 #include "ns3/udp-socket-factory.h"
 
 #include <algorithm>
+#include <map>
 #include <vector>
 
 namespace ns3
@@ -198,6 +202,16 @@ RsvpTaggedUdpClient::StopApplication()
     {
         m_socket->Close();
     }
+
+    // Close all per-path sockets
+    for (auto& kv : m_pathSockets)
+    {
+        if (kv.second)
+        {
+            kv.second->Close();
+        }
+    }
+    m_pathSockets.clear();
 }
 
 void
@@ -218,6 +232,18 @@ RsvpTaggedUdpClient::SendPacket()
     else if (m_rsvpApp)
     {
         pathIds = m_rsvpApp->GetMrEstablishedPathIds(m_sessionId, m_mrGroupId);
+
+        // VERIFICATION LOG: Data plane using established pathIds
+        std::cout << "[VERIFY-DATA-PLANE-PATHS] time=" << Simulator::Now().GetSeconds()
+                  << " baseSessionId=" << m_sessionId
+                  << " mrGroupId=" << m_mrGroupId
+                  << " establishedPathIds=[";
+        for (size_t i = 0; i < pathIds.size(); ++i)
+        {
+            if (i > 0) std::cout << ",";
+            std::cout << pathIds[i];
+        }
+        std::cout << "] count=" << pathIds.size() << std::endl;
     }
 
     uint32_t replicaCount = 1u;
@@ -268,7 +294,109 @@ RsvpTaggedUdpClient::SendPacket()
         flowTag.SetMrReplicaCount(replicaCount);
         packet->AddPacketTag(flowTag);
 
-        m_socket->Send(packet);
+        // VERIFICATION LOG: Building data replica with RsvpFlowTag
+        if (m_enableMrRsvp && m_originalTxPackets <= 3)
+        {
+            if (RsvpVerifyLog::IsMrDataEnabled())
+            {
+                std::cout << "[VERIFY-DATA-REPLICA-BUILD] time=" << Simulator::Now().GetSeconds()
+                          << " baseSessionId=" << m_sessionId
+                          << " childSessionId=" << sessionId
+                          << " mrGroupId=" << m_mrGroupId
+                          << " pathId=" << pathId
+                          << " mrSequence=" << m_mrSequence
+                          << " replicaCount=" << replicaCount
+                          << " hasRsvpFlowTag=true"
+                          << " flowTagIsReserved=" << (m_isReserved ? "true" : "false")
+                          << " packetSize=" << packet->GetSize() << std::endl;
+            }
+        }
+
+        // Set DSCP for device-layer classification
+        // Use childSessionId encoded in DSCP (6 bits, values 0-63)
+        // For MR: encode pathId in lower 2 bits, baseSessionId in upper 4 bits
+        uint8_t dscp = 0;
+        if (m_isReserved && m_enableMrRsvp)
+        {
+            // DSCP encoding: [baseSessionId:4][pathId:2]
+            // This allows QueueDisc to extract both baseSessionId and pathId
+            dscp = ((m_sessionId & 0x0F) << 2) | (pathId & 0x03);
+        }
+
+        SocketIpTosTag tosTag;
+        tosTag.SetTos(dscp << 2); // DSCP is upper 6 bits of ToS byte
+        packet->AddPacketTag(tosTag);
+
+        // Per-path routing: lookup next-hop and use dedicated socket
+        Ipv4Address nextHop = Ipv4Address::GetAny();
+        Ptr<Socket> socketToUse = m_socket;
+        int sendResult = -1;
+        uint32_t outInterface = 0;
+
+        if (m_enableMrRsvp && m_rsvpApp &&
+            m_rsvpApp->LookupMrDownstreamNextHop(m_mrGroupId, pathId, nextHop) &&
+            nextHop != Ipv4Address::GetAny())
+        {
+            // Use per-path socket with explicit next-hop
+            socketToUse = GetOrCreateSocketForPath(pathId, nextHop);
+            if (socketToUse)
+            {
+                // Set DSCP on socket before sending
+                socketToUse->SetIpTos(dscp << 2);
+
+                sendResult = socketToUse->Send(packet);
+
+                // Determine outgoing interface from node's IPv4
+                Ptr<Node> node = GetNode();
+                Ptr<Ipv4> ipv4 = node->GetObject<Ipv4>();
+                if (ipv4)
+                {
+                    for (uint32_t i = 0; i < ipv4->GetNInterfaces(); ++i)
+                    {
+                        for (uint32_t j = 0; j < ipv4->GetNAddresses(i); ++j)
+                        {
+                            Ipv4InterfaceAddress addr = ipv4->GetAddress(i, j);
+                            if (addr.GetLocal().CombineMask(addr.GetMask()) ==
+                                nextHop.CombineMask(addr.GetMask()))
+                            {
+                                outInterface = i;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            // Fallback to default socket
+            sendResult = m_socket->Send(packet);
+        }
+
+        // VERIFICATION LOG: Sending data replica with per-path routing
+        if (m_enableMrRsvp && m_originalTxPackets <= 3)
+        {
+            if (RsvpVerifyLog::IsMrDataEnabled())
+            {
+                std::cout << "[VERIFY-DATA-REPLICA-SEND] time=" << Simulator::Now().GetSeconds()
+                          << " baseSessionId=" << m_sessionId
+                          << " childSessionId=" << sessionId
+                          << " mrGroupId=" << m_mrGroupId
+                          << " pathId=" << pathId
+                          << " mrSequence=" << m_mrSequence
+                          << " nextHopAddress=" << nextHop
+                          << " outgoingInterface=" << outInterface
+                          << " dscp=" << (uint32_t)dscp
+                          << " sendResult=" << sendResult;
+            }
+
+            if (nextHop == Ipv4Address::GetAny())
+            {
+                std::cout << " WARNING=no_nexthop_found_using_default_socket";
+            }
+            std::cout << std::endl;
+        }
+
         ++m_replicaTxPackets;
     }
     if (m_enableMrRsvp)
@@ -320,6 +448,93 @@ RsvpTaggedUdpClient::BuildRemote() const
 
     NS_ABORT_MSG("RemoteAddress must be an InetSocketAddress or Inet6SocketAddress");
     return Address();
+}
+
+} // namespace ns3
+namespace ns3
+{
+
+Ptr<Socket>
+RsvpTaggedUdpClient::GetOrCreateSocketForPath(uint32_t pathId, const Ipv4Address& nextHop)
+{
+    // Check if socket already exists for this path
+    auto it = m_pathSockets.find(pathId);
+    if (it != m_pathSockets.end() && it->second)
+    {
+        return it->second;
+    }
+
+    // Create new socket for this path
+    Ptr<Socket> socket = Socket::CreateSocket(GetNode(), UdpSocketFactory::GetTypeId());
+    if (!socket)
+    {
+        NS_LOG_ERROR("Failed to create socket for pathId=" << pathId);
+        return nullptr;
+    }
+
+    // Bind to local address on the interface toward nextHop
+    Ptr<Node> node = GetNode();
+    Ptr<Ipv4> ipv4 = node->GetObject<Ipv4>();
+    if (!ipv4)
+    {
+        NS_LOG_ERROR("Node has no IPv4 object");
+        return nullptr;
+    }
+
+    // Find the interface that can reach nextHop
+    Ipv4Address localAddr = Ipv4Address::GetAny();
+    for (uint32_t i = 0; i < ipv4->GetNInterfaces(); ++i)
+    {
+        if (i == 0) continue; // Skip loopback
+
+        for (uint32_t j = 0; j < ipv4->GetNAddresses(i); ++j)
+        {
+            Ipv4InterfaceAddress ifaceAddr = ipv4->GetAddress(i, j);
+            Ipv4Address addr = ifaceAddr.GetLocal();
+            Ipv4Mask mask = ifaceAddr.GetMask();
+
+            // Check if nextHop is on this subnet
+            if (addr.CombineMask(mask) == nextHop.CombineMask(mask))
+            {
+                localAddr = addr;
+                break;
+            }
+        }
+        if (localAddr != Ipv4Address::GetAny())
+        {
+            break;
+        }
+    }
+
+    if (localAddr == Ipv4Address::GetAny())
+    {
+        NS_LOG_WARN("Could not find local address for nextHop=" << nextHop);
+        return nullptr;
+    }
+
+    // Bind socket to local address
+    InetSocketAddress local = InetSocketAddress(localAddr, 0);
+    if (socket->Bind(local) < 0)
+    {
+        NS_LOG_ERROR("Failed to bind socket to " << localAddr);
+        return nullptr;
+    }
+
+    // Connect to remote receiver (not nextHop, but final destination)
+    if (socket->Connect(BuildRemote()) < 0)
+    {
+        NS_LOG_ERROR("Failed to connect socket");
+        return nullptr;
+    }
+
+    // Store socket for reuse
+    m_pathSockets[pathId] = socket;
+
+    NS_LOG_INFO("Created socket for pathId=" << pathId
+                << " localAddr=" << localAddr
+                << " nextHop=" << nextHop);
+
+    return socket;
 }
 
 } // namespace ns3

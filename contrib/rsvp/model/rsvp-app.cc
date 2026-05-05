@@ -3,11 +3,14 @@
 
 #include "ospf-rsvp-route-provider.h"
 #include "rsvp-qos-forwarder.h"
+#include "rsvp-qos-state.h"
 #include "rsvp-route-provider.h"
 #include "rsvp-header.h"
+#include "rsvp-verify-log.h"
 #include "ns3/rsvp-mr-path-installer.h"
 
 #include "ns3/boolean.h"
+#include "ns3/data-rate.h"
 #include "ns3/inet-socket-address.h"
 #include "ns3/ipv4.h"
 #include "ns3/log.h"
@@ -211,7 +214,12 @@ RsvpApp::GetTypeId(void)
                           BooleanValue(false),
                           MakeBooleanAccessor(&RsvpApp::SetPadMissingMrPathsWithPrimary,
                                               &RsvpApp::GetPadMissingMrPathsWithPrimary),
-                          MakeBooleanChecker());
+                          MakeBooleanChecker())
+            .AddAttribute("MrSetupMode",
+                          "MR-RSVP setup mode: 0=INSTALL_ONLY (direct install), 1=SIGNAL_PER_PATH (per-subpath signaling).",
+                          UintegerValue(0),
+                          MakeUintegerAccessor(&RsvpApp::m_mrSetupMode),
+                          MakeUintegerChecker<uint32_t>(0, 1));
     return tid;
 }
 
@@ -232,6 +240,7 @@ RsvpApp::RsvpApp()
       m_mrMinActivePaths(1),
       m_mrStrictPathCount(false),
       m_padMissingMrPathsWithPrimary(false),
+      m_mrSetupMode(INSTALL_ONLY),
       m_requestedBandwidth(3),
       m_totalCapacity(5),
       m_reservedCapacity(0),
@@ -247,6 +256,7 @@ RsvpApp::RsvpApp()
       m_parseErrorPathErrSentCount(0),
       m_parseErrorResvErrSentCount(0),
       m_qosForwarder(nullptr),
+      m_qosState(nullptr),
       m_routeProvider(nullptr)
 {
     NS_LOG_FUNCTION(this);
@@ -375,6 +385,18 @@ void
 RsvpApp::SetPadMissingMrPathsWithPrimary(bool enabled)
 {
     m_padMissingMrPathsWithPrimary = enabled;
+}
+
+RsvpApp::MrSetupMode
+RsvpApp::GetMrSetupMode() const
+{
+    return m_mrSetupMode;
+}
+
+void
+RsvpApp::SetMrSetupMode(MrSetupMode mode)
+{
+    m_mrSetupMode = mode;
 }
 
 std::string
@@ -560,6 +582,67 @@ RsvpApp::SetQosForwarder(Ptr<RsvpQosForwarder> forwarder)
 }
 
 void
+RsvpApp::SetQosState(Ptr<RsvpQosState> qosState)
+{
+    m_qosState = qosState;
+
+    if (!m_qosState || m_role != ROUTER)
+    {
+        return;
+    }
+
+    for (const auto& state : m_resvStates)
+    {
+        if (state.reservedBandwidth == 0)
+        {
+            continue;
+        }
+
+        if (!state.usesInterfaceAdmission || state.outgoingInterface == RSVP_INVALID_INTERFACE)
+        {
+            continue;
+        }
+
+        const DataRate rate(static_cast<uint64_t>(state.reservedBandwidth) * 1000ull);
+        Ipv4Address senderAddr = Ipv4Address::GetAny();
+        auto pathIt = std::find_if(m_pathStates.begin(), m_pathStates.end(),
+                                   [&](const PathState& ps) { return ps.sessionId == state.sessionId; });
+        if (pathIt != m_pathStates.end())
+        {
+            senderAddr = pathIt->sender;
+        }
+
+        m_qosState->AddOrUpdateReservation(state.outgoingInterface,
+                                           state.sessionId,
+                                           rate,
+                                           senderAddr,
+                                           state.receiver,
+                                           state.mrGroupId,
+                                           state.mrPathId);
+
+        // VERIFICATION LOG: QoS state installation
+        if (RsvpVerifyLog::IsRsvpControlEnabled())
+        {
+            if (RsvpVerifyLog::IsRsvpControlEnabled())
+            {
+                std::cout << "[VERIFY-QOS-STATE-INSTALL] time=" << Simulator::Now().GetSeconds()
+                          << " nodeId=" << GetNode()->GetId()
+                          << " interface=" << state.outgoingInterface
+                          << " childSessionId=" << state.sessionId
+                          << " pathId=" << state.mrPathId
+                          << " rate=" << rate << std::endl;
+            }
+        }
+    }
+}
+
+Ptr<RsvpQosState>
+RsvpApp::GetQosState() const
+{
+    return m_qosState;
+}
+
+void
 RsvpApp::SetRouteProvider(Ptr<RsvpRouteProvider> provider)
 {
     m_routeProvider = provider;
@@ -703,7 +786,7 @@ RsvpApp::ResolveDownstreamRoute(Ipv4Address destination, const std::string& cont
 {
     // RSVP 不负责路径计算。本函数只消费 RouteProvider 给出的下一跳，
     // 若 provider 不可用或查询失败，再回退到静态 downstream 地址。
-    // 该设计用于隔离“控制面状态机”与“具体路由协议实现”。
+    // 该设计用于隔离"控制面状态机"与"具体路由协议实现"。
     DownstreamRouteDecision decision;
     const Ipv4Address fallback = m_downstreamAddress;
     const Ipv4Address zero("0.0.0.0");
@@ -1654,13 +1737,43 @@ RsvpApp::StartApplication()
     if (!m_socket)
     {
         m_socket = Socket::CreateSocket(GetNode(), UdpSocketFactory::GetTypeId());
+
+        // All roles (SENDER, ROUTER, RECEIVER) bind to RSVP port
+        // SENDER needs to receive RESV messages on this port
         if (m_socket->Bind(InetSocketAddress(Ipv4Address::GetAny(), m_port)) < 0)
         {
             NS_LOG_ERROR("RsvpApp bind failed on node " << GetNode()->GetId());
             m_running = false;
             return;
         }
+
+        // Enable socket to receive packets sent to any interface address on this node
+        m_socket->SetAllowBroadcast(true);
+        m_socket->SetRecvPktInfo(true);
+
         m_socket->SetRecvCallback(MakeCallback(&RsvpApp::HandleRead, this));
+
+        // VERIFICATION LOG: RSVP app started and socket bound
+        std::string roleStr = (m_role == SENDER) ? "SENDER" : (m_role == RECEIVER) ? "RECEIVER" : "ROUTER";
+        Address boundAddr;
+        m_socket->GetSockName(boundAddr);
+        uint16_t boundPort = 0;
+        if (InetSocketAddress::IsMatchingType(boundAddr))
+        {
+            boundPort = InetSocketAddress::ConvertFrom(boundAddr).GetPort();
+        }
+        if (RsvpVerifyLog::IsRsvpControlEnabled())
+        {
+            std::cout << "[VERIFY-RSVP-START] time=" << Simulator::Now().GetSeconds()
+                      << " node=" << GetNode()->GetId()
+                      << " role=" << roleStr
+                      << " boundPort=" << boundPort
+                      << " rsvpPort=" << m_port
+                      << " sessionId=" << m_sessionId
+                      << " enableMrRsvp=" << (m_enableMrRsvp ? "true" : "false")
+                      << " mrSetupMode=" << (m_mrSetupMode == SIGNAL_PER_PATH ? "SIGNAL_PER_PATH" : "INSTALL_ONLY")
+                      << std::endl;
+        }
     }
 
     ScheduleSoftStateCheck();
@@ -1736,6 +1849,24 @@ RsvpApp::HandleRead(Ptr<Socket> socket)
             continue;
         }
 
+        // VERIFICATION LOG: Packet received at socket level
+        Ipv4Address fromAddr = Ipv4Address::GetAny();
+        if (InetSocketAddress::IsMatchingType(from))
+        {
+            fromAddr = InetSocketAddress::ConvertFrom(from).GetIpv4();
+        }
+        if (RsvpVerifyLog::IsHighFreqEnabled())
+        {
+            if (RsvpVerifyLog::IsHighFreqEnabled())
+            {
+                std::cout << "[VERIFY-RSVP-RECV] time=" << Simulator::Now().GetSeconds()
+                          << " node=" << GetNode()->GetId()
+                          << " fromAddr=" << fromAddr
+                          << " packetSize=" << packet->GetSize()
+                          << std::endl;
+            }
+        }
+
         RsvpHeader header;
         if (packet->GetSize() < RsvpHeader::COMMON_HEADER_SIZE)
         {
@@ -1759,6 +1890,33 @@ RsvpApp::HandleRead(Ptr<Socket> socket)
             HandleParseErrorFeedback(header, previousHop);
             continue;
         }
+
+        // VERIFICATION LOG: Header parsed successfully
+        std::string msgTypeStr;
+        switch (header.GetMessageType())
+        {
+        case RsvpHeader::PATH: msgTypeStr = "PATH"; break;
+        case RsvpHeader::RESV: msgTypeStr = "RESV"; break;
+        case RsvpHeader::PATH_ERR: msgTypeStr = "PATH_ERR"; break;
+        case RsvpHeader::RESV_ERR: msgTypeStr = "RESV_ERR"; break;
+        case RsvpHeader::PATH_TEAR: msgTypeStr = "PATH_TEAR"; break;
+        case RsvpHeader::RESV_TEAR: msgTypeStr = "RESV_TEAR"; break;
+        default: msgTypeStr = "UNKNOWN"; break;
+        }
+        if (RsvpVerifyLog::IsHighFreqEnabled())
+        {
+            std::cout << "[VERIFY-RSVP-HEADER] time=" << Simulator::Now().GetSeconds()
+                      << " node=" << GetNode()->GetId()
+                      << " messageType=" << msgTypeStr
+                      << " sessionId=" << header.GetSessionId()
+                      << " mrEnabled=" << (header.GetMrEnabled() ? "true" : "false")
+                      << " baseSessionId=" << (header.GetSessionId() / 100)
+                      << " mrGroupId=" << header.GetMrGroupId()
+                      << " pathId=" << header.GetMrPathId()
+                      << " pathCount=" << header.GetMrPathCount()
+                      << std::endl;
+        }
+
         HandleIncomingHeader(header, previousHop);
     }
 }
@@ -1907,6 +2065,21 @@ RsvpApp::HandlePathMessage(const RsvpHeader& header, Ipv4Address previousHop)
     const bool isReceiver = IsSessionReceiver(header);
     const bool isSender = IsSessionSender(header);
 
+    // VERIFICATION LOG: PATH message handling
+    std::string roleStr = isSender ? "SENDER" : isReceiver ? "RECEIVER" : "ROUTER";
+    if (RsvpVerifyLog::IsRsvpControlEnabled())
+    {
+        std::cout << "[VERIFY-PATH-HANDLE] time=" << Simulator::Now().GetSeconds()
+                  << " node=" << GetNode()->GetId()
+                  << " role=" << roleStr
+                  << " sessionId=" << header.GetSessionId()
+                  << " mrEnabled=" << (header.GetMrEnabled() ? "true" : "false")
+                  << " pathId=" << header.GetMrPathId()
+                  << " receiverAddr=" << header.GetReceiver()
+                  << " isReceiver=" << (isReceiver ? "true" : "false")
+                  << std::endl;
+    }
+
     if (isReceiver)
     {
         NS_LOG_INFO(NowString() << " Receiver received Path: session=" << header.GetSessionId());
@@ -1951,6 +2124,67 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
         {
             m_qosForwarder->AddProtectedSession(header.GetSessionId(), header.GetRequestedBandwidth());
         }
+
+        // Install QoS state on sender's outgoing interface for device-layer classification
+        if (m_qosState && header.GetMrEnabled())
+        {
+            // For MR-RSVP sender, find the outgoing interface for this pathId
+            Ipv4Address nextHop;
+            if (LookupMrDownstreamNextHop(header.GetMrGroupId(), header.GetMrPathId(), nextHop) &&
+                nextHop != Ipv4Address::GetAny())
+            {
+                // Find the interface that can reach nextHop
+                Ptr<Ipv4> ipv4 = GetNode()->GetObject<Ipv4>();
+                if (ipv4)
+                {
+                    uint32_t outInterface = RSVP_INVALID_INTERFACE;
+                    for (uint32_t i = 0; i < ipv4->GetNInterfaces(); ++i)
+                    {
+                        if (i == 0) continue; // Skip loopback
+                        for (uint32_t j = 0; j < ipv4->GetNAddresses(i); ++j)
+                        {
+                            Ipv4InterfaceAddress ifaceAddr = ipv4->GetAddress(i, j);
+                            Ipv4Address addr = ifaceAddr.GetLocal();
+                            Ipv4Mask mask = ifaceAddr.GetMask();
+                            if (addr.CombineMask(mask) == nextHop.CombineMask(mask))
+                            {
+                                outInterface = i;
+                                break;
+                            }
+                        }
+                        if (outInterface != RSVP_INVALID_INTERFACE)
+                        {
+                            break;
+                        }
+                    }
+
+                    if (outInterface != RSVP_INVALID_INTERFACE)
+                    {
+                        const DataRate rate(static_cast<uint64_t>(header.GetRequestedBandwidth()) * 1000ull);
+                        m_qosState->AddOrUpdateReservation(outInterface,
+                                                         header.GetSessionId(),
+                                                         rate,
+                                                         header.GetSender(),
+                                                         header.GetReceiver(),
+                                                         header.GetMrGroupId(),
+                                                         header.GetMrPathId());
+
+                        // VERIFICATION LOG: QoS state installation on sender
+                        if (RsvpVerifyLog::IsRsvpControlEnabled())
+                        {
+                            std::cout << "[VERIFY-QOS-STATE-INSTALL] time=" << Simulator::Now().GetSeconds()
+                                      << " nodeId=" << GetNode()->GetId()
+                                      << " interface=" << outInterface
+                                      << " childSessionId=" << header.GetSessionId()
+                                      << " pathId=" << header.GetMrPathId()
+                                      << " rate=" << rate
+                                      << " reason=SENDER_RESV_SUCCESS" << std::endl;
+                        }
+                    }
+                }
+            }
+        }
+
         if (m_enableMrRsvp && !header.GetMrEnabled())
         {
             const auto installedPathIds = GetMrEstablishedPathIds(header.GetSessionId(), m_mrGroupId);
@@ -2000,6 +2234,42 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
     if (CanAdmitReservation(
             header, requested, candidateReserved, usesInterfaceAdmission, admissionInterface))
     {
+        // VERIFICATION LOG: Admission control SUCCESS
+        if (usesInterfaceAdmission)
+        {
+            const uint32_t capacity = GetInterfaceCapacity(admissionInterface);
+            const uint32_t available = (capacity > candidateReserved) ? (capacity - candidateReserved) : 0;
+            if (RsvpVerifyLog::IsRsvpControlEnabled())
+            {
+                std::cout << "[VERIFY-ADMISSION-SUCCESS] time=" << Simulator::Now().GetSeconds()
+                          << " node=" << GetNode()->GetId()
+                          << " childSessionId=" << header.GetSessionId()
+                          << " baseSessionId=" << (header.GetSessionId() / 100)
+                          << " pathId=" << (header.GetMrEnabled() ? header.GetMrPathId() : 0)
+                          << " interface=" << admissionInterface
+                          << " requested=" << requested
+                          << " capacity=" << capacity
+                          << " reserved=" << candidateReserved
+                          << " available=" << available << std::endl;
+            }
+        }
+        else
+        {
+            if (RsvpVerifyLog::IsRsvpControlEnabled())
+            {
+                std::cout << "[VERIFY-ADMISSION-SUCCESS] time=" << Simulator::Now().GetSeconds()
+                          << " node=" << GetNode()->GetId()
+                          << " childSessionId=" << header.GetSessionId()
+                          << " baseSessionId=" << (header.GetSessionId() / 100)
+                          << " pathId=" << (header.GetMrEnabled() ? header.GetMrPathId() : 0)
+                          << " interface=TOTAL"
+                          << " requested=" << requested
+                          << " capacity=" << m_totalCapacity
+                          << " reserved=" << candidateReserved
+                          << " available=" << (m_totalCapacity - candidateReserved) << std::endl;
+            }
+        }
+
         if (usesInterfaceAdmission)
         {
             if (hadExistingState && !oldUsedInterfaceAdmission && oldReservedBandwidth > 0)
@@ -2037,6 +2307,28 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
         }
 
         RefreshResvState(header, requested, admissionInterface, usesInterfaceAdmission);
+        if (usesInterfaceAdmission && m_qosState)
+        {
+            const DataRate rate(static_cast<uint64_t>(requested) * 1000ull);
+            m_qosState->AddOrUpdateReservation(admissionInterface,
+                                             header.GetSessionId(),
+                                             rate,
+                                             header.GetSender(),
+                                             header.GetReceiver(),
+                                             header.GetMrGroupId(),
+                                             header.GetMrPathId());
+
+            // VERIFICATION LOG: QoS state installation (transit node)
+            if (RsvpVerifyLog::IsRsvpControlEnabled())
+            {
+                std::cout << "[VERIFY-QOS-STATE-INSTALL] time=" << Simulator::Now().GetSeconds()
+                          << " nodeId=" << GetNode()->GetId()
+                          << " interface=" << admissionInterface
+                          << " childSessionId=" << header.GetSessionId()
+                          << " pathId=" << header.GetMrPathId()
+                          << " rate=" << rate << std::endl;
+            }
+        }
         if (m_qosForwarder)
         {
             if (header.GetReceiver() != Ipv4Address::GetAny())
@@ -2056,12 +2348,66 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
                 {
                     nextHop = pathStateIt->downstreamNextHop;
                 }
+
+                // VERIFICATION LOG: Installing protected session with interface admission
+                if (RsvpVerifyLog::IsRsvpControlEnabled())
+                {
+                    std::cout << "[VERIFY-INSTALL-SESSION] time=" << Simulator::Now().GetSeconds()
+                              << " node=" << GetNode()->GetId()
+                              << " childSessionId=" << header.GetSessionId()
+                              << " baseSessionId=" << (header.GetSessionId() / 100)
+                              << " pathId=" << (header.GetMrEnabled() ? header.GetMrPathId() : 0)
+                              << " bandwidth=" << requested
+                              << " interface=" << qosOutgoingInterface
+                              << " nextHop=" << nextHop << std::endl;
+                }
+
                 m_qosForwarder->AddProtectedSession(
                     header.GetSessionId(), requested, qosOutgoingInterface, nextHop, true);
             }
             else
             {
+                // VERIFICATION LOG: Installing protected session with total capacity
+                if (RsvpVerifyLog::IsRsvpControlEnabled())
+                {
+                    std::cout << "[VERIFY-INSTALL-SESSION] time=" << Simulator::Now().GetSeconds()
+                              << " node=" << GetNode()->GetId()
+                              << " childSessionId=" << header.GetSessionId()
+                              << " baseSessionId=" << (header.GetSessionId() / 100)
+                              << " pathId=" << (header.GetMrEnabled() ? header.GetMrPathId() : 0)
+                              << " bandwidth=" << requested
+                              << " interface=TOTAL" << std::endl;
+                }
+
                 m_qosForwarder->AddProtectedSession(header.GetSessionId(), requested);
+            }
+
+            // In SIGNAL_PER_PATH mode, register MR path only after RESV succeeds
+            if (header.GetMrEnabled() && m_mrSetupMode == SIGNAL_PER_PATH)
+            {
+                auto pathStateIt = FindPathState(header.GetSessionId(), header.GetSender());
+                if (pathStateIt != m_pathStates.end() && pathStateIt->mrEnabled)
+                {
+                    // VERIFICATION LOG: Registering MR path after RESV success
+                    if (RsvpVerifyLog::IsRsvpControlEnabled())
+                    {
+                        std::cout << "[VERIFY-REGISTER-MR-PATH] time=" << Simulator::Now().GetSeconds()
+                                  << " node=" << GetNode()->GetId()
+                                  << " childSessionId=" << header.GetSessionId()
+                                  << " baseSessionId=" << pathStateIt->baseSessionId
+                                  << " mrGroupId=" << pathStateIt->mrGroupId
+                                  << " pathId=" << pathStateIt->mrPathId
+                                  << " nextHop=" << pathStateIt->downstreamNextHop << std::endl;
+                    }
+
+                    m_qosForwarder->RegisterMrPath(pathStateIt->mrGroupId,
+                                                   pathStateIt->mrPathId,
+                                                   pathStateIt->downstreamNextHop);
+                    NS_LOG_INFO(NowString() << " Registered MR path after RESV success: group="
+                                            << pathStateIt->mrGroupId << " pathId=" << pathStateIt->mrPathId
+                                            << " nextHop=" << pathStateIt->downstreamNextHop
+                                            << " session=" << header.GetSessionId());
+                }
             }
         }
         if (usesInterfaceAdmission)
@@ -2083,6 +2429,7 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
     }
     else
     {
+        // VERIFICATION LOG: Admission control FAILED
         if (usesInterfaceAdmission)
         {
             const uint32_t existingOnInterface =
@@ -2098,6 +2445,22 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
             }
             const uint32_t capacity = GetInterfaceCapacity(admissionInterface);
             const uint32_t available = (capacity > baseReserved) ? (capacity - baseReserved) : 0;
+
+            if (RsvpVerifyLog::IsRsvpControlEnabled())
+            {
+                std::cout << "[VERIFY-ADMISSION-FAILED] time=" << Simulator::Now().GetSeconds()
+                          << " node=" << GetNode()->GetId()
+                          << " childSessionId=" << header.GetSessionId()
+                          << " baseSessionId=" << (header.GetSessionId() / 100)
+                          << " pathId=" << (header.GetMrEnabled() ? header.GetMrPathId() : 0)
+                          << " interface=" << admissionInterface
+                          << " requested=" << requested
+                          << " capacity=" << capacity
+                          << " reserved=" << baseReserved
+                          << " available=" << available
+                          << " reason=INSUFFICIENT_BANDWIDTH" << std::endl;
+            }
+
             NS_LOG_WARN(NowString() << " Admission rejected on interface=" << admissionInterface
                                     << " session=" << header.GetSessionId()
                                     << " requested=" << requested
@@ -2105,6 +2468,21 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
         }
         else
         {
+            if (RsvpVerifyLog::IsRsvpControlEnabled())
+            {
+                std::cout << "[VERIFY-ADMISSION-FAILED] time=" << Simulator::Now().GetSeconds()
+                          << " node=" << GetNode()->GetId()
+                          << " childSessionId=" << header.GetSessionId()
+                          << " baseSessionId=" << (header.GetSessionId() / 100)
+                          << " pathId=" << (header.GetMrEnabled() ? header.GetMrPathId() : 0)
+                          << " interface=TOTAL"
+                          << " requested=" << requested
+                          << " capacity=" << m_totalCapacity
+                          << " reserved=" << m_reservedCapacity
+                          << " available=" << (m_totalCapacity - m_reservedCapacity)
+                          << " reason=INSUFFICIENT_BANDWIDTH" << std::endl;
+            }
+
             NS_LOG_INFO(NowString() << " Admission rejected: session=" << header.GetSessionId()
                                     << " requested=" << requested
                                     << " reserved=" << m_reservedCapacity << "/" << m_totalCapacity);
@@ -2255,6 +2633,111 @@ RsvpApp::SendMrPathSet(uint32_t baseSessionId)
         return;
     }
 
+    // Check if we should use OSPF MR Provider mode (SIGNAL_PER_PATH)
+    Ptr<OspfRsvpRouteProvider> ospfProvider = DynamicCast<OspfRsvpRouteProvider>(m_routeProvider);
+    const bool useOspfMrProvider = (m_mrSetupMode == SIGNAL_PER_PATH && ospfProvider);
+
+    if (useOspfMrProvider)
+    {
+        // SIGNAL_PER_PATH mode: Build MR paths from OSPF, then send PATH for each
+        uint32_t dstNodeId = 0;
+        if (!ResolveNodeIdByAddress(receiverAddress, dstNodeId))
+        {
+            NS_LOG_WARN(NowString() << " MR sender cannot resolve receiver node ID for receiver="
+                                    << receiverAddress);
+            return;
+        }
+
+        Ptr<Node> node = GetNode();
+        if (!node)
+        {
+            NS_LOG_WARN(NowString() << " MR sender node is null");
+            return;
+        }
+        const uint32_t srcNodeId = node->GetId();
+        const uint32_t requestedPathCount = std::max<uint32_t>(1u, std::min<uint32_t>(3u, m_mrTargetPathCount));
+
+        // Build MR paths using OSPF
+        const bool buildOk = ospfProvider->BuildMrPaths(srcNodeId, dstNodeId, requestedPathCount);
+        if (!buildOk)
+        {
+            NS_LOG_WARN(NowString() << " MR sender BuildMrPaths failed for src=" << srcNodeId
+                                    << " dst=" << dstNodeId << " requestedPathCount=" << requestedPathCount);
+        }
+
+        // Send PATH for each available MR path
+        m_mrSenderPathNextHop.clear();
+        uint32_t sentPathCount = 0;
+        for (uint32_t pathId = 1; pathId <= requestedPathCount; ++pathId)
+        {
+            if (!ospfProvider->HasMrPath(srcNodeId, dstNodeId, pathId))
+            {
+                NS_LOG_INFO(NowString() << " MR sender: no path available for pathId=" << pathId);
+                continue;
+            }
+
+            const auto entries = ospfProvider->GetMrPathEntries(srcNodeId, dstNodeId, pathId);
+            if (entries.empty())
+            {
+                NS_LOG_WARN(NowString() << " MR sender: empty path entries for pathId=" << pathId);
+                continue;
+            }
+
+            const Ipv4Address nextHop = entries.front().nextHopAddress;
+            if (nextHop == Ipv4Address::GetAny())
+            {
+                NS_LOG_WARN(NowString() << " MR sender: invalid next hop for pathId=" << pathId);
+                continue;
+            }
+
+            const uint32_t subSessionId = MakeMrSubSessionId(baseSessionId, pathId);
+
+            RsvpHeader header;
+            header.SetMessageType(RsvpHeader::PATH);
+            header.SetSessionId(subSessionId);
+            header.SetSender(ResolveSenderAddressForSession(baseSessionId));
+            header.SetReceiver(receiverAddress);
+            header.SetRequestedBandwidth(ResolveRequestedBandwidthForSession(baseSessionId));
+            header.SetErrorCode(RsvpHeader::NO_ERROR);
+            header.SetMrEnabled(true);
+            header.SetMrGroupId(m_mrGroupId);
+            header.SetMrPathCount(requestedPathCount);
+            header.SetMrPathId(pathId);
+            header.SetMrMode(RsvpHeader::MR_MODE_DUPLICATE);
+
+            m_mrSenderPathNextHop[MakeMrKey(m_mrGroupId, pathId)] = nextHop;
+            SendWithHeader(header, nextHop);
+            ++sentPathCount;
+
+            // VERIFICATION LOG: Per-subpath PATH sending
+            if (RsvpVerifyLog::IsRsvpControlEnabled())
+            {
+                std::cout << "[VERIFY-PATH-SEND] time=" << Simulator::Now().GetSeconds()
+                          << " node=" << GetNode()->GetId()
+                          << " baseSessionId=" << baseSessionId
+                          << " childSessionId=" << subSessionId
+                          << " mrGroupId=" << m_mrGroupId
+                          << " pathId=" << pathId
+                          << " pathCount=" << requestedPathCount
+                          << " requestedBandwidth=" << header.GetRequestedBandwidth()
+                          << " nextHop=" << nextHop
+                          << " mode=SIGNAL_PER_PATH" << std::endl;
+            }
+
+            NS_LOG_INFO(NowString() << " Sender sent MR Path (SIGNAL_PER_PATH): baseSession=" << baseSessionId
+                                    << " subSession=" << subSessionId << " group=" << m_mrGroupId
+                                    << " pathId=" << pathId << "/" << requestedPathCount
+                                    << " nextHop=" << nextHop);
+        }
+
+        if (sentPathCount == 0)
+        {
+            NS_LOG_WARN(NowString() << " MR sender: no PATH messages sent (no valid paths)");
+        }
+        return;
+    }
+
+    // INSTALL_ONLY mode (legacy): Use ECMP next hops
     std::vector<RsvpRouteProvider::RsvpNextHop> nextHops;
     if (m_routeProvider)
     {
@@ -2310,7 +2793,7 @@ RsvpApp::SendMrPathSet(uint32_t baseSessionId)
             m_qosForwarder->RegisterMrPath(m_mrGroupId, pathId, nextHop);
         }
         SendWithHeader(header, nextHop);
-        NS_LOG_INFO(NowString() << " Sender sent MR Path: baseSession=" << baseSessionId
+        NS_LOG_INFO(NowString() << " Sender sent MR Path (INSTALL_ONLY): baseSession=" << baseSessionId
                                 << " subSession=" << subSessionId << " group=" << m_mrGroupId
                                 << " pathId=" << pathId << "/" << pathCount
                                 << " nextHop=" << nextHop);
@@ -2327,7 +2810,7 @@ RsvpApp::SendPath()
         return;
     }
 
-    if (m_enableMrRsvp && !IsOspfMrProviderAvailable())
+    if (m_enableMrRsvp && IsOspfMrProviderAvailable())
     {
         SendMrPathSet(m_sessionId);
         ScheduleNextPath();
@@ -2375,7 +2858,7 @@ RsvpApp::SendPath(uint32_t sessionId)
         return;
     }
 
-    if (m_enableMrRsvp && sessionId == m_sessionId && !IsOspfMrProviderAvailable())
+    if (m_enableMrRsvp && sessionId == m_sessionId && IsOspfMrProviderAvailable())
     {
         SendMrPathSet(sessionId);
         return;
@@ -2691,6 +3174,10 @@ RsvpApp::RemoveResvState(uint32_t sessionId, bool dueToPathTear)
         {
             m_qosForwarder->RemoveProtectedSession(sessionId);
         }
+        if (m_role == ROUTER && m_qosState && !HasResvState(sessionId))
+        {
+            m_qosState->RemoveReservation(sessionId);
+        }
     }
 
     return removed;
@@ -2702,7 +3189,7 @@ RsvpApp::SendResv(const RsvpHeader& pathHeader)
     NS_LOG_FUNCTION(this);
 
     // RESV 按 previousHop 反向返回 sender。
-    // 这是简化 RSVP 中“沿 PathState 逆向回程”的核心机制。
+    // 这是简化 RSVP 中"沿 PathState 逆向回程"的核心机制。
     const Ipv4Address nextHop = ResolveUpstreamPreviousHop(pathHeader, "SendResv");
     if (nextHop == Ipv4Address::GetAny())
     {
@@ -2724,6 +3211,20 @@ RsvpApp::SendResv(const RsvpHeader& pathHeader)
         resvHeader.SetMrPathCount(pathHeader.GetMrPathCount());
         resvHeader.SetMrPathId(pathHeader.GetMrPathId());
         resvHeader.SetMrMode(pathHeader.GetMrMode());
+    }
+
+    // VERIFICATION LOG: Receiver sending RESV
+    if (RsvpVerifyLog::IsRsvpControlEnabled())
+    {
+        std::cout << "[VERIFY-RESV-SEND] time=" << Simulator::Now().GetSeconds()
+                  << " node=" << GetNode()->GetId()
+                  << " childSessionId=" << pathHeader.GetSessionId()
+                  << " baseSessionId=" << (pathHeader.GetSessionId() / 100)
+                  << " mrEnabled=" << (pathHeader.GetMrEnabled() ? "true" : "false")
+                  << " mrGroupId=" << pathHeader.GetMrGroupId()
+                  << " pathId=" << pathHeader.GetMrPathId()
+                  << " requestedBandwidth=" << resvHeader.GetRequestedBandwidth()
+                  << " nextHop=" << nextHop << std::endl;
     }
 
     SendWithHeader(resvHeader, nextHop);
@@ -2777,7 +3278,7 @@ RsvpApp::ForwardPath(const RsvpHeader& pathHeader)
 {
     NS_LOG_FUNCTION(this);
 
-    // 中间节点转发 PATH 前，先把“本节点到 receiver 的下游 nextHop/outgoingInterface”
+    // 中间节点转发 PATH 前，先把"本节点到 receiver 的下游 nextHop/outgoingInterface"
     // 写回 PathState，供后续 RESV 反向返回与 PathTear 正向释放复用。
     Ipv4Address receiverAddress = pathHeader.GetReceiver();
     if (receiverAddress == Ipv4Address::GetAny())
@@ -2785,23 +3286,137 @@ RsvpApp::ForwardPath(const RsvpHeader& pathHeader)
         receiverAddress = m_receiverAddress;
     }
 
-    const auto routeDecision = ResolveDownstreamRoute(receiverAddress, "PathForward");
-    if (!routeDecision.found || routeDecision.nextHop == Ipv4Address::GetAny())
+    // VERIFICATION LOG: ForwardPath attempt
+    if (RsvpVerifyLog::IsMrDataEnabled())
     {
-        NS_LOG_WARN(NowString() << " Router cannot forward PATH: session="
-                                << pathHeader.GetSessionId() << " receiver=" << receiverAddress
-                                << " downstream=" << m_downstreamAddress);
-        return;
+        std::cout << "[VERIFY-MR-PATH-FORWARD-ATTEMPT] time=" << Simulator::Now().GetSeconds()
+                  << " node=" << GetNode()->GetId()
+                  << " sessionId=" << pathHeader.GetSessionId()
+                  << " pathId=" << pathHeader.GetMrPathId()
+                  << " receiverAddr=" << receiverAddress
+                  << std::endl;
+    }
+
+    // Check if this is an MR-enabled PATH that should follow a specific pathId route
+    Ipv4Address nextHop = Ipv4Address::GetAny();
+    uint32_t interfaceIndex = RSVP_INVALID_INTERFACE;
+    bool usedMrRouting = false;
+
+    if (pathHeader.GetMrEnabled() && m_mrSetupMode == SIGNAL_PER_PATH)
+    {
+        Ptr<OspfRsvpRouteProvider> ospfProvider = DynamicCast<OspfRsvpRouteProvider>(m_routeProvider);
+        if (ospfProvider)
+        {
+            // Try to use MR-aware routing for this specific pathId
+            uint32_t srcNodeId = 0;
+            uint32_t dstNodeId = 0;
+            uint32_t currentNodeId = 0;
+
+            Ptr<Node> node = GetNode();
+            if (node && ResolveNodeIdByAddress(pathHeader.GetSender(), srcNodeId) &&
+                ResolveNodeIdByAddress(receiverAddress, dstNodeId))
+            {
+                currentNodeId = node->GetId();
+                const uint32_t pathId = pathHeader.GetMrPathId();
+
+                if (ospfProvider->LookupMrNextHop(srcNodeId, dstNodeId, pathId, currentNodeId, nextHop))
+                {
+                    usedMrRouting = true;
+
+                    // Resolve nextHop to interfaceIndex using route provider
+                    const auto routeDecision = ResolveDownstreamRoute(nextHop, "MrPathForward");
+                    if (routeDecision.found && routeDecision.interfaceIndex != RSVP_INVALID_INTERFACE)
+                    {
+                        interfaceIndex = routeDecision.interfaceIndex;
+                    }
+                    else
+                    {
+                        NS_LOG_WARN(NowString() << " MR PATH forward: cannot resolve interfaceIndex for nextHop="
+                                                << nextHop << " - outgoingInterface will be invalid");
+                    }
+
+                    // VERIFICATION LOG: MR PATH forwarding along specified pathId
+                    uint32_t nextHopNodeId = 0;
+                    if (ResolveNodeIdByAddress(nextHop, nextHopNodeId))
+                    {
+                        if (RsvpVerifyLog::IsMrDataEnabled())
+                        {
+                            std::cout << "[VERIFY-MR-PATH-FORWARD] time=" << Simulator::Now().GetSeconds()
+                                      << " node=" << currentNodeId
+                                      << " childSessionId=" << pathHeader.GetSessionId()
+                                      << " baseSessionId=" << (pathHeader.GetSessionId() / 100)
+                                      << " pathId=" << pathId
+                                      << " nextHopNode=" << nextHopNodeId
+                                      << " nextHopAddr=" << nextHop
+                                      << " interfaceIndex=" << interfaceIndex << std::endl;
+                        }
+                    }
+
+                    NS_LOG_INFO(NowString() << " Forward MR PATH using MR-aware routing: session="
+                                            << pathHeader.GetSessionId() << " pathId=" << pathId
+                                            << " currentNode=" << currentNodeId
+                                            << " nextHop=" << nextHop
+                                            << " interfaceIndex=" << interfaceIndex);
+                }
+                else
+                {
+                    // VERIFICATION ERROR: MR-aware routing failed
+                    std::cerr << "[VERIFY-ERROR-MR-NEXTHOP-LOOKUP-FAILED] time=" << Simulator::Now().GetSeconds()
+                              << " node=" << currentNodeId
+                              << " childSessionId=" << pathHeader.GetSessionId()
+                              << " pathId=" << pathId
+                              << " src=" << srcNodeId
+                              << " dst=" << dstNodeId << std::endl;
+
+                    NS_LOG_WARN(NowString() << " MR-aware routing lookup failed for pathId=" << pathId
+                                            << " src=" << srcNodeId << " dst=" << dstNodeId
+                                            << " currentNode=" << currentNodeId
+                                            << " - falling back to normal routing");
+                }
+            }
+        }
+    }
+
+    // Fall back to normal routing if MR routing not used
+    if (!usedMrRouting)
+    {
+        const auto routeDecision = ResolveDownstreamRoute(receiverAddress, "PathForward");
+        if (!routeDecision.found || routeDecision.nextHop == Ipv4Address::GetAny())
+        {
+            NS_LOG_WARN(NowString() << " Router cannot forward PATH: session="
+                                    << pathHeader.GetSessionId() << " receiver=" << receiverAddress
+                                    << " downstream=" << m_downstreamAddress);
+            return;
+        }
+        nextHop = routeDecision.nextHop;
+        interfaceIndex = routeDecision.interfaceIndex;
     }
 
     auto pathStateIt = FindPathState(pathHeader.GetSessionId(), pathHeader.GetSender());
     if (pathStateIt != m_pathStates.end())
     {
-        pathStateIt->nextHop = routeDecision.nextHop;
-        pathStateIt->downstreamNextHop = routeDecision.nextHop;
-        pathStateIt->outgoingInterface = routeDecision.interfaceIndex;
-        if (pathStateIt->mrEnabled && m_qosForwarder)
+        pathStateIt->nextHop = nextHop;
+        pathStateIt->downstreamNextHop = nextHop;
+        pathStateIt->outgoingInterface = interfaceIndex;
+
+        // VERIFICATION LOG: PathState outgoingInterface assignment
+        if (RsvpVerifyLog::IsMrDataEnabled())
         {
+            std::cout << "[VERIFY-PATH-STATE-INTERFACE] time=" << Simulator::Now().GetSeconds()
+                      << " node=" << GetNode()->GetId()
+                      << " childSessionId=" << pathHeader.GetSessionId()
+                      << " baseSessionId=" << (pathHeader.GetSessionId() / 100)
+                      << " pathId=" << (pathStateIt->mrEnabled ? pathStateIt->mrPathId : 0)
+                      << " nextHop=" << nextHop
+                      << " outgoingInterface=" << interfaceIndex
+                      << " hasInterfaceCapacity=" << (HasConfiguredInterfaceCapacity(interfaceIndex) ? "true" : "false")
+                      << " interfaceCapacity=" << (HasConfiguredInterfaceCapacity(interfaceIndex) ? GetInterfaceCapacity(interfaceIndex) : 0)
+                      << std::endl;
+        }
+
+        if (pathStateIt->mrEnabled && m_qosForwarder && m_mrSetupMode == INSTALL_ONLY)
+        {
+            // Only register MR path in INSTALL_ONLY mode (legacy behavior)
             m_qosForwarder->RegisterMrPath(pathStateIt->mrGroupId,
                                            pathStateIt->mrPathId,
                                            pathStateIt->downstreamNextHop);
@@ -2814,16 +3429,15 @@ RsvpApp::ForwardPath(const RsvpHeader& pathHeader)
                                 << " sender=" << pathHeader.GetSender());
     }
 
-    SendWithHeader(pathHeader, routeDecision.nextHop);
+    SendWithHeader(pathHeader, nextHop);
     NS_LOG_INFO(NowString() << " Forward PATH session=" << pathHeader.GetSessionId()
                             << " receiver=" << receiverAddress
-                            << " nextHop=" << routeDecision.nextHop
+                            << " nextHop=" << nextHop
                             << " outgoingInterface="
-                            << (routeDecision.interfaceIndex == RSVP_INVALID_INTERFACE
+                            << (interfaceIndex == RSVP_INVALID_INTERFACE
                                     ? std::string("invalid")
-                                    : std::to_string(routeDecision.interfaceIndex))
-                            << " usedRouteProvider="
-                            << (routeDecision.usedRouteProvider ? "true" : "false")
+                                    : std::to_string(interfaceIndex))
+                            << " usedMrRouting=" << (usedMrRouting ? "true" : "false")
                             << " fallbackDownstream=" << m_downstreamAddress);
 }
 
@@ -3109,11 +3723,66 @@ RsvpApp::CanAdmitReservation(const RsvpHeader& header,
         }
         candidateInterfaceReserved += requestedBandwidth;
         candidateReserved = candidateInterfaceReserved;
-        return candidateReserved <= GetInterfaceCapacity(admissionInterface);
+
+        const uint32_t interfaceCapacity = GetInterfaceCapacity(admissionInterface);
+        const uint32_t available = (interfaceCapacity >= (candidateReserved - requestedBandwidth))
+                                       ? (interfaceCapacity - (candidateReserved - requestedBandwidth))
+                                       : 0;
+        const bool admitted = candidateReserved <= interfaceCapacity;
+
+        // VERIFICATION LOG: Interface-level admission check
+        if (RsvpVerifyLog::IsRsvpControlEnabled())
+        {
+            std::cout << "[VERIFY-ADMISSION-CHECK] time=" << Simulator::Now().GetSeconds()
+                      << " node=" << GetNode()->GetId()
+                      << " childSessionId=" << header.GetSessionId()
+                      << " baseSessionId=" << (header.GetSessionId() / 100)
+                      << " pathId=" << (pathStateIt->mrEnabled ? pathStateIt->mrPathId : 0)
+                      << " outgoingInterface=" << admissionInterface
+                      << " mode=INTERFACE"
+                      << " requested=" << requestedBandwidth
+                      << " capacity=" << interfaceCapacity
+                      << " reserved=" << (candidateReserved - requestedBandwidth)
+                      << " available=" << available
+                      << " result=" << (admitted ? "SUCCESS" : "FAILED")
+                      << std::endl;
+        }
+
+        if (!admitted)
+        {
+            if (RsvpVerifyLog::IsRsvpControlEnabled())
+            {
+                std::cout << "[VERIFY-ADMISSION-FAILED] time=" << Simulator::Now().GetSeconds()
+                          << " node=" << GetNode()->GetId()
+                          << " childSessionId=" << header.GetSessionId()
+                          << " pathId=" << (pathStateIt->mrEnabled ? pathStateIt->mrPathId : 0)
+                          << " outgoingInterface=" << admissionInterface
+                          << " requested=" << requestedBandwidth
+                          << " capacity=" << interfaceCapacity
+                          << " reason=INSUFFICIENT_BANDWIDTH"
+                          << std::endl;
+            }
+        }
+
+        return admitted;
     }
 
     NS_LOG_INFO(NowString() << " No interface capacity for session=" << header.GetSessionId()
                             << ", fallback to total capacity admission");
+
+    // VERIFICATION LOG: Fallback to total capacity
+    if (RsvpVerifyLog::IsRsvpControlEnabled())
+    {
+        std::cout << "[VERIFY-ADMISSION-CHECK] time=" << Simulator::Now().GetSeconds()
+                  << " node=" << GetNode()->GetId()
+                  << " childSessionId=" << header.GetSessionId()
+                  << " baseSessionId=" << (header.GetSessionId() / 100)
+                  << " pathId=" << (header.GetMrEnabled() ? header.GetMrPathId() : 0)
+                  << " outgoingInterface=INVALID"
+                  << " mode=TOTAL"
+                  << " requested=" << requestedBandwidth
+                  << std::endl;
+    }
 
     const uint32_t existingBandwidth =
         GetReservedBandwidthForSession(header.GetSessionId(), header.GetReceiver());
@@ -3146,7 +3815,47 @@ RsvpApp::SendWithHeader(const RsvpHeader& header, Ipv4Address nextHop)
 
     Ptr<Packet> packet = Create<Packet>();
     packet->AddHeader(header);
-    m_socket->SendTo(packet, 0, InetSocketAddress(nextHop, m_port));
+
+    // Get socket's bound address for debugging
+    Address localAddr;
+    m_socket->GetSockName(localAddr);
+    Ipv4Address localIpv4 = Ipv4Address::GetAny();
+    uint16_t localPort = 0;
+    if (InetSocketAddress::IsMatchingType(localAddr))
+    {
+        InetSocketAddress inetAddr = InetSocketAddress::ConvertFrom(localAddr);
+        localIpv4 = inetAddr.GetIpv4();
+        localPort = inetAddr.GetPort();
+    }
+
+    int result = m_socket->SendTo(packet, 0, InetSocketAddress(nextHop, m_port));
+
+    // VERIFICATION LOG: Track actual UDP send
+    std::string msgTypeStr;
+    switch (header.GetMessageType())
+    {
+    case RsvpHeader::PATH: msgTypeStr = "PATH"; break;
+    case RsvpHeader::RESV: msgTypeStr = "RESV"; break;
+    case RsvpHeader::PATH_ERR: msgTypeStr = "PATH_ERR"; break;
+    case RsvpHeader::RESV_ERR: msgTypeStr = "RESV_ERR"; break;
+    case RsvpHeader::PATH_TEAR: msgTypeStr = "PATH_TEAR"; break;
+    case RsvpHeader::RESV_TEAR: msgTypeStr = "RESV_TEAR"; break;
+    default: msgTypeStr = "UNKNOWN"; break;
+    }
+    if (RsvpVerifyLog::IsHighFreqEnabled())
+    {
+        std::cout << "[VERIFY-UDP-SEND] time=" << Simulator::Now().GetSeconds()
+                  << " node=" << GetNode()->GetId()
+                  << " msgType=" << msgTypeStr
+                  << " sessionId=" << header.GetSessionId()
+                  << " localAddr=" << localIpv4
+                  << " localPort=" << localPort
+                  << " nextHop=" << nextHop
+                  << " destPort=" << m_port
+                  << " packetSize=" << packet->GetSize()
+                  << " sendResult=" << result
+                  << std::endl;
+    }
 }
 
 Ipv4Address

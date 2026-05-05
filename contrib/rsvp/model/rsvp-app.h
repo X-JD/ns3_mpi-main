@@ -21,6 +21,7 @@ namespace ns3
 class Socket;
 class RsvpHeader;
 class RsvpQosForwarder;
+class RsvpQosState;
 class RsvpRouteProvider;
 class OspfRsvpRouteProvider;
 
@@ -51,6 +52,18 @@ class RsvpApp : public Application
         SENDER,
         ROUTER,
         RECEIVER
+    };
+
+    /**
+     * \brief MR-RSVP setup mode.
+     *
+     * INSTALL_ONLY: Legacy mode - directly install forwarding state after path computation.
+     * SIGNAL_PER_PATH: New mode - trigger independent PATH/RESV signaling for each MR subpath.
+     */
+    enum MrSetupMode
+    {
+        INSTALL_ONLY = 0,
+        SIGNAL_PER_PATH = 1
     };
 
     /**
@@ -171,6 +184,9 @@ class RsvpApp : public Application
      * \note 该 forwarder 为应用层组件，不是 QueueDisc/NetDevice 层调度器。
      */
     void SetQosForwarder(Ptr<RsvpQosForwarder> forwarder);
+
+    void SetQosState(Ptr<RsvpQosState> qosState);
+    Ptr<RsvpQosState> GetQosState() const;
     /**
      * \brief 绑定路由查询提供器。
      *
@@ -201,6 +217,12 @@ class RsvpApp : public Application
      * receiver 收到 PATH 后才会触发 RESV（receiver-oriented reservation）。
      */
     void SendPath(uint32_t sessionId);
+    /**
+     * \brief 发送 MR-RSVP PATH set（用于 SIGNAL_PER_PATH 模式）。
+     *
+     * 在 SIGNAL_PER_PATH 模式下，显式触发 MR 路径计算和 PATH 消息发送。
+     */
+    void SendMrPathSet(uint32_t baseSessionId);
     /**
      * \brief 发送 PathTear（指定 session），触发主动释放。
      */
@@ -244,6 +266,8 @@ class RsvpApp : public Application
     void SetMrStrictPathCount(bool strictPathCount);
     bool GetPadMissingMrPathsWithPrimary() const;
     void SetPadMissingMrPathsWithPrimary(bool enabled);
+    MrSetupMode GetMrSetupMode() const;
+    void SetMrSetupMode(MrSetupMode mode);
     uint32_t GetMrEstablishedPathCount(uint32_t baseSessionId, uint32_t groupId = 0) const;
     std::vector<uint32_t> GetMrEstablishedPathIds(uint32_t baseSessionId,
                                                   uint32_t groupId = 0) const;
@@ -274,7 +298,6 @@ class RsvpApp : public Application
     void RunPathRefresh(uint32_t sessionId);
     void ScheduleNextPath();
     void ScheduleNextPath(uint32_t sessionId);
-    void SendMrPathSet(uint32_t baseSessionId);
 
     void SendResv(const RsvpHeader& pathHeader);
     void SendResvErr(const RsvpHeader& resvHeader);
@@ -377,6 +400,7 @@ class RsvpApp : public Application
     uint32_t m_mrMinActivePaths;
     bool m_mrStrictPathCount;
     bool m_padMissingMrPathsWithPrimary;
+    MrSetupMode m_mrSetupMode;
 
     uint32_t m_requestedBandwidth;
     uint32_t m_totalCapacity;
@@ -405,6 +429,7 @@ class RsvpApp : public Application
     uint32_t m_parseErrorPathErrSentCount;
     uint32_t m_parseErrorResvErrSentCount;
     Ptr<RsvpQosForwarder> m_qosForwarder;
+    Ptr<RsvpQosState> m_qosState;
     Ptr<RsvpRouteProvider> m_routeProvider;
     std::map<uint64_t, Ipv4Address> m_mrSenderPathNextHop;
     std::map<uint64_t, std::vector<uint32_t>> m_mrInstalledPathIdsBySessionGroup;

@@ -1,4 +1,18 @@
 build_lib_example(
+    NAME rsvp-session-queue-disc-example
+    SOURCE_FILES rsvp-session-queue-disc-example.cc
+    LIBRARIES_TO_LINK
+        ${librsvp}
+        ${libospf}
+        ${libcore}
+        ${libnetwork}
+        ${libapplications}
+        ${libinternet}
+        ${libpoint-to-point}
+        ${libtraffic-control}
+)
+
+build_lib_example(
     NAME rsvp-minimal-example
     SOURCE_FILES rsvp-minimal-example.cc
     LIBRARIES_TO_LINK
@@ -319,3 +333,17 @@ build_lib_example(
         ${libinternet}
         ${libpoint-to-point}
 )
+build_lib_example(
+    NAME rsvp-ospf-mr-per-subpath-signaling-verify-example
+    SOURCE_FILES rsvp-ospf-mr-per-subpath-signaling-verify-example.cc
+    LIBRARIES_TO_LINK
+        ${librsvp}
+        ${libospf}
+        ${libcore}
+        ${libnetwork}
+        ${libapplications}
+        ${libinternet}
+        ${libpoint-to-point}
+        ${libtraffic-control}
+)
+

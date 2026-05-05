@@ -58,8 +58,10 @@ class RsvpTaggedUdpClient : public Application
     void SendPacket();
     void ScheduleNextTx();
     Address BuildRemote() const;
+    Ptr<Socket> GetOrCreateSocketForPath(uint32_t pathId, const Ipv4Address& nextHop);
 
     Ptr<Socket> m_socket;
+    std::map<uint32_t, Ptr<Socket>> m_pathSockets; // Per-path sockets for MR
     Address m_remoteAddress;
     uint16_t m_remotePort;
     uint32_t m_packetSize;

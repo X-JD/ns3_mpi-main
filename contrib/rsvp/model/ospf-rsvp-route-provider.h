@@ -113,6 +113,25 @@ class OspfRsvpRouteProvider : public RsvpRouteProvider
                                          uint32_t dstNodeId,
                                          uint32_t pathId) const;
 
+    /**
+     * \brief Lookup MR-aware next hop for a specific pathId at currentNodeId.
+     *
+     * This method queries the MR path table to find the next hop address
+     * for forwarding an MR PATH message along a specific pathId route.
+     *
+     * \param srcNodeId Source node ID
+     * \param dstNodeId Destination node ID
+     * \param pathId MR path identifier (1, 2, or 3)
+     * \param currentNodeId Current node ID where lookup is performed
+     * \param nextHop Output parameter for next hop address
+     * \return true if next hop found, false otherwise
+     */
+    bool LookupMrNextHop(uint32_t srcNodeId,
+                         uint32_t dstNodeId,
+                         uint32_t pathId,
+                         uint32_t currentNodeId,
+                         Ipv4Address& nextHop) const;
+
   private:
     struct MrPathKey
     {

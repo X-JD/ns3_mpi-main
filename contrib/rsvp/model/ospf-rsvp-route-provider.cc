@@ -1,5 +1,6 @@
 /* -*- Mode:C++; c-file-style:"gnu"; indent-tabs-mode:nil; -*- */
 #include "ospf-rsvp-route-provider.h"
+#include "rsvp-verify-log.h"
 
 #include "ns3/channel.h"
 #include "ns3/ipv4.h"
@@ -491,6 +492,14 @@ OspfRsvpRouteProvider::BuildMrPath(uint32_t srcNodeId, uint32_t dstNodeId, uint3
     }
 
     m_mrPathTable[MakeMrPathKey(srcNodeId, dstNodeId, pathId)] = entries;
+
+    // VERIFICATION LOG: MR path computed with complete node sequence
+    std::cout << "[VERIFY-MR-PATH-COMPUTED] src=" << srcNodeId
+              << " dst=" << dstNodeId
+              << " pathId=" << pathId
+              << " nodeSequence=" << PathNodesToString(alternatePathNodes)
+              << " hopCount=" << (alternatePathNodes.size() - 1) << std::endl;
+
     NS_LOG_INFO("BuildMrPath success: src="
                 << srcNodeId << " dst=" << dstNodeId << " pathId=" << pathId
                 << " path=" << PathNodesToString(alternatePathNodes));
@@ -1119,6 +1128,44 @@ OspfRsvpRouteProvider::ResolveLocalAddress(uint32_t interfaceIndex) const
         return Ipv4Address::GetAny();
     }
     return localAddress;
+}
+
+bool
+OspfRsvpRouteProvider::LookupMrNextHop(uint32_t srcNodeId,
+                                       uint32_t dstNodeId,
+                                       uint32_t pathId,
+                                       uint32_t currentNodeId,
+                                       Ipv4Address& nextHop) const
+{
+    nextHop = Ipv4Address::GetAny();
+
+    const MrPathKey key = MakeMrPathKey(srcNodeId, dstNodeId, pathId);
+    auto it = m_mrPathTable.find(key);
+    if (it == m_mrPathTable.end())
+    {
+        NS_LOG_DEBUG("LookupMrNextHop: no MR path table entry for src="
+                     << srcNodeId << " dst=" << dstNodeId << " pathId=" << pathId);
+        return false;
+    }
+
+    const std::vector<MrPathEntry>& entries = it->second;
+    for (const auto& entry : entries)
+    {
+        if (entry.currentNodeId == currentNodeId)
+        {
+            nextHop = entry.nextHopAddress;
+            NS_LOG_DEBUG("LookupMrNextHop: found next hop for src="
+                         << srcNodeId << " dst=" << dstNodeId << " pathId=" << pathId
+                         << " currentNode=" << currentNodeId << " nextHop=" << nextHop);
+            return true;
+        }
+    }
+
+    NS_LOG_DEBUG("LookupMrNextHop: currentNodeId=" << currentNodeId
+                                                    << " not found in MR path table for src="
+                                                    << srcNodeId << " dst=" << dstNodeId
+                                                    << " pathId=" << pathId);
+    return false;
 }
 
 } // namespace ns3
