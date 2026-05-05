@@ -3,6 +3,13 @@
 !contrib/**
 !scratch/
 !scratch/**
+!src/
+!src/**
+!examples/
+!examples/**
+!tests/
+!tests/**
+!CMakeLists.txt
 !.gitignore
 *.log
 *.temp
