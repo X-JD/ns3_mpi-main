@@ -261,7 +261,6 @@ RsvpSessionQueueDisc::GetOrCreateSessionQueue(uint32_t sessionId)
     NS_LOG_INFO("Created session queue: session=" << sessionId
                                                     << " interface=" << m_interfaceIndex);
 
-    // VERIFICATION LOG: Session queue created
 
     m_sessionQueueCreatedTrace(sessionId);
 
@@ -310,7 +309,6 @@ RsvpSessionQueueDisc::PruneInactiveSessions()
         {
             NS_LOG_INFO("Pruning inactive empty session queue: session=" << it->first);
 
-            // VERIFICATION LOG: Session queue removed
 
             m_rrOrder.erase(
                 std::remove(m_rrOrder.begin(), m_rrOrder.end(), it->first),
@@ -416,7 +414,6 @@ RsvpSessionQueueDisc::DoEnqueue(Ptr<QueueDiscItem> item)
 
     Ptr<Packet> packet = item->GetPacket();
 
-    // VERIFICATION LOG: Entry point - check for DSCP and RsvpFlowTag
     SocketIpTosTag tosTag;
     uint8_t dscp = 0;
     uint32_t dscpChildSessionId = 0;
@@ -441,22 +438,6 @@ RsvpSessionQueueDisc::DoEnqueue(Ptr<QueueDiscItem> item)
 
 
     const PacketClassification cls = ClassifyPacket(packet);
-
-    // VERIFICATION LOG: Packet classification result
-    std::string classStr = "CONTROL";
-    std::string reason = "no_tag_or_dscp";
-
-    if (cls.isSessionTraffic)
-    {
-        classStr = "PROTECTED";
-        reason = "has_active_reservation";
-    }
-    else if (cls.hasTag)
-    {
-        classStr = "BEST_EFFORT";
-        reason = "has_tag_but_no_reservation";
-    }
-
 
     // Only RSVP control packets bypass data queues. Untagged ordinary UDP
     // traffic must remain best-effort; otherwise background traffic can fill
@@ -492,7 +473,6 @@ RsvpSessionQueueDisc::DoEnqueue(Ptr<QueueDiscItem> item)
             NS_LOG_DEBUG("Enqueued to session queue: session=" << cls.sessionId
                                                                 << " packets=" << session->queue->GetNPackets());
 
-            // VERIFICATION LOG: Protected enqueue
 
             m_sessionItemEnqueueTrace(cls.sessionId, item);
 
@@ -620,7 +600,6 @@ RsvpSessionQueueDisc::DequeueFromSessions()
                 session.dequeuedPackets++;
                 session.dequeuedBytes += item->GetSize();
 
-                // VERIFICATION LOG: Protected dequeue
 
                 m_sessionItemDequeueTrace(sessionId, item);
 
@@ -658,7 +637,6 @@ RsvpSessionQueueDisc::DequeueFromBestEffort()
         m_beDequeuedPackets++;
         m_beDequeuedBytes += item->GetSize();
 
-        // VERIFICATION LOG: Best-effort dequeue
 
         m_bestEffortItemDequeueTrace(item);
 

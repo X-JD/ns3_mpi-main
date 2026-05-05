@@ -16,7 +16,7 @@
 #include "ns3/rsvp-app-helper.h"
 #include "ns3/rsvp-mr-udp-receiver.h"
 #include "ns3/rsvp-mr-path-installer.h"
-#include "ns3/rsvp-qos-forwarder.h"
+#include "ns3/rsvp-module.h"
 #include "ns3/rsvp-route-provider.h"
 #include "ns3/ospf-rsvp-route-provider.h"
 #include "ns3/rsvp-tagged-udp-client.h"
@@ -31,6 +31,7 @@
 #include "ns3/data-rate.h"
 #include "ns3/inet-socket-address.h"
 #include "ns3/my-udp-client-server-helper.h"
+#include "ns3/traffic-control-module.h"
 
 #include <iostream>
 #include <algorithm>
@@ -120,11 +121,185 @@ GetFirstNonLoopbackAddressLocal(Ptr<Node> node)
     return Ipv4Address::GetAny();
 }
 
+uint32_t
+FindOutgoingInterfaceForNextHopLocal(Ptr<Node> node, Ipv4Address nextHop)
+{
+    Ptr<Ipv4> ipv4 = node ? node->GetObject<Ipv4>() : nullptr;
+    if (!ipv4 || nextHop == Ipv4Address::GetAny())
+    {
+        return RsvpApp::RSVP_INVALID_INTERFACE;
+    }
+
+    for (uint32_t ifIndex = 1; ifIndex < ipv4->GetNInterfaces(); ++ifIndex)
+    {
+        for (uint32_t addrIndex = 0; addrIndex < ipv4->GetNAddresses(ifIndex); ++addrIndex)
+        {
+            Ipv4InterfaceAddress ifAddr = ipv4->GetAddress(ifIndex, addrIndex);
+            Ipv4Address local = ifAddr.GetLocal();
+            Ipv4Mask mask = ifAddr.GetMask();
+            if (local.CombineMask(mask) == nextHop.CombineMask(mask))
+            {
+                return ifIndex;
+            }
+        }
+    }
+
+    return RsvpApp::RSVP_INVALID_INTERFACE;
+}
+
+uint32_t
+CountQosReservationsForSession(Ptr<RsvpQosState> qosState, uint32_t sessionId)
+{
+    if (!qosState)
+    {
+        return 0;
+    }
+
+    uint32_t count = 0;
+    for (uint32_t ifIndex : qosState->GetInterfacesWithReservations())
+    {
+        const std::vector<uint32_t> sessions = qosState->GetReservedSessions(ifIndex);
+        if (std::find(sessions.begin(), sessions.end(), sessionId) != sessions.end())
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+NetDeviceContainer
+CollectAllIpv4NetDevices(const NodeContainer& nodes)
+{
+    NetDeviceContainer devices;
+    std::set<Ptr<NetDevice>> seen;
+
+    for (uint32_t nodeIndex = 0; nodeIndex < nodes.GetN(); ++nodeIndex)
+    {
+        Ptr<Node> node = nodes.Get(nodeIndex);
+        Ptr<Ipv4> ipv4 = node ? node->GetObject<Ipv4>() : nullptr;
+        if (!ipv4)
+        {
+            continue;
+        }
+
+        for (uint32_t ifIndex = 1; ifIndex < ipv4->GetNInterfaces(); ++ifIndex)
+        {
+            Ptr<NetDevice> device = ipv4->GetNetDevice(ifIndex);
+            if (device && seen.insert(device).second)
+            {
+                devices.Add(device);
+            }
+        }
+    }
+
+    return devices;
+}
+
+NetDeviceContainer
+CollectParticipatingIpv4NetDevices(const NodeContainer& nodes,
+                                   const std::vector<std::vector<uint32_t>>& participatingIfs)
+{
+    NetDeviceContainer devices;
+    std::set<Ptr<NetDevice>> seen;
+
+    for (uint32_t nodeIndex = 0; nodeIndex < nodes.GetN() && nodeIndex < participatingIfs.size(); ++nodeIndex)
+    {
+        Ptr<Node> node = nodes.Get(nodeIndex);
+        Ptr<Ipv4> ipv4 = node ? node->GetObject<Ipv4>() : nullptr;
+        if (!ipv4)
+        {
+            continue;
+        }
+
+        for (uint32_t ifIndex : participatingIfs[nodeIndex])
+        {
+            if (ifIndex == 0 || ifIndex >= ipv4->GetNInterfaces())
+            {
+                continue;
+            }
+
+            Ptr<NetDevice> device = ipv4->GetNetDevice(ifIndex);
+            if (device && seen.insert(device).second)
+            {
+                devices.Add(device);
+            }
+        }
+    }
+
+    return devices;
+}
+
+uint32_t
+InstallRsvpSessionQueueDiscs(NetDeviceContainer& devices,
+                             Ptr<RsvpQosState> qosState,
+                             const std::string& labelPrefix)
+{
+    uint32_t installed = 0;
+
+    for (uint32_t i = 0; i < devices.GetN(); ++i)
+    {
+        Ptr<NetDevice> device = devices.Get(i);
+        Ptr<Node> node = device ? device->GetNode() : nullptr;
+        Ptr<Ipv4> ipv4 = node ? node->GetObject<Ipv4>() : nullptr;
+        if (!device || !node || !ipv4)
+        {
+            continue;
+        }
+
+        const int32_t signedIfIndex = ipv4->GetInterfaceForDevice(device);
+        if (signedIfIndex < 0)
+        {
+            continue;
+        }
+        const uint32_t ifIndex = static_cast<uint32_t>(signedIfIndex);
+
+        TrafficControlHelper tch;
+        tch.Uninstall(device);
+        tch.SetRootQueueDisc("ns3::RsvpSessionQueueDisc",
+                             "InterfaceIndex", UintegerValue(ifIndex),
+                             "BurstTime", TimeValue(MilliSeconds(20)),
+                             "PerSessionMaxSize", QueueSizeValue(QueueSize("1000p")),
+                             "BestEffortMaxSize", QueueSizeValue(QueueSize("10000p")),
+                             "EnableBorrowing", BooleanValue(true));
+
+        QueueDiscContainer qdiscs = tch.Install(device);
+        Ptr<RsvpSessionQueueDisc> qdisc = DynamicCast<RsvpSessionQueueDisc>(qdiscs.Get(0));
+        if (qdisc)
+        {
+            qdisc->SetQosState(qosState);
+            ++installed;
+        }
+    }
+
+    (void)labelPrefix;
+    return installed;
+}
+
+void
+ConfigureRsvpInterfaceCapacities(Ptr<RsvpApp> app, Ptr<Node> node, uint32_t capacityKbps)
+{
+    if (!app)
+    {
+        return;
+    }
+    app->SetTotalCapacity(capacityKbps);
+
+    Ptr<Ipv4> ipv4 = node ? node->GetObject<Ipv4>() : nullptr;
+    if (!ipv4)
+    {
+        return;
+    }
+    for (uint32_t ifIndex = 1; ifIndex < ipv4->GetNInterfaces(); ++ifIndex)
+    {
+        app->SetInterfaceCapacity(ifIndex, capacityKbps);
+    }
+}
+
 void
 WriteMrRsvpSummary(const std::filesystem::path& summaryPath,
                    const MrRsvpRuntimeContext& context,
                    const std::map<uint32_t, std::vector<uint32_t>>& pathNodesById,
-                   const std::map<uint32_t, Ptr<RsvpQosForwarder>>& forwardersByNode,
+                   Ptr<RsvpQosState> qosState,
                    Ptr<RsvpMrUdpReceiver> mrReceiver)
 {
     std::ofstream out(summaryPath, std::ios::out | std::ios::trunc);
@@ -178,18 +353,15 @@ WriteMrRsvpSummary(const std::filesystem::path& summaryPath,
         out << "mrReceiverDuplicateRx=" << mrReceiver->GetDuplicateRx() << std::endl;
     }
 
-    for (const auto& [nodeId, forwarder] : forwardersByNode)
+    if (qosState)
     {
-        if (!forwarder)
+        for (const auto& [pathId, childSessionId] : context.childSessionIdByPathId)
         {
-            continue;
+            out << "qos childPathId=" << pathId
+                << " childSessionId=" << childSessionId
+                << " reservationCount=" << CountQosReservationsForSession(qosState, childSessionId)
+                << std::endl;
         }
-        out << "forwarder node=" << nodeId
-            << " protectedBytes=" << forwarder->GetProtectedForwardedBytes()
-            << " bestEffortBytes=" << forwarder->GetBestEffortForwardedBytes()
-            << " protectedDrops=" << forwarder->GetProtectedDroppedPackets()
-            << " bestEffortDrops=" << forwarder->GetBestEffortDroppedPackets()
-            << " mrNoPathDrops=" << forwarder->GetMrNoPathDropCount() << std::endl;
     }
 }
 
@@ -3366,7 +3538,7 @@ struct HighPriorityRsvpFlowContext
     Ptr<RsvpApp> receiverRsvp;
     Ptr<RsvpTaggedUdpClient> client;
     Ptr<RsvpMrUdpReceiver> receiver;
-    std::map<uint32_t, Ptr<RsvpQosForwarder>> forwardersByNode;
+    std::set<uint32_t> qosNodeIds;
     MrPathInstallResult installResult;
     std::map<uint32_t, std::vector<uint32_t>> pathNodesById;
 };
@@ -3376,7 +3548,6 @@ struct MixedBusinessApps
     ApplicationContainer normalClientApps;
     ApplicationContainer normalServerApps;
     ApplicationContainer rsvpControlApps;
-    ApplicationContainer rsvpForwarderApps;
     ApplicationContainer rsvpClientApps;
     ApplicationContainer rsvpReceiverApps;
     std::vector<NormalUdpFlowContext> normalUdpFlows;
@@ -3578,6 +3749,7 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
 void
 InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
                                       NodeContainer& allNodes,
+                                      Ptr<RsvpQosState> qosState,
                                       double startSeconds,
                                       double stopSeconds,
                                       double highPriorityRsvpReceiverDrainSeconds,
@@ -3610,7 +3782,11 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.provider->SetOspfApp(srcOspf);
         flow.provider->BuildMrPaths(flow.srcNodeId, flow.dstNodeId, flow.pathCount);
 
-        std::set<uint32_t> forwarderNodeIds;
+        flow.qosNodeIds.clear();
+        flow.qosNodeIds.insert(flow.srcNodeId);
+        flow.qosNodeIds.insert(flow.dstNodeId);
+        flow.installResult.requestedPathCount = flow.pathCount;
+
         for (uint32_t pathId = 1; pathId <= flow.pathCount; ++pathId)
         {
             if (!flow.provider->HasMrPath(flow.srcNodeId, flow.dstNodeId, pathId))
@@ -3619,41 +3795,24 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
             }
             const auto pathNodes = flow.provider->GetMrPathNodes(flow.srcNodeId, flow.dstNodeId, pathId);
             flow.pathNodesById[pathId] = pathNodes;
+            for (uint32_t nodeId : pathNodes)
+            {
+                flow.qosNodeIds.insert(nodeId);
+            }
             const auto entries = flow.provider->GetMrPathEntries(flow.srcNodeId, flow.dstNodeId, pathId);
             for (const auto& entry : entries)
             {
-                forwarderNodeIds.insert(entry.currentNodeId);
+                flow.qosNodeIds.insert(entry.currentNodeId);
             }
         }
 
-        for (uint32_t nodeId : forwarderNodeIds)
-        {
-            Ptr<Node> node = FindNodeByIdLocal(allNodes, nodeId);
-            if (!node)
-            {
-                continue;
-            }
-            Ptr<RsvpQosForwarder> forwarder = CreateObject<RsvpQosForwarder>();
-            forwarder->SetAttribute("ListenPort", UintegerValue(flow.controlPort));
-            forwarder->SetAttribute("RemoteAddress",
-                                    AddressValue(InetSocketAddress(flow.dstAddress, flow.dataPort)));
-            forwarder->SetAttribute("BestEffortRemotePort", UintegerValue(flow.dataPort));
-            forwarder->SetAttribute("ProtectedRemotePort", UintegerValue(flow.dataPort));
-            const uint32_t protectedOutputRateKbps =
-                std::max<uint32_t>(1u, flow.reservedBandwidthKbps * flow.pathCount);
-            forwarder->SetAttribute("OutputRate",
-                                    DataRateValue(DataRate(std::to_string(protectedOutputRateKbps) + "Kbps")));
-            forwarder->SetAttribute("QueueLimitPackets", UintegerValue(500));
-            forwarder->SetHopByHopForwardingEnabled(true);
-            forwarder->SetNextHopForwarderPort(flow.controlPort);
-            forwarder->SetRouteProvider(flow.provider);
-            node->AddApplication(forwarder);
-            forwarder->SetStartTime(Seconds(startSeconds));
-            forwarder->SetStopTime(Seconds(stopSeconds + highPriorityRsvpReceiverDrainSeconds));
-            flow.forwardersByNode[nodeId] = forwarder;
-            mixedApps.rsvpForwarderApps.Add(forwarder);
-        }
+        const uint32_t rsvpCapacityKbps = std::max<uint32_t>(
+            flow.reservedBandwidthKbps * std::max<uint32_t>(1u, flow.pathCount) * 4u,
+            flow.reservedBandwidthKbps + 1u);
 
+        // Install per-flow RSVP control apps on the endpoints.  The protected
+        // data plane no longer uses an application-layer forwarder; QoS state is pushed into
+        // RsvpSessionQueueDisc through the shared RsvpQosState below.
         flow.senderRsvp = CreateObject<RsvpApp>();
         flow.senderRsvp->SetRole(RsvpApp::SENDER);
         flow.senderRsvp->SetSessionId(flow.sessionId);
@@ -3665,6 +3824,12 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.senderRsvp->SetMrMinActivePaths(1);
         flow.senderRsvp->SetMrStrictPathCount(false);
         flow.senderRsvp->SetRouteProvider(flow.provider);
+        flow.senderRsvp->SetQosState(qosState);
+        flow.senderRsvp->AddSenderSession(flow.sessionId,
+                                          flow.srcAddress,
+                                          flow.dstAddress,
+                                          flow.reservedBandwidthKbps);
+        ConfigureRsvpInterfaceCapacities(flow.senderRsvp, srcNode, rsvpCapacityKbps);
         srcNode->AddApplication(flow.senderRsvp);
         flow.senderRsvp->SetStartTime(Seconds(startSeconds));
         flow.senderRsvp->SetStopTime(Seconds(stopSeconds + highPriorityRsvpReceiverDrainSeconds));
@@ -3680,6 +3845,12 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.receiverRsvp->SetMrTargetPathCount(flow.pathCount);
         flow.receiverRsvp->SetMrMinActivePaths(1);
         flow.receiverRsvp->SetMrStrictPathCount(false);
+        flow.receiverRsvp->SetQosState(qosState);
+        flow.receiverRsvp->AddReceiverReservation(flow.sessionId,
+                                                  flow.srcAddress,
+                                                  flow.dstAddress,
+                                                  flow.reservedBandwidthKbps);
+        ConfigureRsvpInterfaceCapacities(flow.receiverRsvp, dstNode, rsvpCapacityKbps);
         dstNode->AddApplication(flow.receiverRsvp);
         flow.receiverRsvp->SetStartTime(Seconds(startSeconds));
         flow.receiverRsvp->SetStopTime(Seconds(stopSeconds + highPriorityRsvpReceiverDrainSeconds));
@@ -3694,12 +3865,9 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         mixedApps.rsvpReceiverApps.Add(flow.receiver);
 
         flow.client = CreateObject<RsvpTaggedUdpClient>();
-        // 高优先级 RSVP client 先把业务包送到同节点本机 RsvpQosForwarder。
-        // 使用 127.0.0.1 可避免发送到源节点接口地址时被普通路由路径转走，导致本机 forwarder 收不到。
         flow.client->SetAttribute("RemoteAddress",
-                                  AddressValue(InetSocketAddress(Ipv4Address("127.0.0.1"),
-                                                                 flow.controlPort)));
-        flow.client->SetAttribute("RemotePort", UintegerValue(flow.controlPort));
+                                  AddressValue(InetSocketAddress(flow.dstAddress, flow.dataPort)));
+        flow.client->SetAttribute("RemotePort", UintegerValue(flow.dataPort));
         flow.client->SetAttribute("PacketSize", UintegerValue(flow.packetSizeBytes));
         flow.client->SetAttribute("DataRate",
                                   DataRateValue(DataRate(std::to_string(flow.reservedBandwidthKbps) + "Kbps")));
@@ -3707,6 +3875,7 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.client->SetAttribute("IsReserved", BooleanValue(true));
         flow.client->SetAttribute("EnableMrRsvp", BooleanValue(true));
         flow.client->SetAttribute("MrGroupId", UintegerValue(flow.mrGroupId));
+        // 按已构建的 MR 路径数量发送副本；设备层队列按 MR 子会话 tag 分类。
         flow.client->SetAttribute("MrReplicaCount", UintegerValue(flow.pathCount));
         flow.client->SetRsvpApp(flow.senderRsvp);
         srcNode->AddApplication(flow.client);
@@ -3714,7 +3883,6 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.client->SetStopTime(Seconds(std::max(startSeconds + 2.0, stopSeconds - 1.0)));
         mixedApps.rsvpClientApps.Add(flow.client);
 
-        flow.installResult.requestedPathCount = flow.pathCount;
         for (uint32_t pathId = 1; pathId <= flow.pathCount; ++pathId)
         {
             const auto entries = flow.provider->GetMrPathEntries(flow.srcNodeId, flow.dstNodeId, pathId);
@@ -3722,20 +3890,30 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
             {
                 continue;
             }
-            const uint32_t childSessionId = flow.sessionId * 100u + pathId;
-            const Ipv4Address childReceiverAddress = entries.back().nextHopAddress;
+
+            const uint32_t childSessionId = GetMrChildSessionIdLocal(flow.sessionId, pathId);
             bool pathInstalled = true;
             for (const auto& entry : entries)
             {
-                auto fwdIt = flow.forwardersByNode.find(entry.currentNodeId);
-                if (fwdIt == flow.forwardersByNode.end() || !fwdIt->second)
+                Ptr<Node> currentNode = FindNodeByIdLocal(allNodes, entry.currentNodeId);
+                const uint32_t outInterface = FindOutgoingInterfaceForNextHopLocal(currentNode,
+                                                                                   entry.nextHopAddress);
+                if (!currentNode || outInterface == RsvpApp::RSVP_INVALID_INTERFACE)
                 {
                     pathInstalled = false;
                     break;
                 }
-                fwdIt->second->AddProtectedSession(childSessionId, flow.reservedBandwidthKbps);
-                fwdIt->second->RegisterSessionReceiver(childSessionId, childReceiverAddress);
-                fwdIt->second->RegisterMrPath(flow.mrGroupId, pathId, entry.nextHopAddress);
+
+                if (qosState)
+                {
+                    qosState->AddOrUpdateReservation(outInterface,
+                                                     childSessionId,
+                                                     DataRate(static_cast<uint64_t>(flow.reservedBandwidthKbps) * 1000ull),
+                                                     flow.srcAddress,
+                                                     flow.dstAddress,
+                                                     flow.mrGroupId,
+                                                     pathId);
+                }
 
                 MrForwardingHopInstall hop;
                 hop.pathId = pathId;
@@ -3750,11 +3928,12 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
                 flow.installResult.childSessionIdByPathId[pathId] = childSessionId;
             }
         }
+
         flow.installResult.installedPathCount = static_cast<uint32_t>(flow.installResult.installedPathIds.size());
         flow.installResult.realDistinctPathCount = flow.installResult.installedPathCount;
         flow.installResult.success = flow.installResult.installedPathCount >= 1;
-        flow.installResult.reason = flow.installResult.success ? "高优先级MR-RSVP路径安装成功"
-                                                               : "没有成功安装任何MR-RSVP路径";
+        flow.installResult.reason = flow.installResult.success ? "高优先级设备层MR-RSVP路径/QoS状态安装成功"
+                                                               : "没有成功安装任何设备层MR-RSVP路径/QoS状态";
         if (flow.installResult.success)
         {
             ++successCount;
@@ -3768,7 +3947,7 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
     std::ofstream out(summaryPath, std::ios::out | std::ios::trunc);
     if (out.is_open())
     {
-        out << "[高优先级MR-RSVP安装汇总]\n";
+        out << "[高优先级设备层MR-RSVP安装汇总]\n";
         out << "安装成功数量 successCount=" << successCount << "\n";
         out << "安装失败数量 failedCount=" << failedCount << "\n";
         out << "高优先级业务总数 highPriorityFlowCount=" << mixedApps.highPriorityFlows.size() << "\n";
@@ -3798,10 +3977,17 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
                 }
                 out << "\n";
             }
+            for (const auto& [pathId, childSessionId] : flow.installResult.childSessionIdByPathId)
+            {
+                out << "  子会话 childSessionId=" << childSessionId
+                    << " pathId=" << pathId
+                    << " qosReservationCount=" << CountQosReservationsForSession(qosState, childSessionId)
+                    << "\n";
+            }
         }
     }
 
-    std::cout << "高优先级MR-RSVP安装完成：安装成功数量 successCount=" << successCount
+    std::cout << "高优先级设备层MR-RSVP安装完成：安装成功数量 successCount=" << successCount
               << "，安装失败数量 failedCount=" << failedCount << std::endl;
 }
 
@@ -3992,20 +4178,20 @@ BuildOverallStats(const TrafficClassStats& normalUdp, const TrafficClassStats& h
 
 
 void
-WriteHighPriorityMrRsvpForwarderDiagnosis(const std::filesystem::path& outputPath,
-                                           const std::vector<HighPriorityRsvpFlowContext>& flows)
+WriteHighPriorityMrRsvpQosDiagnosis(const std::filesystem::path& outputPath,
+                                           const std::vector<HighPriorityRsvpFlowContext>& flows,
+                                           Ptr<RsvpQosState> qosState)
 {
     std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
     if (!out.is_open())
     {
-        std::cerr << "无法写入高优先级MR-RSVP转发器诊断文件: " << outputPath << std::endl;
+        std::cerr << "无法写入高优先级MR-RSVP设备层QoS诊断文件: " << outputPath << std::endl;
         return;
     }
 
-    out << "[高优先级MR-RSVP转发器诊断]\n";
-    out << "说明：如果所有forwarder的protectedReceivedPackets和bestEffortReceivedPackets都是0，表示client没有把包送到第一个forwarder。\n";
-    out << "说明：如果protectedReceivedPackets大于0但protectedForwardedPackets为0，表示forwarder收到protected包但没有成功转发。\n";
-    out << "说明：如果mrNoPathDrops大于0，表示MR路径映射没有命中，通常是mrGroupId/pathId或路径表安装问题。\n";
+    out << "[高优先级MR-RSVP设备层QoS诊断]\n";
+    out << "说明：本诊断检查设备层RsvpSessionQueueDisc + RsvpQosState，不再依赖应用层转发器。\n";
+    out << "说明：qosReservationCount表示指定MR子会话在设备层接口队列状态中的预留条目数量。\n";
     out << "----\n";
 
     for (const auto& flow : flows)
@@ -4044,26 +4230,21 @@ WriteHighPriorityMrRsvpForwarderDiagnosis(const std::filesystem::path& outputPat
                 }
                 out << nodes[i];
             }
+            auto childIt = flow.installResult.childSessionIdByPathId.find(pathId);
+            if (childIt != flow.installResult.childSessionIdByPathId.end())
+            {
+                out << " childSessionId=" << childIt->second
+                    << " qosReservationCount=" << CountQosReservationsForSession(qosState, childIt->second);
+            }
             out << "\n";
         }
 
-        for (const auto& [nodeId, forwarder] : flow.forwardersByNode)
+        for (const auto& hop : flow.installResult.installedHops)
         {
-            if (!forwarder)
-            {
-                out << "转发器节点ID nodeId=" << nodeId << " forwarder=null\n";
-                continue;
-            }
-
-            out << "转发器节点ID nodeId=" << nodeId
-                << " 保护流接收包数量 protectedReceivedPackets=" << forwarder->GetProtectedReceivedPackets()
-                << " 保护流转发包数量 protectedForwardedPackets=" << forwarder->GetProtectedForwardedPackets()
-                << " 保护流丢包数量 protectedDroppedPackets=" << forwarder->GetProtectedDroppedPackets()
-                << " 尽力而为接收包数量 bestEffortReceivedPackets=" << forwarder->GetBestEffortReceivedPackets()
-                << " 尽力而为转发包数量 bestEffortForwardedPackets=" << forwarder->GetBestEffortForwardedPackets()
-                << " 尽力而为丢包数量 bestEffortDroppedPackets=" << forwarder->GetBestEffortDroppedPackets()
-                << " MR无路径丢包数量 mrNoPathDrops=" << forwarder->GetMrNoPathDropCount()
-                << "\n";
+            out << "QoS安装跳 hop pathId=" << hop.pathId
+                << " childSessionId=" << hop.childSessionId
+                << " nodeId=" << hop.nodeId
+                << " nextHop=" << hop.nextHopAddress << "\n";
         }
 
         out << "----\n";
@@ -4744,7 +4925,7 @@ main(int argc, char* argv[])
     bool mrRsvpInstallApps = true;
     bool mrRsvpStrictAppInstall = false;
     double highPriorityRsvpBandwidthKbps = 500.0;
-    double highPriorityRsvpReceiverDrainSeconds = 5.0; // 高优先级MR-RSVP接收端和转发器额外保留时间，用于排空在途副本和队列
+    double highPriorityRsvpReceiverDrainSeconds = 5.0; // 高优先级MR-RSVP接收端额外保留时间，用于排空在途副本和设备层队列
     uint32_t highPriorityRsvpSessionBase = 100000;
     uint16_t highPriorityRsvpControlPortBase = 10000;
     uint16_t highPriorityRsvpDataPortBase = 11000;
@@ -4789,12 +4970,12 @@ main(int argc, char* argv[])
     cmd.AddValue("mrRsvpSrcNode", "Preferred MR-RSVP source satellite node id", mrRsvpSrcNode);
     cmd.AddValue("mrRsvpDstNode", "Preferred MR-RSVP destination satellite node id", mrRsvpDstNode);
     cmd.AddValue("mrRsvpDataPort", "MR-RSVP receiver data port", mrRsvpDataPort);
-    cmd.AddValue("mrRsvpControlPort", "MR-RSVP forwarder/control port", mrRsvpControlPort);
+    cmd.AddValue("mrRsvpControlPort", "MR-RSVP control port", mrRsvpControlPort);
     cmd.AddValue("mrRsvpEnableDataFlow",
                  "Enable MR-RSVP tagged UDP data flow in addition to signaling",
                  mrRsvpEnableDataFlow);
     cmd.AddValue("mrRsvpInstallApps",
-                 "Install RsvpApp/RsvpQosForwarder/RsvpMrUdpReceiver; false means BuildMrPaths-only",
+                 "Install RsvpApp/RsvpSessionQueueDisc/RsvpMrUdpReceiver; false means BuildMrPaths-only",
                  mrRsvpInstallApps);
     cmd.AddValue("mrRsvpStrictAppInstall",
                  "If true, app install failure is fatal; if false, fallback to BuildMrPaths-only",
@@ -4803,13 +4984,13 @@ main(int argc, char* argv[])
                  "High priority MR-RSVP reserved bandwidth in Kbps, default 5000 Kbps",
                  highPriorityRsvpBandwidthKbps);
     cmd.AddValue("highPriorityRsvpReceiverDrainSeconds",
-                 "高优先级MR-RSVP接收端和转发器额外保留时间 highPriorityRsvpReceiverDrainSeconds，单位秒，用于排空在途副本和队列",
+                 "高优先级MR-RSVP接收端额外保留时间 highPriorityRsvpReceiverDrainSeconds，单位秒，用于排空在途副本和设备层队列",
                  highPriorityRsvpReceiverDrainSeconds);
     cmd.AddValue("highPriorityRsvpSessionBase",
                  "Base RSVP session id for high priority MR-RSVP flows",
                  highPriorityRsvpSessionBase);
     cmd.AddValue("highPriorityRsvpControlPortBase",
-                 "Base control/forwarder UDP port for high priority MR-RSVP flows",
+                 "Base control UDP port for high priority MR-RSVP flows",
                  highPriorityRsvpControlPortBase);
     cmd.AddValue("highPriorityRsvpDataPortBase",
                  "Base data receiver UDP port for high priority MR-RSVP flows",
@@ -5291,6 +5472,20 @@ main(int argc, char* argv[])
     const auto participatingIfs =
         BuildParticipatingIslInterfaces(satellites, graph_init, physicalNeighborProbe);
 
+    // RSVP/MR-RSVP QoS state and queue discs must be ready before the first
+    // Simulator::Run(), because OSPF and later MR-RSVP control packets use
+    // these graph_init/participatingIfs links during warmup and at 30s.
+    Ptr<RsvpQosState> rsvpQosState = CreateObject<RsvpQosState>();
+    NetDeviceContainer rsvpOspfQdiscDevices =
+        CollectParticipatingIpv4NetDevices(satellites, participatingIfs);
+    const uint32_t installedOspfRsvpQdiscs =
+        InstallRsvpSessionQueueDiscs(rsvpOspfQdiscDevices,
+                                     rsvpQosState,
+                                     "single-dgm300-mr-rsvp-ospf-links");
+    std::cout << "[MR-RSVP-QDISC-SETUP] Installed " << installedOspfRsvpQdiscs
+              << " RsvpSessionQueueDisc instances on graph_init/OSPF participating links before warmup"
+              << std::endl;
+
     StaticRoutingProbe staticBeforeMyRouting = ProbeStaticRoutingAvailability(satellites);
     OspfAppHelper ospfHelper;
     ospfHelper.SetAttribute("HelloInterval", TimeValue(Seconds(1.0)));
@@ -5441,6 +5636,7 @@ main(int argc, char* argv[])
     // ===== 高优先级 MR-RSVP 应用安装与路径表安装 =====
     InstallHighPriorityMrRsvpApplications(mixedApps,
                                           allNodes,
+                                          rsvpQosState,
                                           mrRsvpStartTime,
                                           mrRsvpStopTime,
                                           highPriorityRsvpReceiverDrainSeconds,
@@ -5524,6 +5720,13 @@ main(int argc, char* argv[])
 
     NetDeviceContainer switches =
         noccMgr.InitializeSwitch(gsl, isl, gnl, satellites, users, gateways, nocc);
+    const uint32_t installedSwitchRsvpQdiscs =
+        InstallRsvpSessionQueueDiscs(switches,
+                                     rsvpQosState,
+                                     "single-dgm300-mr-rsvp-switches");
+    std::cout << "[MR-RSVP-QDISC-SETUP] Installed " << installedSwitchRsvpQdiscs
+              << " RsvpSessionQueueDisc instances on switch devices after InitializeSwitch"
+              << std::endl;
     const auto gatewayAttachments = BuildGatewayAttachmentInfo(gateways, GatewayToSatelliteMap);
     const auto fullFibResult = BuildFullSatelliteFibFromBridgeTable(
         satellites, gateways, bridgeTable, GatewayToSatelliteMap, gatewayAttachments);
@@ -5666,8 +5869,9 @@ main(int argc, char* argv[])
     twoClassStats.highPriorityRsvp = CollectHighPriorityRsvpStats(mixedApps.highPriorityFlows);
     twoClassStats.overall = BuildOverallStats(twoClassStats.normalUdp, twoClassStats.highPriorityRsvp);
     WriteTwoClassTrafficStats(dirName / "two_class_traffic_stats.txt", twoClassStats);
-    WriteHighPriorityMrRsvpForwarderDiagnosis(dirName / "high_priority_mr_rsvp_forwarder_diagnosis.txt",
-                                              mixedApps.highPriorityFlows);
+    WriteHighPriorityMrRsvpQosDiagnosis(dirName / "high_priority_mr_rsvp_qos_diagnosis.txt",
+                                              mixedApps.highPriorityFlows,
+                                              rsvpQosState);
 
     std::cout << "[普通UDP业务统计] 发送包数量 txPackets=" << twoClassStats.normalUdp.txPackets
               << "，接收包数量 rxPackets=" << twoClassStats.normalUdp.rxPackets

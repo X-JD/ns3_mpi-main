@@ -492,7 +492,6 @@ OspfRsvpRouteProvider::BuildMrPath(uint32_t srcNodeId, uint32_t dstNodeId, uint3
 
     m_mrPathTable[MakeMrPathKey(srcNodeId, dstNodeId, pathId)] = entries;
 
-    // VERIFICATION LOG: MR path computed with complete node sequence
 
     NS_LOG_INFO("BuildMrPath success: src="
                 << srcNodeId << " dst=" << dstNodeId << " pathId=" << pathId

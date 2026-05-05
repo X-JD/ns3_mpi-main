@@ -619,7 +619,6 @@ RsvpApp::SetQosState(Ptr<RsvpQosState> qosState)
                                            state.mrGroupId,
                                            state.mrPathId);
 
-        // VERIFICATION LOG: QoS state installation
     }
 }
 
@@ -1740,15 +1739,6 @@ RsvpApp::StartApplication()
 
         m_socket->SetRecvCallback(MakeCallback(&RsvpApp::HandleRead, this));
 
-        // VERIFICATION LOG: RSVP app started and socket bound
-        std::string roleStr = (m_role == SENDER) ? "SENDER" : (m_role == RECEIVER) ? "RECEIVER" : "ROUTER";
-        Address boundAddr;
-        m_socket->GetSockName(boundAddr);
-        uint16_t boundPort = 0;
-        if (InetSocketAddress::IsMatchingType(boundAddr))
-        {
-            boundPort = InetSocketAddress::ConvertFrom(boundAddr).GetPort();
-        }
     }
 
     ScheduleSoftStateCheck();
@@ -1824,7 +1814,6 @@ RsvpApp::HandleRead(Ptr<Socket> socket)
             continue;
         }
 
-        // VERIFICATION LOG: Packet received at socket level
         Ipv4Address fromAddr = Ipv4Address::GetAny();
         if (InetSocketAddress::IsMatchingType(from))
         {
@@ -1855,18 +1844,6 @@ RsvpApp::HandleRead(Ptr<Socket> socket)
             continue;
         }
 
-        // VERIFICATION LOG: Header parsed successfully
-        std::string msgTypeStr;
-        switch (header.GetMessageType())
-        {
-        case RsvpHeader::PATH: msgTypeStr = "PATH"; break;
-        case RsvpHeader::RESV: msgTypeStr = "RESV"; break;
-        case RsvpHeader::PATH_ERR: msgTypeStr = "PATH_ERR"; break;
-        case RsvpHeader::RESV_ERR: msgTypeStr = "RESV_ERR"; break;
-        case RsvpHeader::PATH_TEAR: msgTypeStr = "PATH_TEAR"; break;
-        case RsvpHeader::RESV_TEAR: msgTypeStr = "RESV_TEAR"; break;
-        default: msgTypeStr = "UNKNOWN"; break;
-        }
 
         HandleIncomingHeader(header, previousHop);
     }
@@ -2016,8 +1993,6 @@ RsvpApp::HandlePathMessage(const RsvpHeader& header, Ipv4Address previousHop)
     const bool isReceiver = IsSessionReceiver(header);
     const bool isSender = IsSessionSender(header);
 
-    // VERIFICATION LOG: PATH message handling
-    std::string roleStr = isSender ? "SENDER" : isReceiver ? "RECEIVER" : "ROUTER";
 
     if (isReceiver)
     {
@@ -2108,7 +2083,6 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
                                                          header.GetMrGroupId(),
                                                          header.GetMrPathId());
 
-                        // VERIFICATION LOG: QoS state installation on sender
                     }
                 }
             }
@@ -2163,7 +2137,6 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
     if (CanAdmitReservation(
             header, requested, candidateReserved, usesInterfaceAdmission, admissionInterface))
     {
-        // VERIFICATION LOG: Admission control SUCCESS
         if (usesInterfaceAdmission)
         {
             const uint32_t capacity = GetInterfaceCapacity(admissionInterface);
@@ -2221,7 +2194,6 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
                                              header.GetMrGroupId(),
                                              header.GetMrPathId());
 
-            // VERIFICATION LOG: QoS state installation (transit node)
         }
         if (m_qosForwarder)
         {
@@ -2243,14 +2215,12 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
                     nextHop = pathStateIt->downstreamNextHop;
                 }
 
-                // VERIFICATION LOG: Installing protected session with interface admission
 
                 m_qosForwarder->AddProtectedSession(
                     header.GetSessionId(), requested, qosOutgoingInterface, nextHop, true);
             }
             else
             {
-                // VERIFICATION LOG: Installing protected session with total capacity
 
                 m_qosForwarder->AddProtectedSession(header.GetSessionId(), requested);
             }
@@ -2261,7 +2231,6 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
                 auto pathStateIt = FindPathState(header.GetSessionId(), header.GetSender());
                 if (pathStateIt != m_pathStates.end() && pathStateIt->mrEnabled)
                 {
-                    // VERIFICATION LOG: Registering MR path after RESV success
 
                     m_qosForwarder->RegisterMrPath(pathStateIt->mrGroupId,
                                                    pathStateIt->mrPathId,
@@ -2292,7 +2261,6 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
     }
     else
     {
-        // VERIFICATION LOG: Admission control FAILED
         if (usesInterfaceAdmission)
         {
             const uint32_t existingOnInterface =
@@ -2544,7 +2512,6 @@ RsvpApp::SendMrPathSet(uint32_t baseSessionId)
             SendWithHeader(header, nextHop);
             ++sentPathCount;
 
-            // VERIFICATION LOG: Per-subpath PATH sending
 
             NS_LOG_INFO(NowString() << " Sender sent MR Path (SIGNAL_PER_PATH): baseSession=" << baseSessionId
                                     << " subSession=" << subSessionId << " group=" << m_mrGroupId
@@ -3035,7 +3002,6 @@ RsvpApp::SendResv(const RsvpHeader& pathHeader)
         resvHeader.SetMrMode(pathHeader.GetMrMode());
     }
 
-    // VERIFICATION LOG: Receiver sending RESV
 
     SendWithHeader(resvHeader, nextHop);
     NS_LOG_INFO(NowString() << " Receiver sent Resv: session=" << pathHeader.GetSessionId()
@@ -3096,7 +3062,6 @@ RsvpApp::ForwardPath(const RsvpHeader& pathHeader)
         receiverAddress = m_receiverAddress;
     }
 
-    // VERIFICATION LOG: ForwardPath attempt
 
     // Check if this is an MR-enabled PATH that should follow a specific pathId route
     Ipv4Address nextHop = Ipv4Address::GetAny();
@@ -3136,11 +3101,6 @@ RsvpApp::ForwardPath(const RsvpHeader& pathHeader)
                                                 << nextHop << " - outgoingInterface will be invalid");
                     }
 
-                    // VERIFICATION LOG: MR PATH forwarding along specified pathId
-                    uint32_t nextHopNodeId = 0;
-                    if (ResolveNodeIdByAddress(nextHop, nextHopNodeId))
-                    {
-                    }
 
                     NS_LOG_INFO(NowString() << " Forward MR PATH using MR-aware routing: session="
                                             << pathHeader.GetSessionId() << " pathId=" << pathId
@@ -3183,7 +3143,6 @@ RsvpApp::ForwardPath(const RsvpHeader& pathHeader)
         pathStateIt->downstreamNextHop = nextHop;
         pathStateIt->outgoingInterface = interfaceIndex;
 
-        // VERIFICATION LOG: PathState outgoingInterface assignment
 
         if (pathStateIt->mrEnabled && m_qosForwarder && m_mrSetupMode == INSTALL_ONLY)
         {
@@ -3495,25 +3454,13 @@ RsvpApp::CanAdmitReservation(const RsvpHeader& header,
         candidateInterfaceReserved += requestedBandwidth;
         candidateReserved = candidateInterfaceReserved;
 
-        const uint32_t interfaceCapacity = GetInterfaceCapacity(admissionInterface);
-        const uint32_t available = (interfaceCapacity >= (candidateReserved - requestedBandwidth))
-                                       ? (interfaceCapacity - (candidateReserved - requestedBandwidth))
-                                       : 0;
-        const bool admitted = candidateReserved <= interfaceCapacity;
-
-        // VERIFICATION LOG: Interface-level admission check
-
-        if (!admitted)
-        {
-        }
-
+        const bool admitted = candidateReserved <= GetInterfaceCapacity(admissionInterface);
         return admitted;
     }
 
     NS_LOG_INFO(NowString() << " No interface capacity for session=" << header.GetSessionId()
                             << ", fallback to total capacity admission");
 
-    // VERIFICATION LOG: Fallback to total capacity
 
     const uint32_t existingBandwidth =
         GetReservedBandwidthForSession(header.GetSessionId(), header.GetReceiver());
@@ -3547,32 +3494,7 @@ RsvpApp::SendWithHeader(const RsvpHeader& header, Ipv4Address nextHop)
     Ptr<Packet> packet = Create<Packet>();
     packet->AddHeader(header);
 
-    // Get socket's bound address for debugging
-    Address localAddr;
-    m_socket->GetSockName(localAddr);
-    Ipv4Address localIpv4 = Ipv4Address::GetAny();
-    uint16_t localPort = 0;
-    if (InetSocketAddress::IsMatchingType(localAddr))
-    {
-        InetSocketAddress inetAddr = InetSocketAddress::ConvertFrom(localAddr);
-        localIpv4 = inetAddr.GetIpv4();
-        localPort = inetAddr.GetPort();
-    }
-
-    int result = m_socket->SendTo(packet, 0, InetSocketAddress(nextHop, m_port));
-
-    // VERIFICATION LOG: Track actual UDP send
-    std::string msgTypeStr;
-    switch (header.GetMessageType())
-    {
-    case RsvpHeader::PATH: msgTypeStr = "PATH"; break;
-    case RsvpHeader::RESV: msgTypeStr = "RESV"; break;
-    case RsvpHeader::PATH_ERR: msgTypeStr = "PATH_ERR"; break;
-    case RsvpHeader::RESV_ERR: msgTypeStr = "RESV_ERR"; break;
-    case RsvpHeader::PATH_TEAR: msgTypeStr = "PATH_TEAR"; break;
-    case RsvpHeader::RESV_TEAR: msgTypeStr = "RESV_TEAR"; break;
-    default: msgTypeStr = "UNKNOWN"; break;
-    }
+    m_socket->SendTo(packet, 0, InetSocketAddress(nextHop, m_port));
 }
 
 Ipv4Address

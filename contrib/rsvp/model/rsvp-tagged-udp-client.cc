@@ -232,13 +232,6 @@ RsvpTaggedUdpClient::SendPacket()
     {
         pathIds = m_rsvpApp->GetMrEstablishedPathIds(m_sessionId, m_mrGroupId);
 
-        // VERIFICATION LOG: Data plane using established pathIds
-        for (size_t i = 0; i < pathIds.size(); ++i)
-        {
-            if (i > 0) std::cout << ",";
-            std::cout << pathIds[i];
-        }
-        std::cout << "] count=" << pathIds.size() << std::endl;
     }
 
     uint32_t replicaCount = 1u;
@@ -289,10 +282,6 @@ RsvpTaggedUdpClient::SendPacket()
         flowTag.SetMrReplicaCount(replicaCount);
         packet->AddPacketTag(flowTag);
 
-        // VERIFICATION LOG: Building data replica with RsvpFlowTag
-        if (m_enableMrRsvp && m_originalTxPackets <= 3)
-        {
-        }
 
         // Set DSCP for device-layer classification
         // Use childSessionId encoded in DSCP (6 bits, values 0-63)
@@ -355,16 +344,6 @@ RsvpTaggedUdpClient::SendPacket()
             sendResult = m_socket->Send(packet);
         }
 
-        // VERIFICATION LOG: Sending data replica with per-path routing
-        if (m_enableMrRsvp && m_originalTxPackets <= 3)
-        {
-
-            if (nextHop == Ipv4Address::GetAny())
-            {
-                std::cout << " WARNING=no_nexthop_found_using_default_socket";
-            }
-            std::cout << std::endl;
-        }
 
         ++m_replicaTxPackets;
     }
