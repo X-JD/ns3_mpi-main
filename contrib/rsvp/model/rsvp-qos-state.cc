@@ -63,17 +63,18 @@ RsvpQosState::~RsvpQosState()
 }
 
 void
-RsvpQosState::AddOrUpdateReservation(uint32_t interfaceIndex,
-                                      uint32_t sessionId,
-                                      DataRate reservedRate,
-                                      Ipv4Address source,
-                                      Ipv4Address destination,
-                                      uint32_t mrGroupId,
-                                      uint32_t mrPathId)
+RsvpQosState::AddOrUpdateReservation(uint32_t nodeId,
+                                     uint32_t interfaceIndex,
+                                     uint32_t sessionId,
+                                     DataRate reservedRate,
+                                     Ipv4Address source,
+                                     Ipv4Address destination,
+                                     uint32_t mrGroupId,
+                                     uint32_t mrPathId)
 {
-    NS_LOG_FUNCTION(this << interfaceIndex << sessionId << reservedRate.GetBitRate());
+    NS_LOG_FUNCTION(this << nodeId << interfaceIndex << sessionId << reservedRate.GetBitRate());
 
-    const ReservationKey key = std::make_pair(interfaceIndex, sessionId);
+    const ReservationKey key = std::make_tuple(nodeId, interfaceIndex, sessionId);
     auto it = m_reservations.find(key);
 
     if (it == m_reservations.end())
@@ -91,9 +92,10 @@ RsvpQosState::AddOrUpdateReservation(uint32_t interfaceIndex,
         reservation.mrPathId = mrPathId;
 
         m_reservations[key] = reservation;
-        m_interfaceSessions[interfaceIndex].insert(sessionId);
+        m_interfaceSessions[NodeInterfaceKey(nodeId, interfaceIndex)].insert(sessionId);
 
-        NS_LOG_INFO("Added reservation: interface=" << interfaceIndex
+        NS_LOG_INFO("Added reservation: node=" << nodeId
+                                                     << " interface=" << interfaceIndex
                                                      << " session=" << sessionId
                                                      << " rate=" << reservedRate.GetBitRate() << " bps");
 
@@ -110,7 +112,8 @@ RsvpQosState::AddOrUpdateReservation(uint32_t interfaceIndex,
         it->second.mrGroupId = mrGroupId;
         it->second.mrPathId = mrPathId;
 
-        NS_LOG_INFO("Updated reservation: interface=" << interfaceIndex
+        NS_LOG_INFO("Updated reservation: node=" << nodeId
+                                                       << " interface=" << interfaceIndex
                                                        << " session=" << sessionId
                                                        << " rate=" << reservedRate.GetBitRate() << " bps");
 
@@ -119,18 +122,37 @@ RsvpQosState::AddOrUpdateReservation(uint32_t interfaceIndex,
 }
 
 void
-RsvpQosState::RemoveReservation(uint32_t interfaceIndex, uint32_t sessionId)
+RsvpQosState::AddOrUpdateReservation(uint32_t interfaceIndex,
+                                     uint32_t sessionId,
+                                     DataRate reservedRate,
+                                     Ipv4Address source,
+                                     Ipv4Address destination,
+                                     uint32_t mrGroupId,
+                                     uint32_t mrPathId)
 {
-    NS_LOG_FUNCTION(this << interfaceIndex << sessionId);
+    AddOrUpdateReservation(LEGACY_NODE_SCOPE,
+                           interfaceIndex,
+                           sessionId,
+                           reservedRate,
+                           source,
+                           destination,
+                           mrGroupId,
+                           mrPathId);
+}
 
-    const ReservationKey key = std::make_pair(interfaceIndex, sessionId);
+void
+RsvpQosState::RemoveReservation(uint32_t nodeId, uint32_t interfaceIndex, uint32_t sessionId)
+{
+    NS_LOG_FUNCTION(this << nodeId << interfaceIndex << sessionId);
+
+    const ReservationKey key = std::make_tuple(nodeId, interfaceIndex, sessionId);
     auto it = m_reservations.find(key);
 
     if (it != m_reservations.end())
     {
         m_reservations.erase(it);
 
-        auto interfaceIt = m_interfaceSessions.find(interfaceIndex);
+        auto interfaceIt = m_interfaceSessions.find(NodeInterfaceKey(nodeId, interfaceIndex));
         if (interfaceIt != m_interfaceSessions.end())
         {
             interfaceIt->second.erase(sessionId);
@@ -140,7 +162,8 @@ RsvpQosState::RemoveReservation(uint32_t interfaceIndex, uint32_t sessionId)
             }
         }
 
-        NS_LOG_INFO("Removed reservation: interface=" << interfaceIndex
+        NS_LOG_INFO("Removed reservation: node=" << nodeId
+                                                       << " interface=" << interfaceIndex
                                                        << " session=" << sessionId);
 
         m_reservationRemovedTrace(interfaceIndex, sessionId);
@@ -148,16 +171,22 @@ RsvpQosState::RemoveReservation(uint32_t interfaceIndex, uint32_t sessionId)
 }
 
 void
+RsvpQosState::RemoveReservation(uint32_t interfaceIndex, uint32_t sessionId)
+{
+    RemoveReservation(LEGACY_NODE_SCOPE, interfaceIndex, sessionId);
+}
+
+void
 RsvpQosState::RemoveReservation(uint32_t sessionId)
 {
     NS_LOG_FUNCTION(this << sessionId);
 
-    // Find all reservations for this session across all interfaces
-    std::vector<std::pair<uint32_t, uint32_t>> toRemove;
+    // Find all reservations for this session across all nodes/interfaces
+    std::vector<ReservationKey> toRemove;
 
     for (const auto& entry : m_reservations)
     {
-        if (entry.first.second == sessionId)
+        if (std::get<2>(entry.first) == sessionId)
         {
             toRemove.push_back(entry.first);
         }
@@ -165,23 +194,29 @@ RsvpQosState::RemoveReservation(uint32_t sessionId)
 
     for (const auto& key : toRemove)
     {
-        RemoveReservation(key.first, key.second);
+        RemoveReservation(std::get<0>(key), std::get<1>(key), std::get<2>(key));
     }
 }
 
 bool
-RsvpQosState::IsReserved(uint32_t interfaceIndex, uint32_t sessionId) const
+RsvpQosState::IsReserved(uint32_t nodeId, uint32_t interfaceIndex, uint32_t sessionId) const
 {
-    const ReservationKey key = std::make_pair(interfaceIndex, sessionId);
+    const ReservationKey key = std::make_tuple(nodeId, interfaceIndex, sessionId);
     auto it = m_reservations.find(key);
 
     return it != m_reservations.end() && it->second.active;
 }
 
-DataRate
-RsvpQosState::GetReservedRate(uint32_t interfaceIndex, uint32_t sessionId) const
+bool
+RsvpQosState::IsReserved(uint32_t interfaceIndex, uint32_t sessionId) const
 {
-    const ReservationKey key = std::make_pair(interfaceIndex, sessionId);
+    return IsReserved(LEGACY_NODE_SCOPE, interfaceIndex, sessionId);
+}
+
+DataRate
+RsvpQosState::GetReservedRate(uint32_t nodeId, uint32_t interfaceIndex, uint32_t sessionId) const
+{
+    const ReservationKey key = std::make_tuple(nodeId, interfaceIndex, sessionId);
     auto it = m_reservations.find(key);
 
     if (it != m_reservations.end() && it->second.active)
@@ -192,17 +227,23 @@ RsvpQosState::GetReservedRate(uint32_t interfaceIndex, uint32_t sessionId) const
     return DataRate(0);
 }
 
+DataRate
+RsvpQosState::GetReservedRate(uint32_t interfaceIndex, uint32_t sessionId) const
+{
+    return GetReservedRate(LEGACY_NODE_SCOPE, interfaceIndex, sessionId);
+}
+
 std::vector<uint32_t>
-RsvpQosState::GetReservedSessions(uint32_t interfaceIndex) const
+RsvpQosState::GetReservedSessions(uint32_t nodeId, uint32_t interfaceIndex) const
 {
     std::vector<uint32_t> sessions;
 
-    auto interfaceIt = m_interfaceSessions.find(interfaceIndex);
+    auto interfaceIt = m_interfaceSessions.find(NodeInterfaceKey(nodeId, interfaceIndex));
     if (interfaceIt != m_interfaceSessions.end())
     {
         for (uint32_t sessionId : interfaceIt->second)
         {
-            const ReservationKey key = std::make_pair(interfaceIndex, sessionId);
+            const ReservationKey key = std::make_tuple(nodeId, interfaceIndex, sessionId);
             auto it = m_reservations.find(key);
             if (it != m_reservations.end() && it->second.active)
             {
@@ -216,10 +257,25 @@ RsvpQosState::GetReservedSessions(uint32_t interfaceIndex) const
 
 bool
 RsvpQosState::GetReservation(uint32_t interfaceIndex,
-                              uint32_t sessionId,
-                              SessionReservation& reservation) const
+                             uint32_t sessionId,
+                             SessionReservation& reservation) const
 {
-    const ReservationKey key = std::make_pair(interfaceIndex, sessionId);
+    return GetReservation(LEGACY_NODE_SCOPE, interfaceIndex, sessionId, reservation);
+}
+
+std::vector<uint32_t>
+RsvpQosState::GetReservedSessions(uint32_t interfaceIndex) const
+{
+    return GetReservedSessions(LEGACY_NODE_SCOPE, interfaceIndex);
+}
+
+bool
+RsvpQosState::GetReservation(uint32_t nodeId,
+                             uint32_t interfaceIndex,
+                             uint32_t sessionId,
+                             SessionReservation& reservation) const
+{
+    const ReservationKey key = std::make_tuple(nodeId, interfaceIndex, sessionId);
     auto it = m_reservations.find(key);
 
     if (it != m_reservations.end())
@@ -232,16 +288,16 @@ RsvpQosState::GetReservation(uint32_t interfaceIndex,
 }
 
 DataRate
-RsvpQosState::GetTotalReservedRate(uint32_t interfaceIndex) const
+RsvpQosState::GetTotalReservedRate(uint32_t nodeId, uint32_t interfaceIndex) const
 {
     uint64_t totalBps = 0;
 
-    auto interfaceIt = m_interfaceSessions.find(interfaceIndex);
+    auto interfaceIt = m_interfaceSessions.find(NodeInterfaceKey(nodeId, interfaceIndex));
     if (interfaceIt != m_interfaceSessions.end())
     {
         for (uint32_t sessionId : interfaceIt->second)
         {
-            const ReservationKey key = std::make_pair(interfaceIndex, sessionId);
+            const ReservationKey key = std::make_tuple(nodeId, interfaceIndex, sessionId);
             auto it = m_reservations.find(key);
             if (it != m_reservations.end() && it->second.active)
             {
@@ -253,6 +309,12 @@ RsvpQosState::GetTotalReservedRate(uint32_t interfaceIndex) const
     return DataRate(totalBps);
 }
 
+DataRate
+RsvpQosState::GetTotalReservedRate(uint32_t interfaceIndex) const
+{
+    return GetTotalReservedRate(LEGACY_NODE_SCOPE, interfaceIndex);
+}
+
 std::set<uint32_t>
 RsvpQosState::GetInterfacesWithReservations() const
 {
@@ -262,7 +324,7 @@ RsvpQosState::GetInterfacesWithReservations() const
     {
         if (!entry.second.empty())
         {
-            interfaces.insert(entry.first);
+            interfaces.insert(entry.first.second);
         }
     }
 
@@ -270,27 +332,34 @@ RsvpQosState::GetInterfacesWithReservations() const
 }
 
 void
-RsvpQosState::DeactivateReservation(uint32_t interfaceIndex, uint32_t sessionId)
+RsvpQosState::DeactivateReservation(uint32_t nodeId, uint32_t interfaceIndex, uint32_t sessionId)
 {
-    NS_LOG_FUNCTION(this << interfaceIndex << sessionId);
+    NS_LOG_FUNCTION(this << nodeId << interfaceIndex << sessionId);
 
-    const ReservationKey key = std::make_pair(interfaceIndex, sessionId);
+    const ReservationKey key = std::make_tuple(nodeId, interfaceIndex, sessionId);
     auto it = m_reservations.find(key);
 
     if (it != m_reservations.end())
     {
         it->second.active = false;
-        NS_LOG_INFO("Deactivated reservation: interface=" << interfaceIndex
+        NS_LOG_INFO("Deactivated reservation: node=" << nodeId
+                                                           << " interface=" << interfaceIndex
                                                            << " session=" << sessionId);
     }
 }
 
 void
-RsvpQosState::RefreshReservation(uint32_t interfaceIndex, uint32_t sessionId)
+RsvpQosState::DeactivateReservation(uint32_t interfaceIndex, uint32_t sessionId)
 {
-    NS_LOG_FUNCTION(this << interfaceIndex << sessionId);
+    DeactivateReservation(LEGACY_NODE_SCOPE, interfaceIndex, sessionId);
+}
 
-    const ReservationKey key = std::make_pair(interfaceIndex, sessionId);
+void
+RsvpQosState::RefreshReservation(uint32_t nodeId, uint32_t interfaceIndex, uint32_t sessionId)
+{
+    NS_LOG_FUNCTION(this << nodeId << interfaceIndex << sessionId);
+
+    const ReservationKey key = std::make_tuple(nodeId, interfaceIndex, sessionId);
     auto it = m_reservations.find(key);
 
     if (it != m_reservations.end())
@@ -298,6 +367,12 @@ RsvpQosState::RefreshReservation(uint32_t interfaceIndex, uint32_t sessionId)
         it->second.lastRefreshTime = Simulator::Now();
         it->second.active = true;
     }
+}
+
+void
+RsvpQosState::RefreshReservation(uint32_t interfaceIndex, uint32_t sessionId)
+{
+    RefreshReservation(LEGACY_NODE_SCOPE, interfaceIndex, sessionId);
 }
 
 uint32_t
@@ -308,7 +383,7 @@ RsvpQosState::ExpireOldReservations(Time maxAge)
     const Time now = Simulator::Now();
     uint32_t expiredCount = 0;
 
-    std::vector<std::pair<uint32_t, uint32_t>> toRemove;
+    std::vector<ReservationKey> toRemove;
 
     for (const auto& entry : m_reservations)
     {
@@ -320,7 +395,7 @@ RsvpQosState::ExpireOldReservations(Time maxAge)
 
     for (const auto& key : toRemove)
     {
-        RemoveReservation(key.first, key.second);
+        RemoveReservation(std::get<0>(key), std::get<1>(key), std::get<2>(key));
         ++expiredCount;
     }
 
@@ -360,14 +435,20 @@ RsvpQosState::GetNActiveReservations() const
 uint32_t
 RsvpQosState::GetNActiveReservations(uint32_t interfaceIndex) const
 {
+    return GetNActiveReservations(LEGACY_NODE_SCOPE, interfaceIndex);
+}
+
+uint32_t
+RsvpQosState::GetNActiveReservations(uint32_t nodeId, uint32_t interfaceIndex) const
+{
     uint32_t count = 0;
 
-    auto interfaceIt = m_interfaceSessions.find(interfaceIndex);
+    auto interfaceIt = m_interfaceSessions.find(NodeInterfaceKey(nodeId, interfaceIndex));
     if (interfaceIt != m_interfaceSessions.end())
     {
         for (uint32_t sessionId : interfaceIt->second)
         {
-            const ReservationKey key = std::make_pair(interfaceIndex, sessionId);
+            const ReservationKey key = std::make_tuple(nodeId, interfaceIndex, sessionId);
             auto it = m_reservations.find(key);
             if (it != m_reservations.end() && it->second.active)
             {
@@ -376,6 +457,34 @@ RsvpQosState::GetNActiveReservations(uint32_t interfaceIndex) const
         }
     }
 
+    return count;
+}
+
+std::set<std::pair<uint32_t, uint32_t>>
+RsvpQosState::GetNodeInterfacePairsWithReservations() const
+{
+    std::set<std::pair<uint32_t, uint32_t>> pairs;
+    for (const auto& entry : m_interfaceSessions)
+    {
+        if (!entry.second.empty())
+        {
+            pairs.insert(entry.first);
+        }
+    }
+    return pairs;
+}
+
+uint32_t
+RsvpQosState::CountReservationsForSession(uint32_t sessionId) const
+{
+    uint32_t count = 0;
+    for (const auto& entry : m_reservations)
+    {
+        if (entry.second.active && std::get<2>(entry.first) == sessionId)
+        {
+            ++count;
+        }
+    }
     return count;
 }
 

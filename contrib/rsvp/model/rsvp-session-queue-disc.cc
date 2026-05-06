@@ -21,6 +21,7 @@
 #include "ns3/socket.h"
 
 #include "ns3/drop-tail-queue.h"
+#include "ns3/ipv4.h"
 #include "ns3/ipv4-address.h"
 #include "ns3/ipv4-header.h"
 #include "ns3/ipv4-queue-disc-item.h"
@@ -37,6 +38,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <set>
 
 namespace ns3
 {
@@ -138,10 +141,18 @@ RsvpSessionQueueDisc::~RsvpSessionQueueDisc()
 uint32_t
 RsvpSessionQueueDisc::GetNodeId() const
 {
-    // Try to get node ID from the QosState's registered interfaces
-    // If not available, return interface index as a proxy
-    // This is a best-effort approach since QueueDisc doesn't directly expose the node
-    return m_interfaceIndex;
+    Ptr<NetDeviceQueueInterface> ndqi = GetNetDeviceQueueInterface();
+    Ptr<NetDevice> device = ndqi ? ndqi->GetObject<NetDevice>() : nullptr;
+    Ptr<Node> node = device ? device->GetNode() : nullptr;
+    if (node)
+    {
+        return node->GetId();
+    }
+    if (m_interfaceIndex != 0)
+    {
+        return m_interfaceIndex;
+    }
+    return std::numeric_limits<uint32_t>::max();
 }
 
 void
@@ -192,7 +203,7 @@ RsvpSessionQueueDisc::ClassifyPacket(Ptr<const Packet> packet) const
 
     if (m_qosState && cls.reservedFlag)
     {
-        cls.hasActiveReservation = m_qosState->IsReserved(m_interfaceIndex, cls.sessionId);
+        cls.hasActiveReservation = HasActiveReservationForAnyInterface(cls.sessionId);
     }
 
     cls.isSessionTraffic = cls.hasActiveReservation;
@@ -267,6 +278,129 @@ RsvpSessionQueueDisc::GetOrCreateSessionQueue(uint32_t sessionId)
     return &m_sessions[sessionId];
 }
 
+std::vector<uint32_t>
+RsvpSessionQueueDisc::GetInterfaceLookupCandidates() const
+{
+    std::set<uint32_t> candidates;
+    if (m_interfaceIndex != 0)
+    {
+        candidates.insert(m_interfaceIndex);
+    }
+
+    Ptr<NetDeviceQueueInterface> ndqi = GetNetDeviceQueueInterface();
+    Ptr<NetDevice> device = ndqi ? ndqi->GetObject<NetDevice>() : nullptr;
+    Ptr<Node> node = device ? device->GetNode() : nullptr;
+    if (device)
+    {
+        const uint32_t devIfIndex = device->GetIfIndex();
+        if (devIfIndex != 0)
+        {
+            candidates.insert(devIfIndex);
+        }
+    }
+    if (node)
+    {
+        Ptr<Ipv4> ipv4 = node->GetObject<Ipv4>();
+        if (ipv4 && device)
+        {
+            const int32_t ipv4IfIndex = ipv4->GetInterfaceForDevice(device);
+            if (ipv4IfIndex > 0)
+            {
+                candidates.insert(static_cast<uint32_t>(ipv4IfIndex));
+            }
+        }
+    }
+
+    if (candidates.empty())
+    {
+        candidates.insert(m_interfaceIndex);
+    }
+    return std::vector<uint32_t>(candidates.begin(), candidates.end());
+}
+
+bool
+RsvpSessionQueueDisc::HasActiveReservationForAnyInterface(uint32_t sessionId) const
+{
+    if (!m_qosState)
+    {
+        return false;
+    }
+    const uint32_t nodeId = GetNodeId();
+    for (uint32_t ifIndex : GetInterfaceLookupCandidates())
+    {
+        if (m_qosState->IsReserved(nodeId, ifIndex, sessionId))
+        {
+            return true;
+        }
+    }
+
+    // Fallback: if interface index mapping is inconsistent on this node,
+    // still recognize an active reservation bound to any interface of the node.
+    const auto nodeIfPairs = m_qosState->GetNodeInterfacePairsWithReservations();
+    for (const auto& nodeIf : nodeIfPairs)
+    {
+        if (nodeIf.first == nodeId &&
+            m_qosState->IsReserved(nodeIf.first, nodeIf.second, sessionId))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+RsvpSessionQueueDisc::GetReservationForAnyInterface(
+    uint32_t sessionId,
+    RsvpQosState::SessionReservation& reservation) const
+{
+    if (!m_qosState)
+    {
+        return false;
+    }
+    const uint32_t nodeId = GetNodeId();
+    for (uint32_t ifIndex : GetInterfaceLookupCandidates())
+    {
+        if (m_qosState->GetReservation(nodeId, ifIndex, sessionId, reservation))
+        {
+            return true;
+        }
+    }
+
+    // Fallback: search all reservation-bearing interfaces on this node
+    // to tolerate interface-index mismatches between data-plane device and
+    // RSVP reservation installation path.
+    const auto nodeIfPairs = m_qosState->GetNodeInterfacePairsWithReservations();
+    for (const auto& nodeIf : nodeIfPairs)
+    {
+        if (nodeIf.first != nodeId)
+        {
+            continue;
+        }
+        if (m_qosState->GetReservation(nodeIf.first, nodeIf.second, sessionId, reservation))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<uint32_t>
+RsvpSessionQueueDisc::GetReservedSessionsForAnyInterface() const
+{
+    std::set<uint32_t> merged;
+    if (!m_qosState)
+    {
+        return {};
+    }
+    const uint32_t nodeId = GetNodeId();
+    for (uint32_t ifIndex : GetInterfaceLookupCandidates())
+    {
+        auto sessions = m_qosState->GetReservedSessions(nodeId, ifIndex);
+        merged.insert(sessions.begin(), sessions.end());
+    }
+    return std::vector<uint32_t>(merged.begin(), merged.end());
+}
+
 void
 RsvpSessionQueueDisc::SyncSessionFromQosState(SessionQueueState& session)
 {
@@ -276,7 +410,7 @@ RsvpSessionQueueDisc::SyncSessionFromQosState(SessionQueueState& session)
     }
 
     RsvpQosState::SessionReservation reservation;
-    if (m_qosState->GetReservation(m_interfaceIndex, session.sessionId, reservation))
+    if (GetReservationForAnyInterface(session.sessionId, reservation))
     {
         session.reservedRate = reservation.reservedRate;
         session.active = reservation.active;
@@ -668,9 +802,22 @@ RsvpSessionQueueDisc::DoDequeue()
         return item;
     }
 
-    // Protected sessions have nothing ready (no packets or no tokens)
-    // Allow best-effort to use the link only if borrowing is enabled
-    if (m_enableBorrowing)
+    bool hasProtectedBacklog = false;
+    for (const auto& entry : m_sessions)
+    {
+        const SessionQueueState& session = entry.second;
+        if (session.active && session.queue && session.queue->GetNPackets() > 0)
+        {
+            hasProtectedBacklog = true;
+            break;
+        }
+    }
+
+    // Protected sessions have nothing ready (no packets or no tokens).
+    // When borrowing is disabled, still allow best-effort if no protected
+    // backlog exists; otherwise control-plane/baseline traffic can be
+    // unintentionally starved before RSVP reservations become active.
+    if (m_enableBorrowing || !hasProtectedBacklog)
     {
         item = DequeueFromBestEffort();
         if (item)
@@ -777,7 +924,7 @@ RsvpSessionQueueDisc::InitializeParams()
     // Pre-create session queues for any existing reservations
     if (m_qosState)
     {
-        auto sessions = m_qosState->GetReservedSessions(m_interfaceIndex);
+        auto sessions = GetReservedSessionsForAnyInterface();
         for (uint32_t sessionId : sessions)
         {
             GetOrCreateSessionQueue(sessionId);

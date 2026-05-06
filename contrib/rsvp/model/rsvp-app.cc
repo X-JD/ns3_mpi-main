@@ -611,7 +611,8 @@ RsvpApp::SetQosState(Ptr<RsvpQosState> qosState)
             senderAddr = pathIt->sender;
         }
 
-        m_qosState->AddOrUpdateReservation(state.outgoingInterface,
+        m_qosState->AddOrUpdateReservation(GetNode()->GetId(),
+                                           state.outgoingInterface,
                                            state.sessionId,
                                            rate,
                                            senderAddr,
@@ -1589,6 +1590,39 @@ RsvpApp::GetReservedCapacity() const
     return m_reservedCapacity;
 }
 
+void
+RsvpApp::RegisterInstalledMrPath(uint32_t baseSessionId,
+                                  uint32_t groupId,
+                                  uint32_t pathId,
+                                  Ipv4Address downstreamNextHop)
+{
+    if (baseSessionId == 0 || pathId == 0)
+    {
+        return;
+    }
+
+    const uint32_t effectiveGroupId = (groupId == 0) ? m_mrGroupId : groupId;
+    const uint64_t installKey = MakeMrInstallKey(baseSessionId, effectiveGroupId);
+
+    auto& cached = m_mrInstalledPathIdsBySessionGroup[installKey];
+    if (std::find(cached.begin(), cached.end(), pathId) == cached.end())
+    {
+        cached.push_back(pathId);
+        std::sort(cached.begin(), cached.end());
+    }
+
+    if (downstreamNextHop != Ipv4Address::GetAny())
+    {
+        m_mrSenderPathNextHop[MakeMrKey(effectiveGroupId, pathId)] = downstreamNextHop;
+    }
+
+    NS_LOG_INFO(NowString() << " RegisterInstalledMrPath: baseSession=" << baseSessionId
+                            << " group=" << effectiveGroupId
+                            << " path=" << pathId
+                            << " nextHop=" << downstreamNextHop
+                            << " cachedPathCount=" << cached.size());
+}
+
 uint32_t
 RsvpApp::GetMrEstablishedPathCount(uint32_t baseSessionId, uint32_t groupId) const
 {
@@ -2075,13 +2109,14 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
                     if (outInterface != RSVP_INVALID_INTERFACE)
                     {
                         const DataRate rate(static_cast<uint64_t>(header.GetRequestedBandwidth()) * 1000ull);
-                        m_qosState->AddOrUpdateReservation(outInterface,
-                                                         header.GetSessionId(),
-                                                         rate,
-                                                         header.GetSender(),
-                                                         header.GetReceiver(),
-                                                         header.GetMrGroupId(),
-                                                         header.GetMrPathId());
+                        m_qosState->AddOrUpdateReservation(GetNode()->GetId(),
+                                                           outInterface,
+                                                           header.GetSessionId(),
+                                                           rate,
+                                                           header.GetSender(),
+                                                           header.GetReceiver(),
+                                                           header.GetMrGroupId(),
+                                                           header.GetMrPathId());
 
                     }
                 }
@@ -2186,13 +2221,14 @@ RsvpApp::HandleResvMessage(const RsvpHeader& header)
         if (usesInterfaceAdmission && m_qosState)
         {
             const DataRate rate(static_cast<uint64_t>(requested) * 1000ull);
-            m_qosState->AddOrUpdateReservation(admissionInterface,
-                                             header.GetSessionId(),
-                                             rate,
-                                             header.GetSender(),
-                                             header.GetReceiver(),
-                                             header.GetMrGroupId(),
-                                             header.GetMrPathId());
+            m_qosState->AddOrUpdateReservation(GetNode()->GetId(),
+                                               admissionInterface,
+                                               header.GetSessionId(),
+                                               rate,
+                                               header.GetSender(),
+                                               header.GetReceiver(),
+                                               header.GetMrGroupId(),
+                                               header.GetMrPathId());
 
         }
         if (m_qosForwarder)

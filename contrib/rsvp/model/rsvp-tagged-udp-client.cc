@@ -9,10 +9,14 @@
 #include "ns3/boolean.h"
 #include "ns3/data-rate.h"
 #include "ns3/double.h"
+#include "ns3/flow-id-tag.h"
 #include "ns3/inet-socket-address.h"
 #include "ns3/inet6-socket-address.h"
 #include "ns3/ipv4.h"
 #include "ns3/ipv4-address.h"
+#include "ns3/channel.h"
+#include "ns3/net-device.h"
+#include "ns3/node.h"
 #include "ns3/log.h"
 #include "ns3/packet.h"
 #include "ns3/seq-ts-header.h"
@@ -32,6 +36,99 @@ namespace ns3
 NS_LOG_COMPONENT_DEFINE("RsvpTaggedUdpClient");
 
 NS_OBJECT_ENSURE_REGISTERED(RsvpTaggedUdpClient);
+
+namespace
+{
+
+bool
+FindExactOutgoingDeviceForNextHop(Ptr<Node> node,
+                                  const Ipv4Address& nextHop,
+                                  Ptr<NetDevice>& outDevice,
+                                  Ipv4Address& localAddress,
+                                  uint32_t& outInterfaceIndex)
+{
+    outDevice = nullptr;
+    localAddress = Ipv4Address::GetAny();
+    outInterfaceIndex = 0;
+
+    Ptr<Ipv4> ipv4 = node ? node->GetObject<Ipv4>() : nullptr;
+    if (!ipv4 || nextHop == Ipv4Address::GetAny())
+    {
+        return false;
+    }
+
+    // Do not decide by subnet alone. In this simulator many point-to-point
+    // ISL/GSL interfaces share a broad /16 mask, so a subnet match can bind
+    // every MR path to the first 10.1.x.x interface. Instead, inspect the
+    // channel peer and require the peer interface address to equal nextHop.
+    for (uint32_t ifIndex = 1; ifIndex < ipv4->GetNInterfaces(); ++ifIndex)
+    {
+        Ptr<NetDevice> dev = ipv4->GetNetDevice(ifIndex);
+        if (!dev)
+        {
+            continue;
+        }
+
+        Ptr<Channel> channel = dev->GetChannel();
+        if (!channel)
+        {
+            continue;
+        }
+
+        bool peerMatches = false;
+        for (uint32_t c = 0; c < channel->GetNDevices() && !peerMatches; ++c)
+        {
+            Ptr<NetDevice> peerDev = channel->GetDevice(c);
+            if (!peerDev || peerDev == dev)
+            {
+                continue;
+            }
+
+            Ptr<Node> peerNode = peerDev->GetNode();
+            Ptr<Ipv4> peerIpv4 = peerNode ? peerNode->GetObject<Ipv4>() : nullptr;
+            if (!peerIpv4)
+            {
+                continue;
+            }
+
+            const int32_t peerIfSigned = peerIpv4->GetInterfaceForDevice(peerDev);
+            if (peerIfSigned < 0)
+            {
+                continue;
+            }
+            const uint32_t peerIfIndex = static_cast<uint32_t>(peerIfSigned);
+            for (uint32_t a = 0; a < peerIpv4->GetNAddresses(peerIfIndex); ++a)
+            {
+                if (peerIpv4->GetAddress(peerIfIndex, a).GetLocal() == nextHop)
+                {
+                    peerMatches = true;
+                    break;
+                }
+            }
+        }
+
+        if (!peerMatches)
+        {
+            continue;
+        }
+
+        for (uint32_t a = 0; a < ipv4->GetNAddresses(ifIndex); ++a)
+        {
+            const Ipv4Address candidate = ipv4->GetAddress(ifIndex, a).GetLocal();
+            if (candidate != Ipv4Address::GetAny() && candidate != Ipv4Address::GetLoopback())
+            {
+                outDevice = dev;
+                localAddress = candidate;
+                outInterfaceIndex = ifIndex;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+} // namespace
 
 TypeId
 RsvpTaggedUdpClient::GetTypeId()
@@ -75,6 +172,11 @@ RsvpTaggedUdpClient::GetTypeId()
                                           UintegerValue(1),
                                           MakeUintegerAccessor(&RsvpTaggedUdpClient::m_sessionId),
                                           MakeUintegerChecker<uint32_t>())
+                            .AddAttribute("FlowId",
+                                          "Flow identifier encoded in FlowIdTag for switch flow-table matching.",
+                                          UintegerValue(9999999),
+                                          MakeUintegerAccessor(&RsvpTaggedUdpClient::m_flowId),
+                                          MakeUintegerChecker<uint32_t>())
                             .AddAttribute("IsReserved",
                                           "Reservation flag to encode in RsvpFlowTag.",
                                           BooleanValue(false),
@@ -106,6 +208,7 @@ RsvpTaggedUdpClient::RsvpTaggedUdpClient()
       m_sendJitterFraction(0.0),
       m_sendJitterRv(nullptr),
       m_sessionId(1),
+      m_flowId(9999999),
       m_isReserved(false),
       m_enableMrRsvp(false),
       m_mrGroupId(1001),
@@ -134,6 +237,12 @@ void
 RsvpTaggedUdpClient::SetSessionId(uint32_t sessionId)
 {
     m_sessionId = sessionId;
+}
+
+void
+RsvpTaggedUdpClient::SetFlowId(uint32_t flowId)
+{
+    m_flowId = flowId;
 }
 
 void
@@ -239,17 +348,17 @@ RsvpTaggedUdpClient::SendPacket()
     if (m_enableMrRsvp)
     {
         replicaCount = m_mrReplicaCount;
+        // Auto replica mode: follow currently established MR path count.
+        // Do not synthesize extra pathIds when no path is established yet,
+        // otherwise data-plane bursts can self-congest before reservations are active.
         if (replicaCount == 0)
         {
             replicaCount = static_cast<uint32_t>(pathIds.empty() ? 1u : pathIds.size());
         }
         if (pathIds.empty())
         {
-            pathIds.reserve(replicaCount);
-            for (uint32_t i = 0; i < replicaCount; ++i)
-            {
-                pathIds.push_back(i + 1);
-            }
+            pathIds.push_back(1u);
+            replicaCount = 1u;
         }
         if (pathIds.size() < replicaCount)
         {
@@ -274,6 +383,31 @@ RsvpTaggedUdpClient::SendPacket()
             (m_packetSize > seqTsHeaderSize) ? (m_packetSize - seqTsHeaderSize) : 0;
         Ptr<Packet> packet = Create<Packet>(payloadSize);
         packet->AddHeader(seqTs);
+
+        if (m_flowId != 9999999)
+        {
+            FlowIdTag flowIdTag;
+            uint32_t dataPlaneFlowId = m_flowId;
+            if (m_enableMrRsvp)
+            {
+                // Use a path-specific FlowIdTag so the satellite/ground
+                // flow-table can steer each replica onto its explicit MR path.
+                // The application-layer receiver still de-duplicates by
+                // RsvpFlowTag.MrSequence, so originalTxPackets semantics stay
+                // unchanged.
+                dataPlaneFlowId = m_flowId * 100u + pathId;
+            }
+            flowIdTag.SetFlowId(dataPlaneFlowId);
+            packet->AddPacketTag(flowIdTag);
+
+            // Keep FlowIdTag and the custom Packet::FlowID field synchronized.
+            // MyRoutingProtocol::RouteOutput() asks satelliteNetDevice::SearchRoute()
+            // for the source-node route, and SearchRoute() uses packet->FlowID.
+            // Without this assignment, the first hop still follows the base flow
+            // even though downstream satelliteNetDevice::RunThroughFlowTable() sees
+            // the path-specific FlowIdTag.
+            packet->FlowID = dataPlaneFlowId;
+        }
 
         RsvpFlowTag flowTag;
         uint32_t sessionId = m_sessionId;
@@ -353,7 +487,17 @@ RsvpTaggedUdpClient::SendPacket()
         }
 
 
-        ++m_replicaTxPackets;
+        if (sendResult > 0)
+        {
+            ++m_replicaTxPackets;
+        }
+        else
+        {
+            NS_LOG_WARN("RsvpTaggedUdpClient send failed: sessionId="
+                        << sessionId << " pathId=" << pathId << " mrGroupId=" << m_mrGroupId
+                        << " nextHop=" << nextHop << " outIf=" << outInterface
+                        << " sendResult=" << sendResult);
+        }
     }
     ++m_mrSequence;
 
@@ -410,14 +554,23 @@ namespace ns3
 Ptr<Socket>
 RsvpTaggedUdpClient::GetOrCreateSocketForPath(uint32_t pathId, const Ipv4Address& nextHop)
 {
-    // Check if socket already exists for this path
     auto it = m_pathSockets.find(pathId);
     if (it != m_pathSockets.end() && it->second)
     {
         return it->second;
     }
 
-    // Create new socket for this path
+    Ptr<NetDevice> outDevice;
+    Ipv4Address localAddr;
+    uint32_t outIfIndex = 0;
+    if (!FindExactOutgoingDeviceForNextHop(GetNode(), nextHop, outDevice, localAddr, outIfIndex))
+    {
+        NS_LOG_WARN("Could not find exact outgoing device for pathId="
+                    << pathId << " nextHop=" << nextHop
+                    << "; fallback default routing will be used for this replica");
+        return nullptr;
+    }
+
     Ptr<Socket> socket = Socket::CreateSocket(GetNode(), UdpSocketFactory::GetTypeId());
     if (!socket)
     {
@@ -425,67 +578,38 @@ RsvpTaggedUdpClient::GetOrCreateSocketForPath(uint32_t pathId, const Ipv4Address
         return nullptr;
     }
 
-    // Bind to local address on the interface toward nextHop
-    Ptr<Node> node = GetNode();
-    Ptr<Ipv4> ipv4 = node->GetObject<Ipv4>();
-    if (!ipv4)
+    // Force this MR replica onto the first-hop device of its explicit path.
+    // Binding only to localAddr is insufficient in this topology because many
+    // point-to-point links share a /16 mask; BindToNetDevice passes an OIF to
+    // IPv4 routing and prevents all replicas from following the default OSPF
+    // first hop.
+    socket->BindToNetDevice(outDevice);
+
+    if (socket->Bind(InetSocketAddress(localAddr, 0)) < 0)
     {
-        NS_LOG_ERROR("Node has no IPv4 object");
+        NS_LOG_ERROR("Failed to bind path socket: pathId="
+                     << pathId << " localAddr=" << localAddr
+                     << " ifIndex=" << outIfIndex);
+        socket->Close();
         return nullptr;
     }
 
-    // Find the interface that can reach nextHop
-    Ipv4Address localAddr = Ipv4Address::GetAny();
-    for (uint32_t i = 0; i < ipv4->GetNInterfaces(); ++i)
-    {
-        if (i == 0) continue; // Skip loopback
-
-        for (uint32_t j = 0; j < ipv4->GetNAddresses(i); ++j)
-        {
-            Ipv4InterfaceAddress ifaceAddr = ipv4->GetAddress(i, j);
-            Ipv4Address addr = ifaceAddr.GetLocal();
-            Ipv4Mask mask = ifaceAddr.GetMask();
-
-            // Check if nextHop is on this subnet
-            if (addr.CombineMask(mask) == nextHop.CombineMask(mask))
-            {
-                localAddr = addr;
-                break;
-            }
-        }
-        if (localAddr != Ipv4Address::GetAny())
-        {
-            break;
-        }
-    }
-
-    if (localAddr == Ipv4Address::GetAny())
-    {
-        NS_LOG_WARN("Could not find local address for nextHop=" << nextHop);
-        return nullptr;
-    }
-
-    // Bind socket to local address
-    InetSocketAddress local = InetSocketAddress(localAddr, 0);
-    if (socket->Bind(local) < 0)
-    {
-        NS_LOG_ERROR("Failed to bind socket to " << localAddr);
-        return nullptr;
-    }
-
-    // Connect to remote receiver (not nextHop, but final destination)
     if (socket->Connect(BuildRemote()) < 0)
     {
-        NS_LOG_ERROR("Failed to connect socket");
+        NS_LOG_ERROR("Failed to connect path socket: pathId="
+                     << pathId << " localAddr=" << localAddr
+                     << " nextHop=" << nextHop
+                     << " ifIndex=" << outIfIndex);
+        socket->Close();
         return nullptr;
     }
 
-    // Store socket for reuse
     m_pathSockets[pathId] = socket;
 
-    NS_LOG_INFO("Created socket for pathId=" << pathId
-                << " localAddr=" << localAddr
-                << " nextHop=" << nextHop);
+    NS_LOG_INFO("Created exact first-hop socket for pathId="
+                << pathId << " localAddr=" << localAddr
+                << " nextHop=" << nextHop
+                << " ifIndex=" << outIfIndex);
 
     return socket;
 }

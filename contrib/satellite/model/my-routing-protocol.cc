@@ -3,6 +3,7 @@
 #include "ground-device.h"
 
 #include "ns3/ipv4-route.h"
+#include "ns3/flow-id-tag.h"
 #include "ns3/ipv4-routing-table-entry.h"
 #include "ns3/log.h"
 #include "ns3/names.h"
@@ -156,6 +157,19 @@ MyRoutingProtocol::RouteOutput(Ptr<Packet> p, const Ipv4Header& header, Ptr<NetD
 
     Ptr<Packet> packet = p->Copy();
     packet->AddHeader(newHeader);
+
+    // The source-node SearchRoute() in satelliteNetDevice matches packet->FlowID,
+    // while MR-RSVP path selection is encoded in FlowIdTag (e.g. 30001/30002/30003).
+    // Copy the tag value into Packet::FlowID before SearchRoute(), otherwise the
+    // first hop still follows the base flow id and all replicas take the same route.
+    FlowIdTag routeFlowIdTag;
+    if (packet->PeekPacketTag(routeFlowIdTag))
+    {
+        packet->FlowID = routeFlowIdTag.GetFlowId();
+        NS_LOG_DEBUG("MyRoutingProtocol::RouteOutput using FlowIdTag flowId="
+                     << packet->FlowID << " for source-node SearchRoute");
+    }
+
     uint32_t deviceCount = node->GetNDevices();
     uint32_t lastIndex = deviceCount - 1;
     // std::cout << lastIndex << std::endl;

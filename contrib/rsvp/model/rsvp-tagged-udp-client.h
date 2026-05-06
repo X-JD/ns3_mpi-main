@@ -39,6 +39,7 @@ class RsvpTaggedUdpClient : public Application
      * \brief 设置数据包标签中的 sessionId。
      */
     void SetSessionId(uint32_t sessionId);
+    void SetFlowId(uint32_t flowId);
     /**
      * \brief 设置数据包标签中的 reserved 标志。
      */
@@ -77,6 +78,7 @@ class RsvpTaggedUdpClient : public Application
     double m_sendJitterFraction;
     Ptr<UniformRandomVariable> m_sendJitterRv;
     uint32_t m_sessionId;
+    uint32_t m_flowId;
     bool m_isReserved;
     bool m_enableMrRsvp;
     uint32_t m_mrGroupId;

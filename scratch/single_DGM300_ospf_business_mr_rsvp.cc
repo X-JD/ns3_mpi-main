@@ -10,6 +10,7 @@
 #include "ns3/ospf-probe-helper.h"
 #include "ns3/ospf-readonly-bridge-helper.h"
 #include "ns3/rsvp-app.h"
+#include "ns3/rsvp-flow-tag.h"
 #include "ns3/rsvp-mr-udp-receiver.h"
 #include "ns3/rsvp-mr-path-installer.h"
 #include "ns3/rsvp-module.h"
@@ -68,10 +69,275 @@ static uint32_t g_highPriorityTaskPacketCount = 25;
 static double g_highPriorityTaskPeriodSeconds = 3600.0;
 static double g_highPriorityTaskDeadlineSeconds = 10.0;
 
+struct HighPriorityForwardTraceRecord
+{
+    double timeSeconds{0.0};
+    uint32_t flowId{0};
+    uint32_t sequence{0};
+    bool hasSequence{false};
+    uint64_t packetUid{0};
+    uint32_t currentNodeId{0};
+    Ipv4Address srcIp;
+    Ipv4Address dstIp;
+    std::string deviceType;
+    std::string action;
+    std::string reason;
+    int outputPort{-1000};
+    Ipv4Address nextHopIp;
+};
+
+static std::unordered_set<uint32_t> g_highPriorityTraceFlowIds;
+static std::unordered_set<uint32_t> g_highPriorityTraceSessionIds;
+static std::vector<HighPriorityForwardTraceRecord> g_highPriorityForwardTraceRecords;
+struct HighPriorityQdiscQueueTraceStats
+{
+    uint64_t sessionEnqueuedPackets{0};
+    uint64_t sessionEnqueuedBytes{0};
+    uint64_t sessionDequeuedPackets{0};
+    uint64_t sessionDequeuedBytes{0};
+    uint64_t bestEffortEnqueuedPackets{0};
+    uint64_t bestEffortEnqueuedBytes{0};
+    uint64_t bestEffortDequeuedPackets{0};
+    uint64_t bestEffortDequeuedBytes{0};
+};
+static std::map<std::pair<uint32_t, uint32_t>, HighPriorityQdiscQueueTraceStats>
+    g_highPriorityQdiscQueueTraceByHop;
+
+bool
+IsTrackedHighPriorityQueueDiscPacket(Ptr<const QueueDiscItem> item)
+{
+    if (!item)
+    {
+        return false;
+    }
+    Ptr<const Packet> packet = item->GetPacket();
+    if (!packet)
+    {
+        return false;
+    }
+    RsvpFlowTag flowTag;
+    if (!packet->PeekPacketTag(flowTag))
+    {
+        return false;
+    }
+    return g_highPriorityTraceSessionIds.find(flowTag.GetSessionId()) !=
+           g_highPriorityTraceSessionIds.end();
+}
+
+void
+RecordHighPrioritySessionPacketEnqueued(uint32_t nodeId,
+                                        uint32_t ifIndex,
+                                        uint32_t sessionId,
+                                        Ptr<const QueueDiscItem> item)
+{
+    if (!IsTrackedHighPriorityQueueDiscPacket(item))
+    {
+        return;
+    }
+    (void)sessionId;
+    auto& hopStats = g_highPriorityQdiscQueueTraceByHop[{nodeId, ifIndex}];
+    hopStats.sessionEnqueuedPackets++;
+    hopStats.sessionEnqueuedBytes += item->GetSize();
+}
+
+void
+RecordHighPrioritySessionPacketDequeued(uint32_t nodeId,
+                                        uint32_t ifIndex,
+                                        uint32_t sessionId,
+                                        Ptr<const QueueDiscItem> item)
+{
+    if (!IsTrackedHighPriorityQueueDiscPacket(item))
+    {
+        return;
+    }
+    (void)sessionId;
+    auto& hopStats = g_highPriorityQdiscQueueTraceByHop[{nodeId, ifIndex}];
+    hopStats.sessionDequeuedPackets++;
+    hopStats.sessionDequeuedBytes += item->GetSize();
+}
+
+void
+RecordHighPriorityBestEffortPacketEnqueued(uint32_t nodeId,
+                                           uint32_t ifIndex,
+                                           Ptr<const QueueDiscItem> item)
+{
+    if (!IsTrackedHighPriorityQueueDiscPacket(item))
+    {
+        return;
+    }
+    auto& hopStats = g_highPriorityQdiscQueueTraceByHop[{nodeId, ifIndex}];
+    hopStats.bestEffortEnqueuedPackets++;
+    hopStats.bestEffortEnqueuedBytes += item->GetSize();
+}
+
+void
+RecordHighPriorityBestEffortPacketDequeued(uint32_t nodeId,
+                                           uint32_t ifIndex,
+                                           Ptr<const QueueDiscItem> item)
+{
+    if (!IsTrackedHighPriorityQueueDiscPacket(item))
+    {
+        return;
+    }
+    auto& hopStats = g_highPriorityQdiscQueueTraceByHop[{nodeId, ifIndex}];
+    hopStats.bestEffortDequeuedPackets++;
+    hopStats.bestEffortDequeuedBytes += item->GetSize();
+}
+
+template <typename TraceType>
+void
+RecordHighPriorityForwardTraceCommon(const TraceType& trace, const std::string& deviceType)
+{
+    if (g_highPriorityTraceFlowIds.empty())
+    {
+        return;
+    }
+    if (g_highPriorityTraceFlowIds.find(trace.flowId) == g_highPriorityTraceFlowIds.end())
+    {
+        return;
+    }
+
+    HighPriorityForwardTraceRecord record;
+    record.timeSeconds = trace.timeSeconds;
+    record.flowId = trace.flowId;
+    record.sequence = trace.sequence;
+    record.hasSequence = trace.hasSequence;
+    record.packetUid = trace.packetUid;
+    record.currentNodeId = trace.currentNodeId;
+    record.srcIp = trace.srcIp;
+    record.dstIp = trace.dstIp;
+    record.deviceType = deviceType;
+    record.action = trace.action;
+    record.reason = trace.reason;
+    record.outputPort = trace.outputPort;
+    record.nextHopIp = trace.nextHopIp;
+    g_highPriorityForwardTraceRecords.push_back(record);
+}
+
+void
+RecordHighPrioritySatelliteForwardTrace(const satelliteNetDevice::ForwardDecisionTrace& trace)
+{
+    RecordHighPriorityForwardTraceCommon(trace, "satelliteNetDevice");
+}
+
+void
+RecordHighPriorityGroundForwardTrace(const groundNetDevice::ForwardDecisionTrace& trace)
+{
+    RecordHighPriorityForwardTraceCommon(trace, "groundNetDevice");
+}
+
+void
+WriteHighPriorityForwardTrace(
+    const std::filesystem::path& csvPath,
+    const std::filesystem::path& summaryPath,
+    const std::vector<HighPriorityForwardTraceRecord>& records)
+{
+    std::ofstream csv(csvPath, std::ios::out | std::ios::trunc);
+    if (csv.is_open())
+    {
+        csv << "time,flowId,sequence,packetUid,currentNodeId,srcIp,dstIp,deviceType,action,reason,outputPort,nextHopIp\n";
+        for (const auto& r : records)
+        {
+            csv << std::fixed << std::setprecision(9) << r.timeSeconds << ","
+                << r.flowId << ","
+                << (r.hasSequence ? std::to_string(r.sequence) : "") << ","
+                << r.packetUid << ","
+                << r.currentNodeId << ","
+                << r.srcIp << ","
+                << r.dstIp << ","
+                << r.deviceType << ","
+                << r.action << ","
+                << r.reason << ","
+                << r.outputPort << ","
+                << r.nextHopIp << "\n";
+        }
+    }
+
+    std::unordered_map<std::string, uint64_t> reasonCounts;
+    std::unordered_map<std::string, uint64_t> actionCounts;
+    for (const auto& r : records)
+    {
+        reasonCounts[r.reason]++;
+        actionCounts[r.action]++;
+    }
+
+    std::ofstream summary(summaryPath, std::ios::out | std::ios::trunc);
+    if (summary.is_open())
+    {
+        summary << "[HighPriorityForwardTraceSummary]\n";
+        summary << "recordCount=" << records.size() << "\n";
+        for (const auto& [action, count] : actionCounts)
+        {
+            summary << "action[" << action << "]=" << count << "\n";
+        }
+        for (const auto& [reason, count] : reasonCounts)
+        {
+            summary << "reason[" << reason << "]=" << count << "\n";
+        }
+    }
+}
+
+void
+WriteHighPriorityQdiscQueueTrace(
+    const std::filesystem::path& csvPath,
+    const std::filesystem::path& summaryPath,
+    const std::map<std::pair<uint32_t, uint32_t>, HighPriorityQdiscQueueTraceStats>& hopStatsMap)
+{
+    uint64_t totalSessionEnqueuedPackets = 0;
+    uint64_t totalSessionDequeuedPackets = 0;
+    uint64_t totalBestEffortEnqueuedPackets = 0;
+    uint64_t totalBestEffortDequeuedPackets = 0;
+
+    std::ofstream csv(csvPath, std::ios::out | std::ios::trunc);
+    if (csv.is_open())
+    {
+        csv << "nodeId,interfaceIndex,sessionEnqueuedPackets,sessionEnqueuedBytes,sessionDequeuedPackets,sessionDequeuedBytes,bestEffortEnqueuedPackets,bestEffortEnqueuedBytes,bestEffortDequeuedPackets,bestEffortDequeuedBytes\n";
+        for (const auto& [hop, stats] : hopStatsMap)
+        {
+            csv << hop.first << ","
+                << hop.second << ","
+                << stats.sessionEnqueuedPackets << ","
+                << stats.sessionEnqueuedBytes << ","
+                << stats.sessionDequeuedPackets << ","
+                << stats.sessionDequeuedBytes << ","
+                << stats.bestEffortEnqueuedPackets << ","
+                << stats.bestEffortEnqueuedBytes << ","
+                << stats.bestEffortDequeuedPackets << ","
+                << stats.bestEffortDequeuedBytes << "\n";
+        }
+    }
+
+    for (const auto& [hop, stats] : hopStatsMap)
+    {
+        (void)hop;
+        totalSessionEnqueuedPackets += stats.sessionEnqueuedPackets;
+        totalSessionDequeuedPackets += stats.sessionDequeuedPackets;
+        totalBestEffortEnqueuedPackets += stats.bestEffortEnqueuedPackets;
+        totalBestEffortDequeuedPackets += stats.bestEffortDequeuedPackets;
+    }
+
+    std::ofstream summary(summaryPath, std::ios::out | std::ios::trunc);
+    if (summary.is_open())
+    {
+        summary << "[HighPriorityQdiscQueueTraceSummary]\n";
+        summary << "trackedHopCount=" << hopStatsMap.size() << "\n";
+        summary << "sessionEnqueuedPackets=" << totalSessionEnqueuedPackets << "\n";
+        summary << "sessionDequeuedPackets=" << totalSessionDequeuedPackets << "\n";
+        summary << "bestEffortEnqueuedPackets=" << totalBestEffortEnqueuedPackets << "\n";
+        summary << "bestEffortDequeuedPackets=" << totalBestEffortDequeuedPackets << "\n";
+    }
+}
+
 uint32_t
 GetMrChildSessionIdLocal(uint32_t baseSessionId, uint32_t pathId)
 {
     return baseSessionId * 100u + pathId;
+}
+
+uint32_t
+GetMrDataPlaneFlowIdLocal(uint32_t baseFlowId, uint32_t pathId)
+{
+    return baseFlowId * 100u + pathId;
 }
 
 Ipv4Address
@@ -123,6 +389,75 @@ FindOutgoingInterfaceForNextHopLocal(Ptr<Node> node, Ipv4Address nextHop)
     return RsvpApp::RSVP_INVALID_INTERFACE;
 }
 
+bool
+ResolveNextHopAddressOnLinkLocal(Ptr<Node> currentNode,
+                                 Ptr<Node> nextNode,
+                                 Ipv4Address& nextHopAddress)
+{
+    nextHopAddress = Ipv4Address::GetAny();
+    if (!currentNode || !nextNode)
+    {
+        return false;
+    }
+
+    Ptr<Ipv4> nextIpv4 = nextNode->GetObject<Ipv4>();
+    if (!nextIpv4)
+    {
+        return false;
+    }
+
+    for (uint32_t devIdx = 0; devIdx < currentNode->GetNDevices(); ++devIdx)
+    {
+        Ptr<NetDevice> currentDev = currentNode->GetDevice(devIdx);
+        if (!currentDev)
+        {
+            continue;
+        }
+
+        Ptr<Channel> channel = currentDev->GetChannel();
+        if (!channel)
+        {
+            continue;
+        }
+
+        for (uint32_t j = 0; j < channel->GetNDevices(); ++j)
+        {
+            Ptr<NetDevice> remoteDev = channel->GetDevice(j);
+            if (!remoteDev || remoteDev == currentDev || remoteDev->GetNode() != nextNode)
+            {
+                continue;
+            }
+
+            const int32_t remoteIfIndexSigned = nextIpv4->GetInterfaceForDevice(remoteDev);
+            if (remoteIfIndexSigned < 0)
+            {
+                continue;
+            }
+
+            const uint32_t remoteIfIndex = static_cast<uint32_t>(remoteIfIndexSigned);
+            if (remoteIfIndex >= nextIpv4->GetNInterfaces())
+            {
+                continue;
+            }
+
+            for (uint32_t addrIndex = 0; addrIndex < nextIpv4->GetNAddresses(remoteIfIndex);
+                 ++addrIndex)
+            {
+                const Ipv4Address candidate =
+                    nextIpv4->GetAddress(remoteIfIndex, addrIndex).GetLocal();
+                if (candidate != Ipv4Address::GetAny() &&
+                    candidate != Ipv4Address::GetLoopback())
+                {
+                    nextHopAddress = candidate;
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
 uint32_t
 CountQosReservationsForSession(Ptr<RsvpQosState> qosState, uint32_t sessionId)
 {
@@ -130,17 +465,7 @@ CountQosReservationsForSession(Ptr<RsvpQosState> qosState, uint32_t sessionId)
     {
         return 0;
     }
-
-    uint32_t count = 0;
-    for (uint32_t ifIndex : qosState->GetInterfacesWithReservations())
-    {
-        const std::vector<uint32_t> sessions = qosState->GetReservedSessions(ifIndex);
-        if (std::find(sessions.begin(), sessions.end(), sessionId) != sessions.end())
-        {
-            ++count;
-        }
-    }
-    return count;
+    return qosState->CountReservationsForSession(sessionId);
 }
 
 NetDeviceContainer
@@ -177,6 +502,61 @@ CollectParticipatingIpv4NetDevices(const NodeContainer& nodes,
     return devices;
 }
 
+NetDeviceContainer
+CollectAllIpv4NetDevices(const NodeContainer& nodes)
+{
+    NetDeviceContainer devices;
+    std::set<Ptr<NetDevice>> seen;
+
+    for (uint32_t nodeIndex = 0; nodeIndex < nodes.GetN(); ++nodeIndex)
+    {
+        Ptr<Node> node = nodes.Get(nodeIndex);
+        Ptr<Ipv4> ipv4 = node ? node->GetObject<Ipv4>() : nullptr;
+        if (!ipv4)
+        {
+            continue;
+        }
+
+        for (uint32_t ifIndex = 1; ifIndex < ipv4->GetNInterfaces(); ++ifIndex)
+        {
+            Ptr<NetDevice> device = ipv4->GetNetDevice(ifIndex);
+            if (device && seen.insert(device).second)
+            {
+                devices.Add(device);
+            }
+        }
+    }
+
+    return devices;
+}
+
+NetDeviceContainer
+MergeUniqueNetDevices(const NetDeviceContainer& a, const NetDeviceContainer& b)
+{
+    NetDeviceContainer merged;
+    std::set<Ptr<NetDevice>> seen;
+
+    for (uint32_t i = 0; i < a.GetN(); ++i)
+    {
+        Ptr<NetDevice> device = a.Get(i);
+        if (device && seen.insert(device).second)
+        {
+            merged.Add(device);
+        }
+    }
+
+    for (uint32_t i = 0; i < b.GetN(); ++i)
+    {
+        Ptr<NetDevice> device = b.Get(i);
+        if (device && seen.insert(device).second)
+        {
+            merged.Add(device);
+        }
+    }
+
+    return merged;
+}
+
 uint32_t
 InstallRsvpSessionQueueDiscs(NetDeviceContainer& devices,
                              Ptr<RsvpQosState> qosState,
@@ -189,32 +569,64 @@ InstallRsvpSessionQueueDiscs(NetDeviceContainer& devices,
         Ptr<NetDevice> device = devices.Get(i);
         Ptr<Node> node = device ? device->GetNode() : nullptr;
         Ptr<Ipv4> ipv4 = node ? node->GetObject<Ipv4>() : nullptr;
-        if (!device || !node || !ipv4)
+        if (!device || !node)
         {
             continue;
         }
 
-        const int32_t signedIfIndex = ipv4->GetInterfaceForDevice(device);
-        if (signedIfIndex < 0)
+        uint32_t ifIndex = 0;
+        if (ipv4)
+        {
+            const int32_t signedIfIndex = ipv4->GetInterfaceForDevice(device);
+            if (signedIfIndex >= 0)
+            {
+                ifIndex = static_cast<uint32_t>(signedIfIndex);
+            }
+        }
+        if (ifIndex == 0)
+        {
+            ifIndex = device->GetIfIndex();
+        }
+        if (ifIndex == 0)
         {
             continue;
         }
-        const uint32_t ifIndex = static_cast<uint32_t>(signedIfIndex);
 
         TrafficControlHelper tch;
-        tch.Uninstall(device);
+        if (node)
+        {
+            Ptr<TrafficControlLayer> tc = node->GetObject<TrafficControlLayer>();
+            if (tc && tc->GetRootQueueDiscOnDevice(device))
+            {
+                tch.Uninstall(device);
+            }
+        }
         tch.SetRootQueueDisc("ns3::RsvpSessionQueueDisc",
                              "InterfaceIndex", UintegerValue(ifIndex),
-                             "BurstTime", TimeValue(MilliSeconds(20)),
+                             "BurstTime", TimeValue(MilliSeconds(100)),
+                             "DefaultBucketBytes", UintegerValue(65536),
                              "PerSessionMaxSize", QueueSizeValue(QueueSize("1000p")),
                              "BestEffortMaxSize", QueueSizeValue(QueueSize("10000p")),
-                             "EnableBorrowing", BooleanValue(true));
+                             "EnableBorrowing", BooleanValue(false));
 
         QueueDiscContainer qdiscs = tch.Install(device);
         Ptr<RsvpSessionQueueDisc> qdisc = DynamicCast<RsvpSessionQueueDisc>(qdiscs.Get(0));
         if (qdisc)
         {
             qdisc->SetQosState(qosState);
+            const uint32_t nodeId = node->GetId();
+            qdisc->TraceConnectWithoutContext(
+                "SessionPacketEnqueued",
+                MakeBoundCallback(&RecordHighPrioritySessionPacketEnqueued, nodeId, ifIndex));
+            qdisc->TraceConnectWithoutContext(
+                "SessionPacketDequeued",
+                MakeBoundCallback(&RecordHighPrioritySessionPacketDequeued, nodeId, ifIndex));
+            qdisc->TraceConnectWithoutContext(
+                "BestEffortPacketEnqueued",
+                MakeBoundCallback(&RecordHighPriorityBestEffortPacketEnqueued, nodeId, ifIndex));
+            qdisc->TraceConnectWithoutContext(
+                "BestEffortPacketDequeued",
+                MakeBoundCallback(&RecordHighPriorityBestEffortPacketDequeued, nodeId, ifIndex));
             ++installed;
         }
     }
@@ -2226,6 +2638,95 @@ struct TwoClassTrafficStats
     TrafficClassStats overall;
 };
 
+void
+BackfillHighPriorityPath1ReservationsFromOspfCandidatePaths(
+    MixedBusinessApps& mixedApps,
+    const std::unordered_map<int, std::vector<int>>& ospfBusinessPaths,
+    NodeContainer& allNodes,
+    Ptr<RsvpQosState> qosState)
+{
+    if (!qosState)
+    {
+        return;
+    }
+
+    uint32_t flowUpdatedCount = 0;
+    uint32_t hopUpdatedCount = 0;
+    uint32_t hopSkippedCount = 0;
+    auto findNodeById = [&allNodes](uint32_t nodeId) -> Ptr<Node> {
+        for (uint32_t i = 0; i < allNodes.GetN(); ++i)
+        {
+            Ptr<Node> n = allNodes.Get(i);
+            if (n && n->GetId() == nodeId)
+            {
+                return n;
+            }
+        }
+        return nullptr;
+    };
+
+    for (auto& flow : mixedApps.highPriorityFlows)
+    {
+        const auto pathIt = ospfBusinessPaths.find(static_cast<int>(flow.businessId));
+        if (pathIt == ospfBusinessPaths.end() || pathIt->second.size() < 2)
+        {
+            ++hopSkippedCount;
+            continue;
+        }
+
+        const uint32_t childSessionId = GetMrChildSessionIdLocal(flow.sessionId, 1u);
+        bool flowUpdated = false;
+        const auto& candidatePath = pathIt->second;
+
+        for (size_t i = 0; i + 1 < candidatePath.size(); ++i)
+        {
+            const uint32_t currentNodeId = static_cast<uint32_t>(candidatePath[i]);
+            const uint32_t nextNodeId = static_cast<uint32_t>(candidatePath[i + 1]);
+
+            Ptr<Node> currentNode = findNodeById(currentNodeId);
+            Ptr<Node> nextNode = findNodeById(nextNodeId);
+            Ipv4Address nextHopAddress;
+            if (!ResolveNextHopAddressOnLinkLocal(currentNode, nextNode, nextHopAddress))
+            {
+                ++hopSkippedCount;
+                continue;
+            }
+
+            const uint32_t outInterface =
+                FindOutgoingInterfaceForNextHopLocal(currentNode, nextHopAddress);
+            if (!currentNode || outInterface == RsvpApp::RSVP_INVALID_INTERFACE)
+            {
+                ++hopSkippedCount;
+                continue;
+            }
+
+            qosState->AddOrUpdateReservation(
+                currentNode->GetId(),
+                outInterface,
+                childSessionId,
+                DataRate(static_cast<uint64_t>(flow.reservedBandwidthKbps) * 1000ull),
+                flow.srcAddress,
+                flow.dstAddress,
+                flow.mrGroupId,
+                1u);
+
+            flow.qosNodeIds.insert(currentNode->GetId());
+            flowUpdated = true;
+            ++hopUpdatedCount;
+        }
+
+        if (flowUpdated)
+        {
+            ++flowUpdatedCount;
+        }
+    }
+
+    std::cout << "[MR-RSVP-QOS-BACKFILL] Updated path1 reservations from OSPF candidate paths:"
+              << " flows=" << flowUpdatedCount
+              << " hopReservations=" << hopUpdatedCount
+              << " skipped=" << hopSkippedCount << std::endl;
+}
+
 Ptr<Node>
 FindNodeByIdLocal(const NodeContainer& nodes, uint32_t nodeId)
 {
@@ -2374,6 +2875,253 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
     return result;
 }
 
+
+std::vector<uint32_t>
+ConvertIntPathToUintPath(const std::vector<int>& path)
+{
+    std::vector<uint32_t> out;
+    out.reserve(path.size());
+    for (int nodeId : path)
+    {
+        if (nodeId < 0)
+        {
+            return {};
+        }
+        out.push_back(static_cast<uint32_t>(nodeId));
+    }
+    return out;
+}
+
+bool
+InstallExplicitHighPriorityMrDataPlanePath(HighPriorityRsvpFlowContext& flow,
+                                            uint32_t pathId,
+                                            const std::vector<uint32_t>& pathNodes,
+                                            NodeContainer& allNodes,
+                                            Ptr<RsvpQosState> qosState,
+                                            std::vector<std::vector<std::string>>& satelliteFlowtables,
+                                            Ipv4Address& firstNextHop,
+                                            std::ofstream* detailOut)
+{
+    firstNextHop = Ipv4Address::GetAny();
+    if (pathId == 0 || pathNodes.size() < 2)
+    {
+        if (detailOut && detailOut->is_open())
+        {
+            *detailOut << "pathId=" << pathId << " skipped reason=invalid_path\n";
+        }
+        return false;
+    }
+
+    const uint32_t childSessionId = GetMrChildSessionIdLocal(flow.sessionId, pathId);
+    const uint32_t dataPlaneFlowId = GetMrDataPlaneFlowIdLocal(flow.flowId, pathId);
+    bool installedAnyHop = false;
+
+    for (size_t i = 0; i + 1 < pathNodes.size(); ++i)
+    {
+        const uint32_t currentNodeId = pathNodes[i];
+        const uint32_t nextNodeId = pathNodes[i + 1];
+        Ptr<Node> currentNode = FindNodeByIdLocal(allNodes, currentNodeId);
+        Ptr<Node> nextNode = FindNodeByIdLocal(allNodes, nextNodeId);
+
+        Ipv4Address nextHopAddress;
+        if (!ResolveNextHopAddressOnLinkLocal(currentNode, nextNode, nextHopAddress))
+        {
+            if (detailOut && detailOut->is_open())
+            {
+                *detailOut << "pathId=" << pathId
+                           << " hop=" << currentNodeId << "->" << nextNodeId
+                           << " skipped reason=next_hop_address_unresolved\n";
+            }
+            return false;
+        }
+
+        const uint32_t outInterface =
+            FindOutgoingInterfaceForNextHopLocal(currentNode, nextHopAddress);
+        if (!currentNode || outInterface == RsvpApp::RSVP_INVALID_INTERFACE)
+        {
+            if (detailOut && detailOut->is_open())
+            {
+                *detailOut << "pathId=" << pathId
+                           << " hop=" << currentNodeId << "->" << nextNodeId
+                           << " skipped reason=out_interface_unresolved nextHop="
+                           << nextHopAddress << "\n";
+            }
+            return false;
+        }
+
+        if (i == 0)
+        {
+            firstNextHop = nextHopAddress;
+        }
+
+        if (qosState)
+        {
+            qosState->AddOrUpdateReservation(currentNode->GetId(),
+                                             outInterface,
+                                             childSessionId,
+                                             DataRate(static_cast<uint64_t>(flow.reservedBandwidthKbps) * 1000ull),
+                                             flow.srcAddress,
+                                             flow.dstAddress,
+                                             flow.mrGroupId,
+                                             pathId);
+        }
+
+        // Flow-table entries only exist on satellite switch devices in this scenario.
+        // Use a path-specific FlowIdTag (flowId*100+pathId) so replicas can be steered
+        // independently even though they share the same final destination IP.
+        if (currentNodeId < satelliteFlowtables.size())
+        {
+            std::ostringstream entry;
+            entry << flow.dstAddress << "," << nextHopAddress << ",20,forward,"
+                  << static_cast<int>(outInterface) << "," << nextNodeId << ","
+                  << dataPlaneFlowId;
+            satelliteFlowtables[currentNodeId].push_back(entry.str());
+        }
+
+        MrForwardingHopInstall hop;
+        hop.pathId = pathId;
+        hop.childSessionId = childSessionId;
+        hop.nodeId = currentNodeId;
+        hop.nextHopAddress = nextHopAddress;
+        flow.installResult.installedHops.push_back(hop);
+        flow.qosNodeIds.insert(currentNodeId);
+        installedAnyHop = true;
+
+        if (detailOut && detailOut->is_open())
+        {
+            *detailOut << "pathId=" << pathId
+                       << " dataPlaneFlowId=" << dataPlaneFlowId
+                       << " childSessionId=" << childSessionId
+                       << " hop=" << currentNodeId << "->" << nextNodeId
+                       << " outInterface=" << outInterface
+                       << " nextHop=" << nextHopAddress
+                       << " flowtableInstalled=" << (currentNodeId < satelliteFlowtables.size() ? "true" : "false")
+                       << "\n";
+        }
+    }
+
+    return installedAnyHop;
+}
+
+void
+RefreshHighPriorityMrDataPlaneFromExplicitPaths(
+    MixedBusinessApps& mixedApps,
+    const std::unordered_map<int, std::vector<int>>& ospfBusinessPaths,
+    NodeContainer& allNodes,
+    Ptr<RsvpQosState> qosState,
+    std::vector<std::vector<std::string>>& satelliteFlowtables,
+    const std::filesystem::path& detailPath)
+{
+    std::ofstream detail(detailPath, std::ios::out | std::ios::trunc);
+    if (detail.is_open())
+    {
+        detail << "[HighPriorityMrDataPlaneRefresh]\n";
+        detail << "说明：pathId=1 使用 OSPF candidate business path，以保证与 full-FIB 实际转发路径一致；"
+                  "pathId=2/3 使用 OspfRsvpRouteProvider 产生的显式 MR path。\n";
+        detail << "说明：每条 MR path 使用独立 dataPlaneFlowId=flowId*100+pathId 写入卫星流表。\n";
+        detail << "----\n";
+    }
+
+    for (auto& flow : mixedApps.highPriorityFlows)
+    {
+        if (detail.is_open())
+        {
+            detail << "[flow] businessId=" << flow.businessId
+                   << " flowId=" << flow.flowId
+                   << " sessionId=" << flow.sessionId
+                   << " group=" << flow.mrGroupId << "\n";
+        }
+
+        flow.installResult.installedPathIds.clear();
+        flow.installResult.childSessionIdByPathId.clear();
+        flow.installResult.installedHops.clear();
+        flow.pathNodesById.clear();
+        flow.qosNodeIds.clear();
+        flow.qosNodeIds.insert(flow.srcNodeId);
+        flow.qosNodeIds.insert(flow.dstNodeId);
+
+        for (uint32_t pathId = 1; pathId <= std::max<uint32_t>(1u, flow.pathCount); ++pathId)
+        {
+            std::vector<uint32_t> pathNodes;
+            if (pathId == 1)
+            {
+                auto it = ospfBusinessPaths.find(static_cast<int>(flow.businessId));
+                if (it != ospfBusinessPaths.end())
+                {
+                    pathNodes = ConvertIntPathToUintPath(it->second);
+                }
+            }
+            if (pathNodes.empty() && flow.provider)
+            {
+                pathNodes = flow.provider->GetMrPathNodes(flow.srcNodeId, flow.dstNodeId, pathId);
+            }
+
+            if (pathNodes.size() < 2)
+            {
+                if (detail.is_open())
+                {
+                    detail << "pathId=" << pathId << " skipped reason=no_path\n";
+                }
+                continue;
+            }
+
+            Ipv4Address firstNextHop;
+            const bool ok = InstallExplicitHighPriorityMrDataPlanePath(flow,
+                                                                       pathId,
+                                                                       pathNodes,
+                                                                       allNodes,
+                                                                       qosState,
+                                                                       satelliteFlowtables,
+                                                                       firstNextHop,
+                                                                       &detail);
+            if (!ok)
+            {
+                continue;
+            }
+
+            const uint32_t childSessionId = GetMrChildSessionIdLocal(flow.sessionId, pathId);
+            flow.pathNodesById[pathId] = pathNodes;
+            flow.installResult.installedPathIds.push_back(pathId);
+            flow.installResult.childSessionIdByPathId[pathId] = childSessionId;
+            if (flow.senderRsvp)
+            {
+                flow.senderRsvp->RegisterInstalledMrPath(flow.sessionId,
+                                                         flow.mrGroupId,
+                                                         pathId,
+                                                         firstNextHop);
+            }
+        }
+
+        std::sort(flow.installResult.installedPathIds.begin(),
+                  flow.installResult.installedPathIds.end());
+        flow.installResult.installedPathIds.erase(
+            std::unique(flow.installResult.installedPathIds.begin(),
+                        flow.installResult.installedPathIds.end()),
+            flow.installResult.installedPathIds.end());
+        flow.installResult.installedPathCount =
+            static_cast<uint32_t>(flow.installResult.installedPathIds.size());
+        flow.installResult.realDistinctPathCount = flow.installResult.installedPathCount;
+        flow.installResult.success = flow.installResult.installedPathCount >= 1;
+        flow.installResult.reason = flow.installResult.success
+                                        ? "显式MR数据面流表/QoS刷新成功"
+                                        : "显式MR数据面流表/QoS刷新失败";
+
+        if (detail.is_open())
+        {
+            detail << "installedPathCount=" << flow.installResult.installedPathCount << " paths=";
+            for (size_t i = 0; i < flow.installResult.installedPathIds.size(); ++i)
+            {
+                if (i != 0)
+                {
+                    detail << ",";
+                }
+                detail << flow.installResult.installedPathIds[i];
+            }
+            detail << "\n----\n";
+        }
+    }
+}
+
 void
 InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
                                       NodeContainer& allNodes,
@@ -2385,7 +3133,6 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
 {
     uint32_t successCount = 0;
     uint32_t failedCount = 0;
-    (void)stopSeconds;
 
     for (auto& flow : mixedApps.highPriorityFlows)
     {
@@ -2452,6 +3199,7 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.senderRsvp->SetMrTargetPathCount(flow.pathCount);
         flow.senderRsvp->SetMrMinActivePaths(1);
         flow.senderRsvp->SetMrStrictPathCount(false);
+        flow.senderRsvp->SetPathRefreshEnabled(false);
         flow.senderRsvp->SetRouteProvider(flow.provider);
         flow.senderRsvp->SetQosState(qosState);
         flow.senderRsvp->AddSenderSession(flow.sessionId,
@@ -2463,7 +3211,7 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         const double flowControlStartSeconds = std::max(startSeconds, flow.startSeconds - 2.0);
         const double flowDataStartSeconds = flow.startSeconds;
         const double flowDataStopSeconds = flow.stopSeconds;
-        const double flowReceiverStopSeconds = flow.startSeconds + flow.deadlineSeconds;
+        const double flowReceiverStopSeconds = std::max(flow.stopSeconds, stopSeconds);
 
         flow.senderRsvp->SetStartTime(Seconds(flowControlStartSeconds));
         flow.senderRsvp->SetStopTime(Seconds(flowReceiverStopSeconds + highPriorityRsvpReceiverDrainSeconds));
@@ -2479,6 +3227,7 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.receiverRsvp->SetMrTargetPathCount(flow.pathCount);
         flow.receiverRsvp->SetMrMinActivePaths(1);
         flow.receiverRsvp->SetMrStrictPathCount(false);
+        flow.receiverRsvp->SetPathRefreshEnabled(false);
         flow.receiverRsvp->SetQosState(qosState);
         flow.receiverRsvp->AddReceiverReservation(flow.sessionId,
                                                   flow.srcAddress,
@@ -2506,11 +3255,12 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.client->SetAttribute("DataRate",
                                   DataRateValue(DataRate(std::to_string(flow.reservedBandwidthKbps) + "Kbps")));
         flow.client->SetAttribute("SessionId", UintegerValue(flow.sessionId));
+        flow.client->SetAttribute("FlowId", UintegerValue(flow.flowId));
         flow.client->SetAttribute("IsReserved", BooleanValue(true));
         flow.client->SetAttribute("EnableMrRsvp", BooleanValue(true));
         flow.client->SetAttribute("MrGroupId", UintegerValue(flow.mrGroupId));
-        // 按已构建的 MR 路径数量发送副本；设备层队列按 MR 子会话 tag 分类。
-        flow.client->SetAttribute("MrReplicaCount", UintegerValue(flow.pathCount));
+        // 由 RsvpTaggedUdpClient 按"已建立路径数"自适应副本数，避免在路径未就绪时盲目多副本突发。
+        flow.client->SetAttribute("MrReplicaCount", UintegerValue(0));
         flow.client->SetRsvpApp(flow.senderRsvp);
         srcNode->AddApplication(flow.client);
         flow.client->SetStartTime(Seconds(flowDataStartSeconds));
@@ -2540,7 +3290,8 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
 
                 if (qosState)
                 {
-                    qosState->AddOrUpdateReservation(outInterface,
+                    qosState->AddOrUpdateReservation(currentNode->GetId(),
+                                                     outInterface,
                                                      childSessionId,
                                                      DataRate(static_cast<uint64_t>(flow.reservedBandwidthKbps) * 1000ull),
                                                      flow.srcAddress,
@@ -2636,7 +3387,6 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
 {
     uint32_t successCount = 0;
     uint32_t failedCount = 0;
-    (void)stopSeconds;
 
     for (auto& flow : mixedApps.highPriorityFlows)
     {
@@ -2666,7 +3416,7 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
         const double flowControlStartSeconds = std::max(startSeconds, flow.startSeconds);
         const double flowDataStartSeconds = flow.startSeconds;
         const double flowDataStopSeconds = flow.stopSeconds;
-        const double flowReceiverStopSeconds = flow.startSeconds + flow.deadlineSeconds;
+        const double flowReceiverStopSeconds = std::max(flow.stopSeconds, stopSeconds);
 
         flow.receiver->SetStartTime(Seconds(flowControlStartSeconds));
         flow.receiver->SetStopTime(Seconds(flowReceiverStopSeconds + highPriorityReceiverDrainSeconds));
@@ -2680,6 +3430,7 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
         flow.client->SetAttribute("DataRate",
                                   DataRateValue(DataRate(std::to_string(flow.reservedBandwidthKbps) + "Kbps")));
         flow.client->SetAttribute("SessionId", UintegerValue(flow.sessionId));
+        flow.client->SetAttribute("FlowId", UintegerValue(flow.flowId));
         flow.client->SetAttribute("IsReserved", BooleanValue(false));
         flow.client->SetAttribute("EnableMrRsvp", BooleanValue(false));
         flow.client->SetAttribute("MrGroupId", UintegerValue(flow.mrGroupId));
@@ -3692,9 +4443,9 @@ main(int argc, char* argv[])
     uint32_t ospfMetricChangeHysteresisAbsolute = 2;    // OSPF度量变化的绝对值滞后阈值，单位为OSPF度量的最小增量（通常为1），用于避免频繁的小幅度度量变化引起路由震荡
     bool keepOspfAliveDuringBusiness = true;            // 是否在业务阶段保持OSPF应用运行；true表示安装MR-RSVP的同时继续运行OSPF以提供动态度量支持，false表示安装MR-RSVP后停止OSPF以简化网络状态并避免潜在的路由不稳定
     bool enableMrRsvp = true;                          // 是否启用MR-RSVP协议来支持高优先级流量；true表示安装RsvpApp并为高优先级流量配置MR路径和QoS预留，false表示不安装RsvpApp并让高优先级流量继续使用OSPF路径但通过RsvpTaggedUdpClient/RsvpMrUdpReceiver进行发送和接收以实现与启用MR-RSVP时相同的应用层接口
-    double mrRsvpStartTime = 31.0;                  // MR-RSVP安装/启动时间，必须晚于OSPF预热完成时间（30s），以确保MR-RSVP路径安装时OSPF已经收敛并且路径稳定
+    double mrRsvpStartTime = 30.0;                  // MR-RSVP安装/启动时间，默认在OSPF预热结束点启动，使RSVP先于业务发包建立控制面
     double mrRsvpStopTime = -1.0;                   // MR-RSVP停止时间，负值表示业务结束时停止；如果需要在业务阶段内测试MR-RSVP的停止行为，可以设置为一个具体的时间点，例如90.0秒
-    uint32_t mrRsvpPathCount = 3;                   // 请求的MR-RSVP路径数量；新业务模型下高优先级任务默认使用2条MR-RSVP路径，既满足10Mbit/1s的带宽需求又提供基本的冗余保障
+    uint32_t mrRsvpPathCount = 3;                   // 请求的MR-RSVP路径数量；新业务模型下高优先级任务默认使用3条MR-RSVP路径，既满足10Mbit/1s的带宽需求又提供基本的冗余保障
     double highPriorityRsvpBandwidthKbps = 10000.0;     // 高优先级MR-RSVP预留/发送带宽，单位Kbps；默认10Mbps
     double highPriorityRsvpReceiverDrainSeconds = 5.0; // 高优先级MR-RSVP接收端额外保留时间，用于排空在途副本和设备层队列
     uint32_t highPriorityRsvpSessionBase = 100000;      // 高优先级MR-RSVP会话ID基数，实际会话ID为 base + flowId；新业务模型下高优先级任务的flowId从1开始递增 
@@ -4034,8 +4785,8 @@ main(int argc, char* argv[])
     {
         std::cerr << "高优先级MR-RSVP启动时间 mrRsvpStartTime=" << mrRsvpStartTime
                   << " 早于OSPF预热结束时间 ospfWarmupSeconds=" << ospfWarmupSeconds
-                  << "，自动调整为 " << (ospfWarmupSeconds + 1.0) << std::endl;
-        mrRsvpStartTime = ospfWarmupSeconds + 1.0;
+                  << "，自动调整为 " << ospfWarmupSeconds << std::endl;
+        mrRsvpStartTime = ospfWarmupSeconds;
     }
 
     if (mrRsvpStopTime < 0)
@@ -4151,7 +4902,7 @@ main(int argc, char* argv[])
     for (uint32_t cycle = 0; cycle < highPriorityCycleCount; ++cycle)
     {
         const uint32_t satIndex = cycle % satelliteCount;
-        const double taskStartSeconds = businessStartOffsetSeconds +
+        const double taskStartSeconds = businessStartOffsetSeconds - 0.1 +
                                         static_cast<double>(cycle) * g_highPriorityTaskPeriodSeconds;
         const double taskStopSeconds = taskStartSeconds + highPrioritySendDurationSeconds;
         const int sourceSatelliteIndex = static_cast<int>(satIndex);
@@ -4299,12 +5050,18 @@ main(int argc, char* argv[])
         rsvpQosState = CreateObject<RsvpQosState>();
         NetDeviceContainer rsvpOspfQdiscDevices =
             CollectParticipatingIpv4NetDevices(satellites, participatingIfs);
+        NetDeviceContainer rsvpAllIpv4QdiscDevices = CollectAllIpv4NetDevices(allNodes);
+        NetDeviceContainer rsvpQdiscDevices =
+            MergeUniqueNetDevices(rsvpOspfQdiscDevices, rsvpAllIpv4QdiscDevices);
         const uint32_t installedOspfRsvpQdiscs =
-            InstallRsvpSessionQueueDiscs(rsvpOspfQdiscDevices,
+            InstallRsvpSessionQueueDiscs(rsvpQdiscDevices,
                                          rsvpQosState,
-                                         "single-dgm300-mr-rsvp-ospf-links");
+                                         "single-dgm300-mr-rsvp-all-ipv4");
         std::cout << "[MR-RSVP-QDISC-SETUP] Installed " << installedOspfRsvpQdiscs
-                  << " RsvpSessionQueueDisc instances on graph_init/OSPF participating links before warmup"
+                  << " RsvpSessionQueueDisc instances before warmup"
+                  << " (participatingIslDevices=" << rsvpOspfQdiscDevices.GetN()
+                  << ", allIpv4Devices=" << rsvpAllIpv4QdiscDevices.GetN()
+                  << ", mergedDevices=" << rsvpQdiscDevices.GetN() << ")"
                   << std::endl;
     }
     else
@@ -4575,8 +5332,18 @@ main(int argc, char* argv[])
                   << std::endl;
     }
     const auto gatewayAttachments = BuildGatewayAttachmentInfo(gateways, GatewayToSatelliteMap);
-    const auto fullFibResult = BuildFullSatelliteFibFromBridgeTable(
+    auto fullFibResult = BuildFullSatelliteFibFromBridgeTable(
         satellites, gateways, bridgeTable, GatewayToSatelliteMap, gatewayAttachments);
+    if (enableMrRsvp)
+    {
+        RefreshHighPriorityMrDataPlaneFromExplicitPaths(
+            mixedApps,
+            ospfBusinessPaths,
+            allNodes,
+            rsvpQosState,
+            fullFibResult.satelliteFlowtables,
+            dirName / "high_priority_mr_rsvp_dataplane_refresh.txt");
+    }
     InstallFullSatelliteFib(switches, satellites.GetN(), fullFibResult.satelliteFlowtables);
     noccMgr.SetRoutingProtocol(satellites, users, gateways, nocc);
     dumpNeighborDebugForNodes(baseNeighborDebugNodes, "after_warmup_before_probe");
@@ -4704,10 +5471,42 @@ main(int argc, char* argv[])
               << satelliteFlowtableStats.satellitesOnBusinessPathButEmpty
               << " noDevice=" << satelliteFlowtableStats.noFlowtableDeviceSatellites
               << " dumpFailed=" << satelliteFlowtableStats.dumpFailedSatellites << std::endl;
+
+    if (enableMrRsvp)
+    {
+        std::cout << "[MR-RSVP-QOS-BACKFILL] disabled: explicit MR data-plane refresh already installed path QoS reservations"
+                  << std::endl;
+    }
+
+    g_highPriorityTraceFlowIds.clear();
+    g_highPriorityTraceSessionIds.clear();
+    g_highPriorityForwardTraceRecords.clear();
+    g_highPriorityQdiscQueueTraceByHop.clear();
+    for (const auto& flow : mixedApps.highPriorityFlows)
+    {
+        g_highPriorityTraceFlowIds.insert(flow.flowId);
+        if (enableMrRsvp)
+        {
+            for (uint32_t pathId = 1; pathId <= std::max<uint32_t>(1u, flow.pathCount); ++pathId)
+            {
+                g_highPriorityTraceFlowIds.insert(GetMrDataPlaneFlowIdLocal(flow.flowId, pathId));
+                g_highPriorityTraceSessionIds.insert(GetMrChildSessionIdLocal(flow.sessionId, pathId));
+            }
+        }
+        else
+        {
+            g_highPriorityTraceSessionIds.insert(flow.sessionId);
+        }
+    }
+    satelliteNetDevice::SetForwardTraceCallback(&RecordHighPrioritySatelliteForwardTrace);
+    groundNetDevice::SetForwardTraceCallback(&RecordHighPriorityGroundForwardTrace);
+
     std::cout << "初始流表下发完成，准备开始业务阶段。" << std::endl;
 
     Simulator::Stop(Seconds(businessStartOffsetSeconds + simulate_end + 20.0));
     Simulator::Run();
+    satelliteNetDevice::SetForwardTraceCallback(nullptr);
+    groundNetDevice::SetForwardTraceCallback(nullptr);
 
     std::cout << "仿真结束" << std::endl;
 
@@ -4730,6 +5529,14 @@ main(int argc, char* argv[])
         WriteHighPriorityMrRsvpQosDiagnosis(dirName / "high_priority_mr_rsvp_qos_diagnosis.txt",
                                                   mixedApps.highPriorityFlows,
                                                   rsvpQosState);
+        WriteHighPriorityForwardTrace(
+            dirName / "high_priority_forward_trace.csv",
+            dirName / "high_priority_forward_trace_summary.txt",
+            g_highPriorityForwardTraceRecords);
+        WriteHighPriorityQdiscQueueTrace(
+            dirName / "high_priority_qdisc_queue_trace.csv",
+            dirName / "high_priority_qdisc_queue_trace_summary.txt",
+            g_highPriorityQdiscQueueTraceByHop);
     }
     else
     {

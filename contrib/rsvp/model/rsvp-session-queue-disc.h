@@ -144,6 +144,11 @@ class RsvpSessionQueueDisc : public QueueDisc
 
     bool IsRsvpControlPacket(Ptr<const QueueDiscItem> item) const;
     SessionQueueState* GetOrCreateSessionQueue(uint32_t sessionId);
+    std::vector<uint32_t> GetInterfaceLookupCandidates() const;
+    bool HasActiveReservationForAnyInterface(uint32_t sessionId) const;
+    bool GetReservationForAnyInterface(uint32_t sessionId,
+                                       RsvpQosState::SessionReservation& reservation) const;
+    std::vector<uint32_t> GetReservedSessionsForAnyInterface() const;
     void SyncSessionFromQosState(SessionQueueState& session);
     void PruneInactiveSessions();
     uint32_t GetNodeId() const;

@@ -272,6 +272,18 @@ class RsvpApp : public Application
     std::vector<uint32_t> GetMrEstablishedPathIds(uint32_t baseSessionId,
                                                   uint32_t groupId = 0) const;
     bool LookupMrDownstreamNextHop(uint32_t groupId, uint32_t pathId, Ipv4Address& nextHop) const;
+    /**
+     * \brief Manually register a data-plane installed MR path on the sender.
+     *
+     * This is used by scenarios that install MR forwarding/QoS state outside
+     * the RSVP PATH/RESV signalling path. RsvpTaggedUdpClient queries this
+     * cache to decide how many replicas to send and which first-hop nextHop
+     * should be bound to each path-specific socket.
+     */
+    void RegisterInstalledMrPath(uint32_t baseSessionId,
+                                 uint32_t groupId,
+                                 uint32_t pathId,
+                                 Ipv4Address downstreamNextHop);
     bool ReinstallMrPathsForSession(uint32_t baseSessionId, uint32_t groupId = 0);
 
   protected:
