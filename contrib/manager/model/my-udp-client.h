@@ -27,6 +27,7 @@
 #include "ns3/ipv4-address.h"
 #include "ns3/ptr.h"
 #include <ns3/traced-callback.h>
+#include <map>
 
 extern std::string algo_type;
 extern uint32_t numBusinesses;

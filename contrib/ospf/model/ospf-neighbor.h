@@ -42,6 +42,7 @@
 #include "ns3/ls-request.h"
 #include "queue"
 #include "algorithm"
+#include <map>
 
 namespace ns3 {
 /**
