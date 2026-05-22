@@ -35,9 +35,11 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <set>
 #include <tuple>
@@ -821,6 +823,47 @@ struct LiveOspfMetricEdgeChangeSample
     uint32_t injectedMetric{0};
 };
 
+using LinkStateChangeCallback =
+    std::function<void(const std::string&, double, uint32_t, uint32_t)>;
+
+static LinkStateChangeCallback g_linkStateChangeCallback;
+
+struct OspfConvergenceDigest
+{
+    std::unordered_map<uint32_t, uint64_t> routeSignatures;
+    uint64_t controlPlaneHash{0};
+    uint64_t totalFullNeighborCount{0};
+    uint32_t routerCount{0};
+    bool valid{false};
+};
+
+struct LinkEventFlowtableRefreshRuntime
+{
+    uint64_t latestEpoch{0};
+    double lastAcceptedEventTimeSeconds{-1.0};
+    std::string lastAcceptedEventState;
+
+    uint64_t eventCount{0};
+    uint64_t dedupIgnoredCount{0};
+    uint64_t convergenceSuccessCount{0};
+    uint64_t convergenceTimeoutCount{0};
+    uint64_t flowtableApplyCount{0};
+    uint64_t flowtableNoChangeSkipCount{0};
+    uint64_t flowtableBuildFailureCount{0};
+
+    uint64_t convergenceMeasuredCount{0};
+    double sumConvergenceDelaySeconds{0.0};
+    double minConvergenceDelaySeconds{std::numeric_limits<double>::infinity()};
+    double maxConvergenceDelaySeconds{0.0};
+    double lastConvergenceDelaySeconds{-1.0};
+    std::vector<double> convergenceDelaySamples;
+    std::vector<double> convergenceDelayDownSamples;
+    std::vector<double> convergenceDelayUpSamples;
+
+    uint64_t lastAppliedFlowtableHash{0};
+    std::unordered_map<uint32_t, uint64_t> lastAppliedRouteSignatures;
+};
+
 Ptr<OspfApp>
 FindOspfApp(Ptr<Node> node)
 {
@@ -837,6 +880,313 @@ FindOspfApp(Ptr<Node> node)
         }
     }
     return nullptr;
+}
+
+void
+NotifyLinkStateChanged(const std::string& state, Ptr<NetDevice> nd)
+{
+    if (!nd || !g_linkStateChangeCallback)
+    {
+        return;
+    }
+    g_linkStateChangeCallback(state,
+                              Simulator::Now().GetSeconds(),
+                              nd->GetNode()->GetId(),
+                              nd->GetIfIndex());
+}
+
+
+// [SCHEDULED-LINK-FAILURE] 模拟 ISL 链路断开并恢复。
+// 断开方式模仿 5x5 OSPF 示例：对链路两端 NetDevice 设置 ReceiveErrorModel，
+// rate=1.0 表示全部接收错误；rate=0.0 表示恢复接收。
+void
+SetLinkDown (Ptr<OspfApp> app, Ptr<NetDevice> nd)
+{
+    if (!nd)
+    {
+        return;
+    }
+
+    Ptr<RateErrorModel> pem = CreateObject<RateErrorModel> ();
+    pem->SetRate (1.0);
+    nd->SetAttribute ("ReceiveErrorModel", PointerValue (pem));
+
+    if (app)
+    {
+        app->HandleLLDown (nd);
+    }
+
+    std::cout << "[LINK-FAILURE] DOWN  time="
+              << Simulator::Now ().GetSeconds ()
+              << "s node=" << nd->GetNode ()->GetId ()
+              << " devIf=" << nd->GetIfIndex ()
+              << std::endl;
+    NotifyLinkStateChanged("down", nd);
+}
+
+void
+SetLinkUp (Ptr<NetDevice> nd)
+{
+    if (!nd)
+    {
+        return;
+    }
+
+    Ptr<RateErrorModel> pem = CreateObject<RateErrorModel> ();
+    pem->SetRate (0.0);
+    nd->SetAttribute ("ReceiveErrorModel", PointerValue (pem));
+
+    std::cout << "[LINK-FAILURE] UP    time="
+              << Simulator::Now ().GetSeconds ()
+              << "s node=" << nd->GetNode ()->GetId ()
+              << " devIf=" << nd->GetIfIndex ()
+              << std::endl;
+    NotifyLinkStateChanged("up", nd);
+}
+
+Ptr<NetDevice>
+GetPeerNetDeviceOnSameChannel (Ptr<NetDevice> nd)
+{
+    if (!nd || !nd->GetChannel ())
+    {
+        return nullptr;
+    }
+
+    Ptr<Channel> channel = nd->GetChannel ();
+    for (uint32_t i = 0; i < channel->GetNDevices (); ++i)
+    {
+        Ptr<NetDevice> peer = channel->GetDevice (i);
+        if (peer && peer != nd)
+        {
+            return peer;
+        }
+    }
+
+    return nullptr;
+}
+
+void
+ScheduleLinkUpForIslPair(const std::pair<Ptr<NetDevice>, Ptr<NetDevice>>& linkPair)
+{
+    Ptr<NetDevice> ndA = linkPair.first;
+    Ptr<NetDevice> ndB = linkPair.second;
+    if (!ndA || !ndB)
+    {
+        return;
+    }
+    SetLinkUp(ndA);
+    SetLinkUp(ndB);
+}
+
+void
+ScheduleLinkDownForIslPair(const std::pair<Ptr<NetDevice>, Ptr<NetDevice>>& linkPair)
+{
+    Ptr<NetDevice> ndA = linkPair.first;
+    Ptr<NetDevice> ndB = linkPair.second;
+    if (!ndA || !ndB)
+    {
+        return;
+    }
+
+    Ptr<OspfApp> appA = FindOspfApp(ndA->GetNode());
+    Ptr<OspfApp> appB = FindOspfApp(ndB->GetNode());
+    SetLinkDown(appA, ndA);
+    SetLinkDown(appB, ndB);
+}
+
+std::vector<std::pair<Ptr<NetDevice>, Ptr<NetDevice>>>
+CollectUniqueIslPairs(const NetDeviceContainer& islDevices, uint32_t* unresolvedPeerCount)
+{
+    if (unresolvedPeerCount)
+    {
+        *unresolvedPeerCount = 0;
+    }
+
+    std::set<std::pair<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>>> seenLinks;
+    std::vector<std::pair<Ptr<NetDevice>, Ptr<NetDevice>>> uniquePairs;
+    uniquePairs.reserve(islDevices.GetN() / 2 + 1);
+
+    for (uint32_t i = 0; i < islDevices.GetN (); ++i)
+    {
+        Ptr<NetDevice> ndA = islDevices.Get (i);
+        Ptr<NetDevice> ndB = GetPeerNetDeviceOnSameChannel (ndA);
+        if (!ndA || !ndB)
+        {
+            if (unresolvedPeerCount)
+            {
+                (*unresolvedPeerCount)++;
+            }
+            continue;
+        }
+
+        const std::pair<uint32_t, uint32_t> endpointA{ndA->GetNode()->GetId(), ndA->GetIfIndex()};
+        const std::pair<uint32_t, uint32_t> endpointB{ndB->GetNode()->GetId(), ndB->GetIfIndex()};
+        const auto linkKey = endpointA < endpointB ? std::make_pair(endpointA, endpointB)
+                                                   : std::make_pair(endpointB, endpointA);
+        if (!seenLinks.insert(linkKey).second)
+        {
+            continue;
+        }
+
+        uniquePairs.emplace_back(ndA, ndB);
+    }
+
+    return uniquePairs;
+}
+
+struct PeriodicIslFailureRuntime
+{
+    std::vector<std::pair<Ptr<NetDevice>, Ptr<NetDevice>>> uniqueIslPairs;
+    std::set<uint32_t> prevFailedIndices;
+    Ptr<UniformRandomVariable> rv;
+    double failureProbability{0.0};
+    double cyclePeriodSeconds{0.0};
+    double stopSeconds{0.0};
+    uint64_t cycleIndex{0};
+};
+
+void
+RunPeriodicIslFailureCycle(const std::shared_ptr<PeriodicIslFailureRuntime>& runtime)
+{
+    if (!runtime)
+    {
+        return;
+    }
+
+    const double nowSeconds = Simulator::Now().GetSeconds();
+    if (nowSeconds >= runtime->stopSeconds - 1e-9)
+    {
+        return;
+    }
+
+    uint32_t recoveredCount = 0;
+    for (uint32_t index : runtime->prevFailedIndices)
+    {
+        if (index >= runtime->uniqueIslPairs.size())
+        {
+            continue;
+        }
+        ScheduleLinkUpForIslPair(runtime->uniqueIslPairs[index]);
+        recoveredCount++;
+    }
+
+    std::set<uint32_t> currFailedIndices;
+    for (uint32_t idx = 0; idx < runtime->uniqueIslPairs.size(); ++idx)
+    {
+        if (runtime->prevFailedIndices.find(idx) != runtime->prevFailedIndices.end())
+        {
+            // 上周期断开的链路在本周期必须恢复，因此禁止连续两个周期断开同一条链路。
+            continue;
+        }
+        const double draw = runtime->rv->GetValue(0.0, 1.0);
+        if (draw >= runtime->failureProbability)
+        {
+            continue;
+        }
+        currFailedIndices.insert(idx);
+        ScheduleLinkDownForIslPair(runtime->uniqueIslPairs[idx]);
+    }
+
+    std::cout << "[LINK-FAILURE] periodic cycle="
+              << runtime->cycleIndex
+              << " time=" << nowSeconds
+              << " recoveredLinks=" << recoveredCount
+              << " downLinks=" << currFailedIndices.size()
+              << " totalLinks=" << runtime->uniqueIslPairs.size()
+              << " probability=" << runtime->failureProbability
+              << std::endl;
+
+    runtime->prevFailedIndices = std::move(currFailedIndices);
+    runtime->cycleIndex++;
+
+    const double nextCycleTime = nowSeconds + runtime->cyclePeriodSeconds;
+    if (nextCycleTime < runtime->stopSeconds - 1e-9)
+    {
+        Simulator::Schedule(Seconds(runtime->cyclePeriodSeconds),
+                            &RunPeriodicIslFailureCycle,
+                            runtime);
+    }
+}
+
+void
+FinalizePeriodicIslFailures(const std::shared_ptr<PeriodicIslFailureRuntime>& runtime)
+{
+    if (!runtime)
+    {
+        return;
+    }
+
+    uint32_t recoveredCount = 0;
+    for (uint32_t index : runtime->prevFailedIndices)
+    {
+        if (index >= runtime->uniqueIslPairs.size())
+        {
+            continue;
+        }
+        ScheduleLinkUpForIslPair(runtime->uniqueIslPairs[index]);
+        recoveredCount++;
+    }
+    runtime->prevFailedIndices.clear();
+
+    std::cout << "[LINK-FAILURE] periodic finalize at time="
+              << Simulator::Now().GetSeconds()
+              << " recoveredLinks=" << recoveredCount
+              << std::endl;
+}
+
+void
+SchedulePeriodicIslLinkFailureAndRecovery(const NetDeviceContainer& islDevices,
+                                          double failureProbability,
+                                          double cyclePeriodSeconds,
+                                          double startSeconds,
+                                          double stopSeconds)
+{
+    if (failureProbability < 0.0 || failureProbability > 1.0)
+    {
+        std::cerr << "[LINK-FAILURE] invalid failureProbability=" << failureProbability
+                  << " (must be within [0, 1])" << std::endl;
+        return;
+    }
+    if (cyclePeriodSeconds <= 0.0)
+    {
+        std::cerr << "[LINK-FAILURE] invalid cyclePeriodSeconds=" << cyclePeriodSeconds
+                  << " (must be > 0)" << std::endl;
+        return;
+    }
+    if (stopSeconds <= startSeconds)
+    {
+        std::cerr << "[LINK-FAILURE] invalid window: stopSeconds <= startSeconds ("
+                  << stopSeconds << " <= " << startSeconds << ")" << std::endl;
+        return;
+    }
+
+    uint32_t unresolvedPeerCount = 0;
+    auto uniquePairs = CollectUniqueIslPairs(islDevices, &unresolvedPeerCount);
+    auto runtime = std::make_shared<PeriodicIslFailureRuntime>();
+    runtime->uniqueIslPairs = std::move(uniquePairs);
+    runtime->rv = CreateObject<UniformRandomVariable>();
+    runtime->failureProbability = failureProbability;
+    runtime->cyclePeriodSeconds = cyclePeriodSeconds;
+    runtime->stopSeconds = stopSeconds;
+    runtime->cycleIndex = 0;
+
+    std::cout << "[LINK-FAILURE] periodic scheduling armed: "
+              << "totalResolvedLinks=" << runtime->uniqueIslPairs.size()
+              << " unresolvedPeerCount=" << unresolvedPeerCount
+              << " probability=" << failureProbability
+              << " cyclePeriodSeconds=" << cyclePeriodSeconds
+              << " startSeconds=" << startSeconds
+              << " stopSeconds=" << stopSeconds
+              << std::endl;
+
+    if (runtime->uniqueIslPairs.empty())
+    {
+        std::cout << "[LINK-FAILURE] no resolved ISL pairs, skip periodic scheduling." << std::endl;
+        return;
+    }
+
+    Simulator::Schedule(Seconds(startSeconds), &RunPeriodicIslFailureCycle, runtime);
+    Simulator::Schedule(Seconds(stopSeconds), &FinalizePeriodicIslFailures, runtime);
 }
 
 StaticRoutingProbe
@@ -939,6 +1289,93 @@ CountChangedHashes(const std::unordered_map<uint32_t, uint64_t>& before,
         }
     }
     return changed;
+}
+
+bool
+CaptureOspfConvergenceDigest(const NodeContainer& satellites, OspfConvergenceDigest* out)
+{
+    if (!out)
+    {
+        return false;
+    }
+
+    out->routeSignatures.clear();
+    out->controlPlaneHash = 1469598103934665603ULL;
+    out->totalFullNeighborCount = 0;
+    out->routerCount = 0;
+    out->valid = false;
+
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> sat = satellites.Get(i);
+        Ptr<OspfApp> app = FindOspfApp(sat);
+        if (!app || !sat)
+        {
+            continue;
+        }
+
+        const uint32_t satId = sat->GetId();
+        const uint64_t routeHash = HashRouteEntries(app->ExportRoutes());
+        const auto snapshot = app->GetDebugSnapshot();
+        out->routeSignatures[satId] = routeHash;
+        out->totalFullNeighborCount += snapshot.fullNeighborCount;
+        out->routerCount += 1;
+
+        const uint64_t mixValues[] = {
+            static_cast<uint64_t>(satId),
+            routeHash,
+            snapshot.localMetricHash,
+            snapshot.routerLsaType1MetricHash,
+            snapshot.lsdbHash,
+            snapshot.l1DistanceMetricHash,
+            snapshot.routingHash,
+            static_cast<uint64_t>(snapshot.neighborCount),
+            static_cast<uint64_t>(snapshot.fullNeighborCount)};
+        for (uint64_t value : mixValues)
+        {
+            out->controlPlaneHash ^= value;
+            out->controlPlaneHash *= 1099511628211ULL;
+        }
+    }
+
+    out->valid = !out->routeSignatures.empty();
+    return out->valid;
+}
+
+bool
+IsOspfConvergenceDigestStable(const OspfConvergenceDigest& lhs,
+                              const OspfConvergenceDigest& rhs)
+{
+    if (!lhs.valid || !rhs.valid)
+    {
+        return false;
+    }
+    return lhs.routerCount == rhs.routerCount &&
+           lhs.totalFullNeighborCount == rhs.totalFullNeighborCount &&
+           lhs.controlPlaneHash == rhs.controlPlaneHash &&
+           lhs.routeSignatures == rhs.routeSignatures;
+}
+
+uint64_t
+HashSatelliteFlowtables(const std::vector<std::vector<std::string>>& flowtables)
+{
+    uint64_t hash = 1469598103934665603ULL;
+    for (uint32_t satId = 0; satId < flowtables.size(); ++satId)
+    {
+        hash ^= satId;
+        hash *= 1099511628211ULL;
+        for (const auto& entry : flowtables[satId])
+        {
+            for (unsigned char ch : entry)
+            {
+                hash ^= static_cast<uint64_t>(ch);
+                hash *= 1099511628211ULL;
+            }
+            hash ^= static_cast<uint64_t>('\n');
+            hash *= 1099511628211ULL;
+        }
+    }
+    return hash;
 }
 
 std::vector<LiveOspfMetricEdgeChangeSample>
@@ -4370,7 +4807,7 @@ DumpFullGraphToFile(const Graph& graph, const std::string& outputPath)
     std::cout << "完整图已写入: " << outputPath << std::endl;
 }
 
-// 每5秒打印0号卫星位置
+
 void
 ScheduleOspfNeighborSnapshotLog(const NodeContainer& satellites, double atSeconds, bool logRouterLsaLinkCount)
 {
@@ -4403,25 +4840,6 @@ ScheduleOspfNeighborSnapshotLog(const NodeContainer& satellites, double atSecond
                 sat0Captured = true;
             }
         }
-
-        std::cout << "[OSPFSnapshot] time=" << Simulator::Now().GetSeconds()
-                  << " sampledRouters=" << sampledRouters
-                  << " neighborCount=" << totalNeighborCount
-                  << " fullNeighborCount=" << totalFullNeighborCount;
-        const auto ioCounters = MyRoutingProtocol::GetOspfIoCounters();
-        std::cout << " ospfRouteOutputCalled=" << ioCounters.ospfRouteOutputCalled
-                  << " ospfRouteOutputSuccess=" << ioCounters.ospfRouteOutputSuccess
-                  << " ospfRouteOutputFailed=" << ioCounters.ospfRouteOutputFailed
-                  << " ospfRouteInputDelivered=" << ioCounters.ospfRouteInputDelivered
-                  << " ospfRouteInputDropped=" << ioCounters.ospfRouteInputDropped;
-        if (logRouterLsaLinkCount)
-        {
-            std::cout << " totalRouterLsaType1ResolvableLinkCount="
-                      << totalRouterLsaType1ResolvableLinkCount
-                      << " sat0RouterLsaType1ResolvableLinkCount="
-                      << (sat0Captured ? sat0RouterLsaType1ResolvableLinkCount : 0);
-        }
-        std::cout << std::endl;
     });
 }
 
@@ -4443,7 +4861,7 @@ main(int argc, char* argv[])
     uint32_t ospfMetricChangeHysteresisAbsolute = 2;    // OSPF度量变化的绝对值滞后阈值，单位为OSPF度量的最小增量（通常为1），用于避免频繁的小幅度度量变化引起路由震荡
     bool keepOspfAliveDuringBusiness = true;            // 是否在业务阶段保持OSPF应用运行；true表示安装MR-RSVP的同时继续运行OSPF以提供动态度量支持，false表示安装MR-RSVP后停止OSPF以简化网络状态并避免潜在的路由不稳定
     bool enableMrRsvp = true;                          // 是否启用MR-RSVP协议来支持高优先级流量；true表示安装RsvpApp并为高优先级流量配置MR路径和QoS预留，false表示不安装RsvpApp并让高优先级流量继续使用OSPF路径但通过RsvpTaggedUdpClient/RsvpMrUdpReceiver进行发送和接收以实现与启用MR-RSVP时相同的应用层接口
-    double mrRsvpStartTime = 30.0;                  // MR-RSVP安装/启动时间，默认在OSPF预热结束点启动，使RSVP先于业务发包建立控制面
+    double mrRsvpStartTime = 31.0;                  // MR-RSVP安装/启动时间，默认在OSPF预热结束点启动，使RSVP先于业务发包建立控制面
     double mrRsvpStopTime = -1.0;                   // MR-RSVP停止时间，负值表示业务结束时停止；如果需要在业务阶段内测试MR-RSVP的停止行为，可以设置为一个具体的时间点，例如90.0秒
     uint32_t mrRsvpPathCount = 3;                   // 请求的MR-RSVP路径数量；新业务模型下高优先级任务默认使用3条MR-RSVP路径，既满足10Mbit/1s的带宽需求又提供基本的冗余保障
     double highPriorityRsvpBandwidthKbps = 10000.0;     // 高优先级MR-RSVP预留/发送带宽，单位Kbps；默认10Mbps
@@ -4458,6 +4876,17 @@ main(int argc, char* argv[])
     double normalUdpReceiverDrainSeconds = 5.0; // 普通UDP接收端额外保留时间，避免业务停止边界在途包被误判为丢包
     double simulateEndOverrideSeconds = -1.0; // 命令行覆盖业务阶段持续时间，小于0表示使用配置文件中的simulate_end
     uint32_t totalBusinessCountOverride = 0; // 0表示使用配置文件中的numBusinesses
+
+    // [SCHEDULED-LINK-FAILURE] 默认在业务阶段按统一概率进行周期断链/恢复。
+    bool enableScheduledLinkFailure = true;
+    double failureProbability = 0.05;
+    double failurePeriodSeconds = 30.0;
+    double failureStartSeconds = -1.0; // <0 表示按业务开始时刻触发
+    double failureStopSeconds = -1.0;  // <0 表示按业务结束时刻停止
+    bool enableLinkEventDrivenFlowtableRefresh = true;
+    double ospfConvergenceProbeIntervalSeconds = 1.0;
+    uint32_t ospfConvergenceStableSamples = 3;
+    double ospfConvergenceTimeoutSeconds = 30.0;
 
     cmd.AddValue("dynamicMetricSampleWindowSeconds",
                  "Window seconds for directed ISL metric sampling",
@@ -4547,6 +4976,35 @@ main(int argc, char* argv[])
     cmd.AddValue("simulateEndSeconds",
                  "业务阶段持续时间 simulate_end，单位秒；小于0表示使用配置文件中的simulate_end",
                  simulateEndOverrideSeconds);
+
+    // [SCHEDULED-LINK-FAILURE] 命令行控制是否启用周期概率断链、断链概率与周期窗口。
+    cmd.AddValue("enableScheduledLinkFailure",
+                 "Enable periodic probabilistic ISL link failure and recovery",
+                 enableScheduledLinkFailure);
+    cmd.AddValue("failureProbability",
+                 "Uniform probability in [0,1] that each ISL link is selected for outage",
+                 failureProbability);
+    cmd.AddValue("failurePeriodSeconds",
+                 "Periodic outage cycle length in seconds",
+                 failurePeriodSeconds);
+    cmd.AddValue("failureStartSeconds",
+                 "Periodic outage start time in seconds; negative means business start",
+                 failureStartSeconds);
+    cmd.AddValue("failureStopSeconds",
+                 "Periodic outage stop time in seconds; negative means business stop",
+                 failureStopSeconds);
+    cmd.AddValue("enableLinkEventDrivenFlowtableRefresh",
+                 "Refresh business flowtables only after link-state events and post-convergence",
+                 enableLinkEventDrivenFlowtableRefresh);
+    cmd.AddValue("ospfConvergenceProbeIntervalSeconds",
+                 "Sampling interval for OSPF convergence detection after a link-state event",
+                 ospfConvergenceProbeIntervalSeconds);
+    cmd.AddValue("ospfConvergenceStableSamples",
+                 "Required consecutive identical OSPF samples before treating as converged",
+                 ospfConvergenceStableSamples);
+    cmd.AddValue("ospfConvergenceTimeoutSeconds",
+                 "Maximum wait time for OSPF convergence after a link-state event",
+                 ospfConvergenceTimeoutSeconds);
     bool enableLiveOspfMetricUpdateProbe = false;
     cmd.AddValue("enableLiveOspfMetricUpdateProbe",
                  "Enable live OSPF metric update probe during business phase",
@@ -4570,6 +5028,22 @@ main(int argc, char* argv[])
         highPriorityRsvpBandwidthKbps <= 0.0)
     {
         NS_FATAL_ERROR("高优先级任务参数非法：切片大小、包数、周期、期限和带宽都必须大于0");
+    }
+    if (ospfConvergenceProbeIntervalSeconds <= 0.0 ||
+        ospfConvergenceTimeoutSeconds <= 0.0 ||
+        ospfConvergenceStableSamples == 0)
+    {
+        NS_FATAL_ERROR("链路事件驱动流表刷新参数非法："
+                       "ospfConvergenceProbeIntervalSeconds、ospfConvergenceTimeoutSeconds 必须大于0，"
+                       "ospfConvergenceStableSamples 必须大于0");
+    }
+    if (failureProbability < 0.0 || failureProbability > 1.0)
+    {
+        NS_FATAL_ERROR("链路断开概率参数非法：failureProbability 必须在 [0,1] 范围内");
+    }
+    if (failurePeriodSeconds <= 0.0)
+    {
+        NS_FATAL_ERROR("链路断开周期参数非法：failurePeriodSeconds 必须大于0");
     }
 
     // 新业务模型：普通业务走 MyUdpClient/MyUdpServer；高优先级业务默认走MR-RSVP，
@@ -4785,8 +5259,8 @@ main(int argc, char* argv[])
     {
         std::cerr << "高优先级MR-RSVP启动时间 mrRsvpStartTime=" << mrRsvpStartTime
                   << " 早于OSPF预热结束时间 ospfWarmupSeconds=" << ospfWarmupSeconds
-                  << "，自动调整为 " << ospfWarmupSeconds << std::endl;
-        mrRsvpStartTime = ospfWarmupSeconds;
+                  << "，自动调整为 " << ospfWarmupSeconds+1.0 << std::endl;
+        mrRsvpStartTime = ospfWarmupSeconds + 1.0;
     }
 
     if (mrRsvpStopTime < 0)
@@ -4902,7 +5376,7 @@ main(int argc, char* argv[])
     for (uint32_t cycle = 0; cycle < highPriorityCycleCount; ++cycle)
     {
         const uint32_t satIndex = cycle % satelliteCount;
-        const double taskStartSeconds = businessStartOffsetSeconds - 0.1 +
+        const double taskStartSeconds = businessStartOffsetSeconds +
                                         static_cast<double>(cycle) * g_highPriorityTaskPeriodSeconds;
         const double taskStopSeconds = taskStartSeconds + highPrioritySendDurationSeconds;
         const int sourceSatelliteIndex = static_cast<int>(satIndex);
@@ -5151,6 +5625,30 @@ main(int argc, char* argv[])
     ScheduleOspfNeighborSnapshotLog(satellites, 50.0, false);
     ospfApps.Start(Seconds(1.0));
     ospfApps.Stop(Seconds(ospfStopSeconds));
+
+
+    // [SCHEDULED-LINK-FAILURE] OSPF 应用启动后，按统一概率调度 ISL 链路周期性断开与恢复。
+    // 每个周期开始先恢复上个周期断开的链路，再抽样本周期要断开的链路。
+    // 事件在第一次 Simulator::Run() 之前注册；第一次 Run 在 30s 停止，
+    // 后续第二次 Run 继续推进时会在失败周期窗口内触发。
+    if (enableScheduledLinkFailure)
+    {
+        const double effectiveFailureStartSeconds =
+            failureStartSeconds < 0.0 ? businessStartOffsetSeconds : failureStartSeconds;
+        const double effectiveFailureStopSeconds =
+            failureStopSeconds < 0.0
+                ? (businessStartOffsetSeconds + simulate_end)
+                : failureStopSeconds;
+        if (effectiveFailureStopSeconds <= effectiveFailureStartSeconds)
+        {
+            NS_FATAL_ERROR("链路断开时间窗口非法：failureStopSeconds 必须大于 failureStartSeconds");
+        }
+        SchedulePeriodicIslLinkFailureAndRecovery(isl_DGM,
+                                                  failureProbability,
+                                                  failurePeriodSeconds,
+                                                  effectiveFailureStartSeconds,
+                                                  effectiveFailureStopSeconds);
+    }
 
     // 高优先级应用不在OSPF预热前安装；
     // OSPF初始收敛完成后，根据enableMrRsvp选择安装完整MR-RSVP协议或仅安装Tagged UDP数据应用。
@@ -5472,6 +5970,328 @@ main(int argc, char* argv[])
               << " noDevice=" << satelliteFlowtableStats.noFlowtableDeviceSatellites
               << " dumpFailed=" << satelliteFlowtableStats.dumpFailedSatellites << std::endl;
 
+    const std::filesystem::path dynamicFlowtableRefreshLogPath =
+        dirName / "ospf_link_event_flowtable_refresh.txt";
+    try
+    {
+        std::ofstream out(dynamicFlowtableRefreshLogPath, std::ios::out | std::ios::trunc);
+        if (out.is_open())
+        {
+            out << "[LinkEventDrivenFlowtableRefresh]\n"
+                << "enabled=" << (enableLinkEventDrivenFlowtableRefresh ? "true" : "false")
+                << "\n"
+                << "ospfConvergenceProbeIntervalSeconds=" << ospfConvergenceProbeIntervalSeconds
+                << "\n"
+                << "ospfConvergenceStableSamples=" << ospfConvergenceStableSamples << "\n"
+                << "ospfConvergenceTimeoutSeconds=" << ospfConvergenceTimeoutSeconds << "\n"
+                << "----\n";
+        }
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "[FLOWTABLE-REFRESH] failed to initialize log "
+                  << dynamicFlowtableRefreshLogPath << ": " << e.what() << std::endl;
+    }
+
+    auto appendDynamicFlowtableRefreshLog =
+        [dynamicFlowtableRefreshLogPath](const std::string& line) {
+            try
+            {
+                std::ofstream out(dynamicFlowtableRefreshLogPath, std::ios::out | std::ios::app);
+                if (out.is_open())
+                {
+                    out << line << "\n";
+                }
+            }
+            catch (const std::exception&)
+            {
+            }
+        };
+
+    auto linkEventRefreshRuntime = std::make_shared<LinkEventFlowtableRefreshRuntime>();
+    linkEventRefreshRuntime->lastAppliedFlowtableHash =
+        HashSatelliteFlowtables(fullFibResult.satelliteFlowtables);
+    {
+        OspfConvergenceDigest initialDigest;
+        if (CaptureOspfConvergenceDigest(satellites, &initialDigest))
+        {
+            linkEventRefreshRuntime->lastAppliedRouteSignatures =
+                std::move(initialDigest.routeSignatures);
+        }
+    }
+
+    if (enableLinkEventDrivenFlowtableRefresh)
+    {
+        g_linkStateChangeCallback =
+            [linkEventRefreshRuntime,
+             appendDynamicFlowtableRefreshLog,
+             ospfConvergenceProbeIntervalSeconds,
+             ospfConvergenceStableSamples,
+             ospfConvergenceTimeoutSeconds,
+             enableMrRsvp,
+             &satellites,
+             &gateways,
+             &neighborPortMaps,
+             &businessesExt,
+             &routingFilePaths,
+             &users,
+             &switches,
+             &allNodes,
+             &mixedApps,
+             &rsvpQosState,
+             &gatewayAttachments](const std::string& state,
+                                  double eventTimeSeconds,
+                                  uint32_t nodeId,
+                                  uint32_t ifIndex) {
+                constexpr double kDedupEpsilonSeconds = 1e-9;
+
+                if (linkEventRefreshRuntime->lastAcceptedEventTimeSeconds >= 0.0 &&
+                    std::abs(eventTimeSeconds -
+                             linkEventRefreshRuntime->lastAcceptedEventTimeSeconds) <=
+                        kDedupEpsilonSeconds &&
+                    state == linkEventRefreshRuntime->lastAcceptedEventState)
+                {
+                    linkEventRefreshRuntime->dedupIgnoredCount++;
+                    appendDynamicFlowtableRefreshLog(
+                        "event=dedup_ignored state=" + state + " time=" +
+                        std::to_string(eventTimeSeconds) + " nodeId=" + std::to_string(nodeId) +
+                        " ifIndex=" + std::to_string(ifIndex) + " dedupIgnoredCount=" +
+                        std::to_string(linkEventRefreshRuntime->dedupIgnoredCount));
+                    return;
+                }
+
+                linkEventRefreshRuntime->eventCount++;
+                linkEventRefreshRuntime->latestEpoch++;
+                const uint64_t epoch = linkEventRefreshRuntime->latestEpoch;
+                linkEventRefreshRuntime->lastAcceptedEventTimeSeconds = eventTimeSeconds;
+                linkEventRefreshRuntime->lastAcceptedEventState = state;
+
+                appendDynamicFlowtableRefreshLog(
+                    "event=accepted state=" + state + " time=" +
+                    std::to_string(eventTimeSeconds) + " nodeId=" + std::to_string(nodeId) +
+                    " ifIndex=" + std::to_string(ifIndex) + " epoch=" +
+                    std::to_string(epoch) + " acceptedEventCount=" +
+                    std::to_string(linkEventRefreshRuntime->eventCount));
+
+                auto stableCount = std::make_shared<uint32_t>(0);
+                auto hasLastDigest = std::make_shared<bool>(false);
+                auto lastDigest = std::make_shared<OspfConvergenceDigest>();
+                const double deadlineSeconds = eventTimeSeconds + ospfConvergenceTimeoutSeconds;
+
+                auto probeFn = std::make_shared<std::function<void()>>();
+                *probeFn = [linkEventRefreshRuntime,
+                            appendDynamicFlowtableRefreshLog,
+                            ospfConvergenceProbeIntervalSeconds,
+                            ospfConvergenceStableSamples,
+                            deadlineSeconds,
+                            epoch,
+                            eventTimeSeconds,
+                            enableMrRsvp,
+                            state,
+                            stableCount,
+                            hasLastDigest,
+                            lastDigest,
+                            &satellites,
+                            &gateways,
+                            &neighborPortMaps,
+                            &businessesExt,
+                            &routingFilePaths,
+                            &users,
+                            &switches,
+                            &allNodes,
+                            &mixedApps,
+                            &rsvpQosState,
+                            &gatewayAttachments,
+                            probeFn]() mutable {
+                    if (epoch != linkEventRefreshRuntime->latestEpoch)
+                    {
+                        return;
+                    }
+
+                    const double nowSeconds = Simulator::Now().GetSeconds();
+                    OspfConvergenceDigest currentDigest;
+                    const bool digestValid = CaptureOspfConvergenceDigest(satellites, &currentDigest);
+                    if (digestValid && *hasLastDigest &&
+                        IsOspfConvergenceDigestStable(*lastDigest, currentDigest))
+                    {
+                        (*stableCount)++;
+                    }
+                    else if (digestValid)
+                    {
+                        *lastDigest = currentDigest;
+                        *hasLastDigest = true;
+                        *stableCount = 1;
+                    }
+                    else
+                    {
+                        *hasLastDigest = false;
+                        *stableCount = 0;
+                    }
+
+                    if (digestValid && *stableCount >= ospfConvergenceStableSamples)
+                    {
+                        linkEventRefreshRuntime->convergenceSuccessCount++;
+                        const double convergenceDelaySeconds =
+                            std::max(0.0, nowSeconds - eventTimeSeconds);
+                        linkEventRefreshRuntime->lastConvergenceDelaySeconds =
+                            convergenceDelaySeconds;
+                        linkEventRefreshRuntime->convergenceMeasuredCount++;
+                        linkEventRefreshRuntime->sumConvergenceDelaySeconds +=
+                            convergenceDelaySeconds;
+                        linkEventRefreshRuntime->minConvergenceDelaySeconds =
+                            std::min(linkEventRefreshRuntime->minConvergenceDelaySeconds,
+                                     convergenceDelaySeconds);
+                        linkEventRefreshRuntime->maxConvergenceDelaySeconds =
+                            std::max(linkEventRefreshRuntime->maxConvergenceDelaySeconds,
+                                     convergenceDelaySeconds);
+                        linkEventRefreshRuntime->convergenceDelaySamples.push_back(
+                            convergenceDelaySeconds);
+                        if (state == "down")
+                        {
+                            linkEventRefreshRuntime->convergenceDelayDownSamples.push_back(
+                                convergenceDelaySeconds);
+                        }
+                        else if (state == "up")
+                        {
+                            linkEventRefreshRuntime->convergenceDelayUpSamples.push_back(
+                                convergenceDelaySeconds);
+                        }
+
+                        uint32_t changedRouterCount = 0;
+                        if (!linkEventRefreshRuntime->lastAppliedRouteSignatures.empty())
+                        {
+                            changedRouterCount = CountChangedHashes(
+                                linkEventRefreshRuntime->lastAppliedRouteSignatures,
+                                currentDigest.routeSignatures);
+                        }
+                        else
+                        {
+                            changedRouterCount = currentDigest.routeSignatures.size();
+                        }
+
+                        std::unordered_map<int, std::vector<int>> refreshedBusinessPaths;
+                        const auto neighborProbe =
+                            OspfProbeHelper::ProbeSatelliteNeighborMappings(satellites);
+                        const auto bridgeTable = OspfReadonlyBridgeHelper::BuildBridgeTable(
+                            satellites, neighborProbe, neighborPortMaps);
+                        const auto candidateSummary =
+                            OspfReadonlyBridgeHelper::BuildCandidateBusinessPaths(
+                                businessesExt,
+                                routingFilePaths,
+                                bridgeTable,
+                                UserToSatelliteMap,
+                                GatewayToSatelliteMap,
+                                satellites.GetN(),
+                                users.GetN(),
+                                gateways.GetN(),
+                                &refreshedBusinessPaths,
+                                businessesExt.size());
+                        if (candidateSummary.candidatePathCount != businessesExt.size() ||
+                            refreshedBusinessPaths.size() != businessesExt.size())
+                        {
+                            linkEventRefreshRuntime->flowtableBuildFailureCount++;
+                            appendDynamicFlowtableRefreshLog(
+                                "event=apply_failed reason=incomplete_bridge_paths epoch=" +
+                                std::to_string(epoch) + " now=" + std::to_string(nowSeconds) +
+                                " eventTime=" + std::to_string(eventTimeSeconds) +
+                                " convergenceDelaySeconds=" +
+                                std::to_string(convergenceDelaySeconds) +
+                                " candidatePathCount=" +
+                                std::to_string(candidateSummary.candidatePathCount) +
+                                " pathMapSize=" +
+                                std::to_string(refreshedBusinessPaths.size()) +
+                                " businesses=" + std::to_string(businessesExt.size()));
+                            return;
+                        }
+
+                        auto refreshedFibResult = BuildFullSatelliteFibFromBridgeTable(
+                            satellites,
+                            gateways,
+                            bridgeTable,
+                            GatewayToSatelliteMap,
+                            gatewayAttachments);
+                        const uint64_t refreshedFlowtableHash =
+                            HashSatelliteFlowtables(refreshedFibResult.satelliteFlowtables);
+                        if (refreshedFlowtableHash ==
+                            linkEventRefreshRuntime->lastAppliedFlowtableHash)
+                        {
+                            linkEventRefreshRuntime->flowtableNoChangeSkipCount++;
+                            linkEventRefreshRuntime->lastAppliedRouteSignatures =
+                                std::move(currentDigest.routeSignatures);
+                            appendDynamicFlowtableRefreshLog(
+                                "event=converged_no_apply state=" + state + " epoch=" +
+                                std::to_string(epoch) + " now=" + std::to_string(nowSeconds) +
+                                " eventTime=" + std::to_string(eventTimeSeconds) +
+                                " convergenceDelaySeconds=" +
+                                std::to_string(convergenceDelaySeconds) +
+                                " stableCount=" + std::to_string(*stableCount) +
+                                " changedRouterCount=" +
+                                std::to_string(changedRouterCount) +
+                                " noChangeSkipCount=" +
+                                std::to_string(
+                                    linkEventRefreshRuntime->flowtableNoChangeSkipCount));
+                            return;
+                        }
+
+                        if (enableMrRsvp)
+                        {
+                            RefreshHighPriorityMrDataPlaneFromExplicitPaths(
+                                mixedApps,
+                                refreshedBusinessPaths,
+                                allNodes,
+                                rsvpQosState,
+                                refreshedFibResult.satelliteFlowtables,
+                                std::filesystem::path(
+                                    "results/single_DGM300-ospf-mr-rsvp/"
+                                    "high_priority_mr_rsvp_dataplane_refresh_dynamic.txt"));
+                        }
+
+                        InstallFullSatelliteFib(
+                            switches, satellites.GetN(), refreshedFibResult.satelliteFlowtables);
+                        linkEventRefreshRuntime->lastAppliedFlowtableHash = refreshedFlowtableHash;
+                        linkEventRefreshRuntime->lastAppliedRouteSignatures =
+                            std::move(currentDigest.routeSignatures);
+                        linkEventRefreshRuntime->flowtableApplyCount++;
+                        appendDynamicFlowtableRefreshLog(
+                            "event=converged_apply state=" + state + " epoch=" +
+                            std::to_string(epoch) + " now=" + std::to_string(nowSeconds) +
+                            " eventTime=" + std::to_string(eventTimeSeconds) +
+                            " convergenceDelaySeconds=" +
+                            std::to_string(convergenceDelaySeconds) +
+                            " stableCount=" + std::to_string(*stableCount) +
+                            " changedRouterCount=" +
+                            std::to_string(changedRouterCount) +
+                            " applyCount=" +
+                            std::to_string(linkEventRefreshRuntime->flowtableApplyCount));
+                        return;
+                    }
+
+                    if (nowSeconds >= deadlineSeconds)
+                    {
+                        linkEventRefreshRuntime->convergenceTimeoutCount++;
+                        appendDynamicFlowtableRefreshLog(
+                            "event=convergence_timeout state=" + state + " epoch=" +
+                            std::to_string(epoch) + " now=" + std::to_string(nowSeconds) +
+                            " eventTime=" + std::to_string(eventTimeSeconds) +
+                            " waitedSeconds=" +
+                            std::to_string(std::max(0.0, nowSeconds - eventTimeSeconds)) +
+                            " stableCount=" + std::to_string(*stableCount) +
+                            " timeoutCount=" +
+                            std::to_string(linkEventRefreshRuntime->convergenceTimeoutCount));
+                        return;
+                    }
+
+                    Simulator::Schedule(Seconds(ospfConvergenceProbeIntervalSeconds), *probeFn);
+                };
+
+                Simulator::Schedule(Seconds(ospfConvergenceProbeIntervalSeconds), *probeFn);
+            };
+    }
+    else
+    {
+        g_linkStateChangeCallback = LinkStateChangeCallback();
+    }
+
     if (enableMrRsvp)
     {
         std::cout << "[MR-RSVP-QOS-BACKFILL] disabled: explicit MR data-plane refresh already installed path QoS reservations"
@@ -5505,8 +6325,63 @@ main(int argc, char* argv[])
 
     Simulator::Stop(Seconds(businessStartOffsetSeconds + simulate_end + 20.0));
     Simulator::Run();
+    if (enableLinkEventDrivenFlowtableRefresh)
+    {
+        const auto computeAverage = [](const std::vector<double>& values) -> double {
+            if (values.empty())
+            {
+                return -1.0;
+            }
+            double sum = 0.0;
+            for (double v : values)
+            {
+                sum += v;
+            }
+            return sum / static_cast<double>(values.size());
+        };
+        const double avgDelaySeconds =
+            linkEventRefreshRuntime->convergenceMeasuredCount == 0
+                ? -1.0
+                : (linkEventRefreshRuntime->sumConvergenceDelaySeconds /
+                   static_cast<double>(linkEventRefreshRuntime->convergenceMeasuredCount));
+        const double minDelaySeconds =
+            linkEventRefreshRuntime->convergenceMeasuredCount == 0
+                ? -1.0
+                : linkEventRefreshRuntime->minConvergenceDelaySeconds;
+        const double maxDelaySeconds =
+            linkEventRefreshRuntime->convergenceMeasuredCount == 0
+                ? -1.0
+                : linkEventRefreshRuntime->maxConvergenceDelaySeconds;
+        const double downAvgDelaySeconds =
+            computeAverage(linkEventRefreshRuntime->convergenceDelayDownSamples);
+        const double upAvgDelaySeconds =
+            computeAverage(linkEventRefreshRuntime->convergenceDelayUpSamples);
+
+        appendDynamicFlowtableRefreshLog(
+            "summary eventCount=" + std::to_string(linkEventRefreshRuntime->eventCount) +
+            " dedupIgnoredCount=" +
+            std::to_string(linkEventRefreshRuntime->dedupIgnoredCount) +
+            " convergenceSuccessCount=" +
+            std::to_string(linkEventRefreshRuntime->convergenceSuccessCount) +
+            " convergenceTimeoutCount=" +
+            std::to_string(linkEventRefreshRuntime->convergenceTimeoutCount) +
+            " convergenceMeasuredCount=" +
+            std::to_string(linkEventRefreshRuntime->convergenceMeasuredCount) +
+            " avgConvergenceDelaySeconds=" + std::to_string(avgDelaySeconds) +
+            " minConvergenceDelaySeconds=" + std::to_string(minDelaySeconds) +
+            " maxConvergenceDelaySeconds=" + std::to_string(maxDelaySeconds) +
+            " downAvgConvergenceDelaySeconds=" + std::to_string(downAvgDelaySeconds) +
+            " upAvgConvergenceDelaySeconds=" + std::to_string(upAvgDelaySeconds) +
+            " flowtableApplyCount=" +
+            std::to_string(linkEventRefreshRuntime->flowtableApplyCount) +
+            " flowtableNoChangeSkipCount=" +
+            std::to_string(linkEventRefreshRuntime->flowtableNoChangeSkipCount) +
+            " flowtableBuildFailureCount=" +
+            std::to_string(linkEventRefreshRuntime->flowtableBuildFailureCount));
+    }
     satelliteNetDevice::SetForwardTraceCallback(nullptr);
     groundNetDevice::SetForwardTraceCallback(nullptr);
+    g_linkStateChangeCallback = LinkStateChangeCallback();
 
     std::cout << "仿真结束" << std::endl;
 
