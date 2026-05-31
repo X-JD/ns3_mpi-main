@@ -24,7 +24,7 @@ main()
     double t_off = 10;
     std::vector<std::vector<double>> onofftime;
     onofftime.resize(10000);
-    for (int i = 0; i < onofftime.size(); i++)
+    for (size_t i = 0; i < onofftime.size(); i++)
     {
         double sum_time = 0;
         while (sum_time < simulate_time)
@@ -43,13 +43,13 @@ main()
     onofftime2.resize(onofftime.size());
     // 将onoff2[i]的第一项为0，其余项为onoff2[i]为onoff[i-1]前i-1项的和
     std::cout << "1111111111" << std::endl;
-    for (int i = 0; i < onofftime.size(); i++)
+    for (size_t i = 0; i < onofftime.size(); i++)
     {
         if (onofftime[i].size() > 0)
         {
             onofftime2[i].push_back(onofftime[i][0]);
 
-            for (int j = 1; j < onofftime[i].size(); j++)
+            for (size_t j = 1; j < onofftime[i].size(); j++)
             {
                 onofftime2[i].push_back(onofftime[i][j] + onofftime2[i][j - 1]);
             }
@@ -57,9 +57,9 @@ main()
     }
     std::cout << "1111111111" << std::endl;
     std::ofstream outfile("onofftime.txt");
-    for (int i = 0; i < onofftime.size(); i++)
+    for (size_t i = 0; i < onofftime.size(); i++)
     {
-        for (int j = 0; j < onofftime[i].size(); j++)
+        for (size_t j = 0; j < onofftime[i].size(); j++)
         {
             outfile << onofftime[i][j] << " ";
         }
@@ -67,9 +67,9 @@ main()
     }
     outfile.close();
     outfile.open("onofftime2.txt");
-    for (int i = 0; i < onofftime2.size(); i++)
+    for (size_t i = 0; i < onofftime2.size(); i++)
     {
-        for (int j = 0; j < onofftime2[i].size(); j++)
+        for (size_t j = 0; j < onofftime2[i].size(); j++)
         {
             outfile << onofftime2[i][j] << " ";
         }

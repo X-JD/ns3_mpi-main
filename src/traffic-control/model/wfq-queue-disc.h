@@ -28,7 +28,7 @@ public:
 protected:
   virtual bool DoEnqueue(Ptr<QueueDiscItem> item);
   virtual Ptr<QueueDiscItem> DoDequeue(void);
-  virtual Ptr<const QueueDiscItem> DoPeek() const;
+  virtual Ptr<const QueueDiscItem> DoPeek() override;
   virtual bool CheckConfig(void);
   uint32_t GetFlowId(Ptr<QueueDiscItem> item) const;
   virtual void InitializeParams() override;

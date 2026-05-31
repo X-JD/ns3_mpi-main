@@ -209,7 +209,7 @@ WfqQueueDisc::DoDequeue(void)
 }
 
 Ptr<const QueueDiscItem>
-WfqQueueDisc::DoPeek(void) const
+WfqQueueDisc::DoPeek(void)
 {
     NS_LOG_FUNCTION(this);
 

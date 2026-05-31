@@ -1327,12 +1327,10 @@ GenerateGraphDGM(const NodeContainer& satellites,
                   << std::endl;
         return Graph(0);
     }
-    if (numSatellites == 0 || numGroundUsers == 0 || numGateways == 0)
+    if (numSatellites == 0 || numGateways == 0)
     {
         if (numSatellites == 0)
             std::cerr << "The number of satellites is 0." << std::endl;
-        if (numGroundUsers == 0)
-            std::cerr << "The number of ground users is 0." << std::endl;
         if (numGateways == 0)
             std::cerr << "The number of gateways is 0." << std::endl;
         return Graph(0);
@@ -1340,10 +1338,6 @@ GenerateGraphDGM(const NodeContainer& satellites,
 
     uint32_t maxNodeId = 0;
     for (uint32_t id : satelliteIds)
-    {
-        if (id > maxNodeId) maxNodeId = id;
-    }
-    for (uint32_t id : groundUserIds)
     {
         if (id > maxNodeId) maxNodeId = id;
     }

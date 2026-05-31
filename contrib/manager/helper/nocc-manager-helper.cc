@@ -7,6 +7,7 @@
 #include "business-manager-helper.h"
 
 #include "ns3/internet-stack-helper.h"
+#include "ns3/ipv4-static-routing-helper.h"
 #include "ns3/loopback-net-device.h"
 #include "ns3/mpi-interface.h"
 #include "ns3/nrm-data-structs.h" // 引入 AcceptedBusinessesData
@@ -163,59 +164,34 @@ NoccManagerHelper::SetRoutingProtocol(NodeContainer satellite,
                                       NodeContainer gateway,
                                       NodeContainer nocc)
 {
-    for (uint32_t i = 0; i < satellite.GetN(); ++i)
-    {
-        Ptr<Ipv4> ipv4 = satellite.Get(i)->GetObject<Ipv4>();
-        //        std::cout << "Node " << i << " has IPv4 address: " << ipv4->GetAddress(1,
-        //        0).GetLocal() << std::endl;
-        if (ipv4)
+    // Helper: install MyRoutingProtocol while saving existing Ipv4StaticRouting
+    // (which holds OSPF-computed routes) as a fallback for non-MR-RSVP traffic.
+    auto installWithFallback = [](Ptr<Ipv4> ipv4) {
+        if (!ipv4) return;
+        // Save the existing Ipv4StaticRouting with OSPF routes before replacement
+        Ipv4StaticRoutingHelper helper;
+        Ptr<Ipv4StaticRouting> staticRouting = helper.GetStaticRouting(ipv4);
+        // Install MyRoutingProtocol as primary (replaces existing)
+        Ptr<MyRoutingProtocol> myRouting = CreateObject<MyRoutingProtocol>();
+        ipv4->SetRoutingProtocol(myRouting);
+        // Pass the old static routing as fallback for non-flowId traffic
+        if (staticRouting)
         {
-            // 进一步检查 IPv4 接口
-            //            for (uint32_t j = 0; j < ipv4->GetNInterfaces(); ++j) {
-            //                std::cout << "Node " << i << ", Interface " << j << " has address: "
-            //                    << ipv4->GetAddress(j, 0).GetLocal() << " / "
-            //                    << ipv4->GetAddress(j, 0).GetMask() << std::endl;
-            //                    }
-            Ptr<MyRoutingProtocol> myRouting = CreateObject<MyRoutingProtocol>();
-            ipv4->SetRoutingProtocol(myRouting);
+            myRouting->SetStaticRoutingFallback(staticRouting);
         }
+    };
+
+    for (uint32_t i = 0; i < satellite.GetN(); ++i) {
+        installWithFallback(satellite.Get(i)->GetObject<Ipv4>());
     }
-    // 为所有地面站和卫星节点的 IPv4 对象设置自定义路由协议
-    for (uint32_t i = 0; i < user.GetN(); ++i)
-    {
-        Ptr<Ipv4> ipv4 = user.Get(i)->GetObject<Ipv4>();
-        //        std::cout << "Node " << i << " has IPv4 address: " << ipv4->GetAddress(1,
-        //        0).GetLocal() << std::endl;
-        if (ipv4)
-        {
-            // 进一步检查 IPv4 接口
-            //            for (uint32_t j = 0; j < ipv4->GetNInterfaces(); ++j) {
-            //                std::cout << "Node " << i << ", Interface " << j << " has address: "
-            //                          << ipv4->GetAddress(j, 0).GetLocal() << " / "
-            //                          << ipv4->GetAddress(j, 0).GetMask() << std::endl;
-            //            }
-            // 创建并设置你的路由协议实例
-            Ptr<MyRoutingProtocol> myRouting = CreateObject<MyRoutingProtocol>();
-            ipv4->SetRoutingProtocol(myRouting);
-        }
+    for (uint32_t i = 0; i < user.GetN(); ++i) {
+        installWithFallback(user.Get(i)->GetObject<Ipv4>());
     }
-    for (uint32_t i = 0; i < gateway.GetN(); ++i)
-    {
-        Ptr<Ipv4> ipv4 = gateway.Get(i)->GetObject<Ipv4>();
-        if (ipv4)
-        {
-            Ptr<MyRoutingProtocol> myRouting = CreateObject<MyRoutingProtocol>();
-            ipv4->SetRoutingProtocol(myRouting);
-        }
+    for (uint32_t i = 0; i < gateway.GetN(); ++i) {
+        installWithFallback(gateway.Get(i)->GetObject<Ipv4>());
     }
-    for (uint32_t i = 0; i < nocc.GetN(); ++i)
-    {
-        Ptr<Ipv4> ipv4 = nocc.Get(i)->GetObject<Ipv4>();
-        if (ipv4)
-        {
-            Ptr<MyRoutingProtocol> myRouting = CreateObject<MyRoutingProtocol>();
-            ipv4->SetRoutingProtocol(myRouting);
-        }
+    for (uint32_t i = 0; i < nocc.GetN(); ++i) {
+        installWithFallback(nocc.Get(i)->GetObject<Ipv4>());
     }
 }
 

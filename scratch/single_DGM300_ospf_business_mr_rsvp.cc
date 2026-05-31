@@ -17,19 +17,27 @@
 #include "ns3/ospf-rsvp-route-provider.h"
 #include "ns3/rsvp-tagged-udp-client.h"
 #include "ns3/satellite-network-module.h"
+#include "ns3/satellite-device.h"
+#include "ns3/my-routing-protocol.h"
 #include "ns3/simulator-parameter-module.h"
 #include "ns3/parameter-config.h"
 #include "ns3/ipv4-static-routing-helper.h"
-#include "ns3/my-routing-protocol.h"
 #include "ns3/point-to-point-channel.h"
 #include "ns3/point-to-point-net-device.h"
+#include "ns3/ipv4-routing-protocol.h"
+#include "ns3/ipv4-route.h"
+#include "ns3/ipv4-header.h"
+#include "ns3/socket.h"
 #include "ns3/data-rate.h"
 #include "ns3/inet-socket-address.h"
 #include "ns3/my-udp-client-server-helper.h"
 #include "ns3/traffic-control-module.h"
 
+#include "ns3/visible.h"
+
 #include <iostream>
 #include <algorithm>
+#include <queue>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -62,12 +70,12 @@ namespace
 
 // 周期任务业务模型默认参数；均可通过命令行覆盖，不再写死为 static constexpr。
 // 常态化任务默认：每颗卫星每100s产生1个任务，50000Byte * 20000 = 1GByte，100s内发完。
-static uint32_t g_normalTaskSliceSizeBytes = 50000;
-static uint32_t g_normalTaskPacketCount = 20000;
+static uint32_t g_normalTaskSliceSizeBytes = 64000;
+static uint32_t g_normalTaskPacketCount = 20;
 static double g_normalTaskPeriodSeconds = 100.0;
 // 高优先级任务默认：每3600s选择1颗卫星产生1个任务，50000Byte * 25 = 10Mbit，按10Mbps发送，10s内到达视为合格。
-static uint32_t g_highPriorityTaskSliceSizeBytes = 50000;
-static uint32_t g_highPriorityTaskPacketCount = 25;
+static uint32_t g_highPriorityTaskSliceSizeBytes = 64000;
+static uint32_t g_highPriorityTaskPacketCount = 20;
 static double g_highPriorityTaskPeriodSeconds = 3600.0;
 static double g_highPriorityTaskDeadlineSeconds = 10.0;
 
@@ -374,6 +382,40 @@ FindOutgoingInterfaceForNextHopLocal(Ptr<Node> node, Ipv4Address nextHop)
         return RsvpApp::RSVP_INVALID_INTERFACE;
     }
 
+    // Find the interface by matching the nextHop IP against peer nodes' addresses.
+    // Iterate through each NetDevice + Channel + peer, look up the peer's Ipv4
+    // addresses, and return the interface whose peer owns the nextHop IP.
+    for (uint32_t devIdx = 0; devIdx < node->GetNDevices(); ++devIdx)
+    {
+        Ptr<NetDevice> dev = node->GetDevice(devIdx);
+        if (!dev) continue;
+        Ptr<Channel> ch = dev->GetChannel();
+        if (!ch) continue;
+        for (uint32_t p = 0; p < ch->GetNDevices(); ++p)
+        {
+            Ptr<NetDevice> peerDev = ch->GetDevice(p);
+            if (!peerDev || peerDev == dev) continue;
+            Ptr<Node> peerNode = peerDev->GetNode();
+            if (!peerNode) continue;
+            Ptr<Ipv4> peerIpv4 = peerNode->GetObject<Ipv4>();
+            if (!peerIpv4) continue;
+            for (uint32_t ifIdx = 1; ifIdx < peerIpv4->GetNInterfaces(); ++ifIdx)
+            {
+                for (uint32_t a = 0; a < peerIpv4->GetNAddresses(ifIdx); ++a)
+                {
+                    if (peerIpv4->GetAddress(ifIdx, a).GetLocal() == nextHop)
+                    {
+                        int32_t localIf = ipv4->GetInterfaceForDevice(dev);
+                        if (localIf >= 0) return static_cast<uint32_t>(localIf);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: longest-prefix subnet matching
+    uint32_t bestIfIndex = RsvpApp::RSVP_INVALID_INTERFACE;
+    uint32_t bestPrefixLen = 0;
     for (uint32_t ifIndex = 1; ifIndex < ipv4->GetNInterfaces(); ++ifIndex)
     {
         for (uint32_t addrIndex = 0; addrIndex < ipv4->GetNAddresses(ifIndex); ++addrIndex)
@@ -383,12 +425,18 @@ FindOutgoingInterfaceForNextHopLocal(Ptr<Node> node, Ipv4Address nextHop)
             Ipv4Mask mask = ifAddr.GetMask();
             if (local.CombineMask(mask) == nextHop.CombineMask(mask))
             {
-                return ifIndex;
+                uint32_t maskVal = mask.Get();
+                uint32_t prefixLen = 0;
+                while (maskVal & 0x80000000u) { ++prefixLen; maskVal <<= 1; }
+                if (prefixLen > bestPrefixLen)
+                {
+                    bestPrefixLen = prefixLen;
+                    bestIfIndex = ifIndex;
+                }
             }
         }
     }
-
-    return RsvpApp::RSVP_INVALID_INTERFACE;
+    return bestIfIndex;
 }
 
 bool
@@ -916,6 +964,21 @@ SetLinkDown (Ptr<OspfApp> app, Ptr<NetDevice> nd)
         app->HandleLLDown (nd);
     }
 
+    // 同步IP层接口状态，使Ipv4StaticRouting能感知L2故障并切换备份路由
+    Ptr<Node> node = nd->GetNode ();
+    if (node)
+    {
+        Ptr<Ipv4> ipv4 = node->GetObject<Ipv4> ();
+        if (ipv4)
+        {
+            int32_t ifIdx = ipv4->GetInterfaceForDevice (nd);
+            if (ifIdx >= 0)
+            {
+                ipv4->SetDown (static_cast<uint32_t>(ifIdx));
+            }
+        }
+    }
+
     std::cout << "[LINK-FAILURE] DOWN  time="
               << Simulator::Now ().GetSeconds ()
               << "s node=" << nd->GetNode ()->GetId ()
@@ -935,6 +998,21 @@ SetLinkUp (Ptr<NetDevice> nd)
     Ptr<RateErrorModel> pem = CreateObject<RateErrorModel> ();
     pem->SetRate (0.0);
     nd->SetAttribute ("ReceiveErrorModel", PointerValue (pem));
+
+    // 恢复IP层接口状态
+    Ptr<Node> node = nd->GetNode ();
+    if (node)
+    {
+        Ptr<Ipv4> ipv4 = node->GetObject<Ipv4> ();
+        if (ipv4)
+        {
+            int32_t ifIdx = ipv4->GetInterfaceForDevice (nd);
+            if (ifIdx >= 0)
+            {
+                ipv4->SetUp (static_cast<uint32_t>(ifIdx));
+            }
+        }
+    }
 
     std::cout << "[LINK-FAILURE] UP    time="
               << Simulator::Now ().GetSeconds ()
@@ -1059,39 +1137,58 @@ RunPeriodicIslFailureCycle(const std::shared_ptr<PeriodicIslFailureRuntime>& run
         return;
     }
 
-    uint32_t recoveredCount = 0;
-    for (uint32_t index : runtime->prevFailedIndices)
-    {
-        if (index >= runtime->uniqueIslPairs.size())
-        {
-            continue;
-        }
-        ScheduleLinkUpForIslPair(runtime->uniqueIslPairs[index]);
-        recoveredCount++;
-    }
-
+    // 增量差异更新：先抽签确定本周期需断开的链路集合，再对比旧集合，
+    // 只对状态变化的链路执行 SetLinkUp/SetLinkDown，消除"先恢复再断开"之间的连通窗口。
     std::set<uint32_t> currFailedIndices;
     for (uint32_t idx = 0; idx < runtime->uniqueIslPairs.size(); ++idx)
     {
-        if (runtime->prevFailedIndices.find(idx) != runtime->prevFailedIndices.end())
-        {
-            // 上周期断开的链路在本周期必须恢复，因此禁止连续两个周期断开同一条链路。
-            continue;
-        }
         const double draw = runtime->rv->GetValue(0.0, 1.0);
         if (draw >= runtime->failureProbability)
         {
             continue;
         }
         currFailedIndices.insert(idx);
-        ScheduleLinkDownForIslPair(runtime->uniqueIslPairs[idx]);
+    }
+
+    uint32_t recoveredCount = 0;
+    uint32_t newlyBrokenCount = 0;
+    uint32_t stayedDownCount = 0;
+
+    // 恢复：在旧集合中但不在新集合中的链路
+    for (uint32_t index : runtime->prevFailedIndices)
+    {
+        if (index >= runtime->uniqueIslPairs.size())
+        {
+            continue;
+        }
+        if (currFailedIndices.find(index) == currFailedIndices.end())
+        {
+            ScheduleLinkUpForIslPair(runtime->uniqueIslPairs[index]);
+            recoveredCount++;
+        }
+        else
+        {
+            stayedDownCount++;
+        }
+    }
+
+    // 断开：在新集合中但不在旧集合中的链路
+    for (uint32_t index : currFailedIndices)
+    {
+        if (runtime->prevFailedIndices.find(index) == runtime->prevFailedIndices.end())
+        {
+            ScheduleLinkDownForIslPair(runtime->uniqueIslPairs[index]);
+            newlyBrokenCount++;
+        }
     }
 
     std::cout << "[LINK-FAILURE] periodic cycle="
               << runtime->cycleIndex
               << " time=" << nowSeconds
               << " recoveredLinks=" << recoveredCount
-              << " downLinks=" << currFailedIndices.size()
+              << " newlyBrokenLinks=" << newlyBrokenCount
+              << " stayedDownLinks=" << stayedDownCount
+              << " totalDownLinks=" << currFailedIndices.size()
               << " totalLinks=" << runtime->uniqueIslPairs.size()
               << " probability=" << runtime->failureProbability
               << std::endl;
@@ -3372,8 +3469,56 @@ InstallExplicitHighPriorityMrDataPlanePath(HighPriorityRsvpFlowContext& flow,
             return false;
         }
 
-        const uint32_t outInterface =
-            FindOutgoingInterfaceForNextHopLocal(currentNode, nextHopAddress);
+        // Resolve outInterface by matching nextNodeId through physical topology,
+        // then mapping to the satellite device's internal port index.
+        // Prefer PointToPoint channels (ISL) over shared channels (GSL).
+        uint32_t outInterface = RsvpApp::RSVP_INVALID_INTERFACE;
+        Ptr<NetDevice> matchedDev;
+
+        auto findPeerDev = [&](bool p2pOnly) -> bool {
+            for (uint32_t devIdx = 0; devIdx < currentNode->GetNDevices(); ++devIdx)
+            {
+                Ptr<NetDevice> dev = currentNode->GetDevice(devIdx);
+                if (!dev) continue;
+                Ptr<Channel> ch = dev->GetChannel();
+                if (!ch) continue;
+                bool isP2P = DynamicCast<PointToPointChannel>(ch) != nullptr;
+                if (p2pOnly && !isP2P) continue;
+                if (!p2pOnly && isP2P) continue;
+                for (uint32_t p = 0; p < ch->GetNDevices(); ++p)
+                {
+                    Ptr<NetDevice> peerDev = ch->GetDevice(p);
+                    if (!peerDev || peerDev == dev) continue;
+                    Ptr<Node> peerNode = peerDev->GetNode();
+                    if (peerNode && peerNode->GetId() == nextNodeId)
+                    {
+                        matchedDev = dev;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        if (findPeerDev(true) || findPeerDev(false))
+        {
+            // Map the matched NetDevice to the satellite device's flowtable port index.
+            for (uint32_t devIdx2 = 0; devIdx2 < currentNode->GetNDevices(); ++devIdx2)
+            {
+                Ptr<satelliteNetDevice> satDev =
+                    DynamicCast<satelliteNetDevice>(currentNode->GetDevice(devIdx2));
+                if (satDev)
+                {
+                    outInterface = satDev->LookupPortIndexForNetDevice(matchedDev);
+                    break;
+                }
+            }
+        }
+
+        if (outInterface == RsvpApp::RSVP_INVALID_INTERFACE)
+        {
+            outInterface = FindOutgoingInterfaceForNextHopLocal(currentNode, nextHopAddress);
+        }
         if (!currentNode || outInterface == RsvpApp::RSVP_INVALID_INTERFACE)
         {
             if (detailOut && detailOut->is_open())
@@ -3440,6 +3585,295 @@ InstallExplicitHighPriorityMrDataPlanePath(HighPriorityRsvpFlowContext& flow,
     return installedAnyHop;
 }
 
+namespace
+{
+
+// Build ISL-only adjacency graph (P2P links between satellites) for alternate path computation.
+// Returns adjacency map: satelliteNodeId -> set of neighbor satellite IDs via ISL.
+std::unordered_map<uint32_t, std::set<uint32_t>>
+BuildIslOnlyAdjacency(const NodeContainer& allNodes)
+{
+    std::unordered_map<uint32_t, std::set<uint32_t>> adj;
+    for (uint32_t i = 0; i < allNodes.GetN(); ++i)
+    {
+        Ptr<Node> node = allNodes.Get(i);
+        if (!node) continue;
+        const uint32_t nid = node->GetId();
+        for (uint32_t d = 0; d < node->GetNDevices(); ++d)
+        {
+            Ptr<NetDevice> dev = node->GetDevice(d);
+            if (!dev) continue;
+            Ptr<Channel> ch = dev->GetChannel();
+            if (!ch) continue;
+            // Only include PointToPoint channels (ISL links)
+            if (!DynamicCast<PointToPointChannel>(ch)) continue;
+            for (uint32_t p = 0; p < ch->GetNDevices(); ++p)
+            {
+                Ptr<NetDevice> peerDev = ch->GetDevice(p);
+                if (!peerDev || peerDev == dev) continue;
+                Ptr<Node> peerNode = peerDev->GetNode();
+                if (!peerNode) continue;
+                adj[nid].insert(peerNode->GetId());
+            }
+        }
+    }
+    return adj;
+}
+
+// Identify egress satellites that can reach a ground destination via GSL.
+// A satellite is an egress if it has a non-P2P channel (GSL) that also connects to the ground node.
+std::set<uint32_t>
+FindEgressSatellitesForGroundNode(const NodeContainer& allNodes, uint32_t groundNodeId)
+{
+    std::set<uint32_t> egress;
+    Ptr<Node> gndNode = FindNodeByIdLocal(allNodes, groundNodeId);
+    if (!gndNode) return egress;
+
+    // Collect GSL channels that the ground node is on
+    std::set<Ptr<Channel>> gndGslChannels;
+    for (uint32_t d = 0; d < gndNode->GetNDevices(); ++d)
+    {
+        Ptr<NetDevice> dev = gndNode->GetDevice(d);
+        if (!dev) continue;
+        Ptr<Channel> ch = dev->GetChannel();
+        if (!ch || DynamicCast<PointToPointChannel>(ch)) continue;
+        gndGslChannels.insert(ch);
+    }
+
+    if (gndGslChannels.empty()) return egress;
+
+    // Find satellites that share any of these GSL channels
+    for (uint32_t i = 0; i < allNodes.GetN(); ++i)
+    {
+        Ptr<Node> node = allNodes.Get(i);
+        if (!node || node->GetId() == groundNodeId) continue;
+        for (uint32_t d = 0; d < node->GetNDevices(); ++d)
+        {
+            Ptr<NetDevice> dev = node->GetDevice(d);
+            if (!dev) continue;
+            Ptr<Channel> ch = dev->GetChannel();
+            if (!ch) continue;
+            if (gndGslChannels.count(ch))
+            {
+                egress.insert(node->GetId());
+                break;
+            }
+        }
+    }
+    return egress;
+}
+
+// BFS shortest path on ISL-only graph, avoiding blocked edges.
+std::vector<uint32_t>
+FindShortestIslPath(const std::unordered_map<uint32_t, std::set<uint32_t>>& adj,
+                    uint32_t src, uint32_t dst,
+                    const std::set<std::pair<uint32_t, uint32_t>>& blockedEdges)
+{
+    std::unordered_map<uint32_t, uint32_t> prev;
+    std::set<uint32_t> visited;
+    std::queue<uint32_t> q;
+    q.push(src);
+    visited.insert(src);
+
+    while (!q.empty())
+    {
+        uint32_t cur = q.front(); q.pop();
+        if (cur == dst) break;
+        auto it = adj.find(cur);
+        if (it == adj.end()) continue;
+        for (uint32_t nb : it->second)
+        {
+            if (visited.count(nb)) continue;
+            if (blockedEdges.count({cur, nb}) || blockedEdges.count({nb, cur})) continue;
+            visited.insert(nb);
+            prev[nb] = cur;
+            q.push(nb);
+        }
+    }
+
+    if (!prev.count(dst) && src != dst) return {};
+
+    std::vector<uint32_t> path;
+    for (uint32_t cur = dst; ; cur = prev.at(cur))
+    {
+        path.push_back(cur);
+        if (cur == src) break;
+    }
+    std::reverse(path.begin(), path.end());
+    return path;
+}
+
+// Extract edge set from a path node sequence
+std::set<std::pair<uint32_t, uint32_t>>
+PathEdgesFromNodes(const std::vector<uint32_t>& nodes)
+{
+    std::set<std::pair<uint32_t, uint32_t>> edges;
+    for (size_t i = 0; i + 1 < nodes.size(); ++i)
+    {
+        edges.insert({nodes[i], nodes[i + 1]});
+    }
+    return edges;
+}
+
+// Filter edge set to keep only edges that exist in the ISL adjacency graph.
+// GSL edges (satellite-ground) are excluded because they don't appear in the ISL graph.
+std::set<std::pair<uint32_t, uint32_t>>
+FilterIslEdges(const std::set<std::pair<uint32_t, uint32_t>>& edges,
+               const std::unordered_map<uint32_t, std::set<uint32_t>>& islAdj)
+{
+    std::set<std::pair<uint32_t, uint32_t>> result;
+    for (const auto& e : edges)
+    {
+        uint32_t a = e.first, b = e.second;
+        auto it = islAdj.find(a);
+        if (it != islAdj.end() && it->second.count(b))
+        {
+            result.insert(e);
+        }
+    }
+    return result;
+}
+
+// Build deterministic restore order for gradual edge relaxation.
+// Sorts blocked edges by (max, min) descending so the restore sequence
+// is stable across simulation runs.
+std::vector<std::pair<uint32_t, uint32_t>>
+BuildDeterministicRestoreOrder(const std::set<std::pair<uint32_t, uint32_t>>& blockedEdges)
+{
+    std::vector<std::pair<uint32_t, uint32_t>> order(blockedEdges.begin(), blockedEdges.end());
+    std::sort(order.begin(), order.end(),
+              [](const std::pair<uint32_t, uint32_t>& lhs,
+                 const std::pair<uint32_t, uint32_t>& rhs) {
+                  uint32_t lmax = std::max(lhs.first, lhs.second);
+                  uint32_t lmin = std::min(lhs.first, lhs.second);
+                  uint32_t rmax = std::max(rhs.first, rhs.second);
+                  uint32_t rmin = std::min(rhs.first, rhs.second);
+                  if (lmax != rmax) return lmax > rmax;
+                  return lmin > rmin;
+              });
+    return order;
+}
+
+// Compute an MR alternate path using ISL-only graph with gradual edge relaxation.
+// Algorithm:
+//   1. Block all ISL edges from the primary path (and previously computed alternate paths).
+//   2. Try SPF (BFS) from source satellite to every egress satellite.
+//      Collect all valid ISL paths (at least 1 ISL hop).
+//   3. If any found, pick the best (most ISL hops for maximum disjointness, smallest egress
+//      sat ID as tiebreaker), append the GSL hop, and return.
+//   4. If no path found, unblock one edge at a time in deterministic restore order,
+//      re-run SPF after each unblock, until a valid path is found.
+//   5. If all relaxation attempts fail, return empty (fallback to regular RSVP).
+// Returns node sequence from src satellite to dst (ground node) via ISL + GSL.
+std::vector<uint32_t>
+ComputeMrAlternatePathIsl(const NodeContainer& allNodes,
+                          uint32_t srcNodeId,
+                          uint32_t dstNodeId,
+                          const std::vector<uint32_t>& path1Nodes,
+                          const std::set<std::pair<uint32_t, uint32_t>>& existingBlockedEdges,
+                          const std::set<uint32_t>& usedEgressSatIds,
+                          const std::string& pathLabel)
+{
+    auto islAdj = BuildIslOnlyAdjacency(allNodes);
+    auto egressSats = FindEgressSatellitesForGroundNode(allNodes, dstNodeId);
+
+    if (egressSats.empty())
+    {
+        std::cout << "[MR-ALT-ISL] " << pathLabel << " no egress satellites for dst=" << dstNodeId << "\n";
+        return {};
+    }
+
+    // Build the blocked ISL edge set: existing blocked edges (filtered to ISL) + primary path ISL edges.
+    auto blocked = FilterIslEdges(existingBlockedEdges, islAdj);
+    auto path1Edges = PathEdgesFromNodes(path1Nodes);
+    auto path1IslEdges = FilterIslEdges(path1Edges, islAdj);
+    for (auto& e : path1IslEdges) blocked.insert(e);
+
+    // Collect all valid ISL paths to egress satellites under current blocked edges.
+    auto collectCandidates = [&](const std::set<std::pair<uint32_t, uint32_t>>& blockedEdges)
+        -> std::vector<std::pair<std::vector<uint32_t>, uint32_t>> {
+        std::vector<std::pair<std::vector<uint32_t>, uint32_t>> candidates;
+        for (uint32_t es : egressSats)
+        {
+            auto islPath = FindShortestIslPath(islAdj, srcNodeId, es, blockedEdges);
+            if (islPath.size() >= 2) // at least 1 ISL hop (src -> ... -> egress)
+            {
+                candidates.push_back({islPath, es});
+            }
+        }
+        // Pick best: unused egress first, then most ISL hops, then smallest egress sat ID.
+        std::sort(candidates.begin(), candidates.end(),
+                  [&usedEgressSatIds](const auto& lhs, const auto& rhs) {
+                      bool lhsUnused = !usedEgressSatIds.count(lhs.second);
+                      bool rhsUnused = !usedEgressSatIds.count(rhs.second);
+                      if (lhsUnused != rhsUnused)
+                          return lhsUnused; // unused egress satellite preferred
+                      if (lhs.first.size() != rhs.first.size())
+                          return lhs.first.size() > rhs.first.size(); // more ISL hops preferred
+                      return lhs.second < rhs.second; // smaller egress ID as tiebreaker
+                  });
+        return candidates;
+    };
+
+    // Phase 1: try with all edges blocked.
+    auto candidates = collectCandidates(blocked);
+    if (!candidates.empty())
+    {
+        auto bestPath = candidates[0].first;
+        uint32_t bestEs = candidates[0].second;
+        bool usedEgress = usedEgressSatIds.count(bestEs) > 0;
+        uint32_t islHops = static_cast<uint32_t>(bestPath.size() - 1);
+        bestPath.push_back(dstNodeId); // append GSL hop
+        std::cout << "[MR-ALT-ISL] " << pathLabel
+                  << " found (fully disjoint): egressSat=" << bestEs
+                  << " islHops=" << islHops
+                  << " usedEgress=" << (usedEgress ? "true" : "false")
+                  << " relaxedEdges=0"
+                  << " path=";
+        for (size_t i = 0; i < bestPath.size(); ++i)
+        {
+            if (i) std::cout << "->";
+            std::cout << bestPath[i];
+        }
+        std::cout << "\n";
+        return bestPath;
+    }
+
+    // Phase 2: gradual edge relaxation.
+    auto restoreOrder = BuildDeterministicRestoreOrder(blocked);
+    for (size_t relaxIdx = 0; relaxIdx < restoreOrder.size(); ++relaxIdx)
+    {
+        blocked.erase(restoreOrder[relaxIdx]);
+        candidates = collectCandidates(blocked);
+        if (!candidates.empty())
+        {
+            auto bestPath = candidates[0].first;
+            uint32_t bestEs = candidates[0].second;
+            bool usedEgress = usedEgressSatIds.count(bestEs) > 0;
+            uint32_t islHops = static_cast<uint32_t>(bestPath.size() - 1);
+            bestPath.push_back(dstNodeId);
+            std::cout << "[MR-ALT-ISL] " << pathLabel
+                      << " found (relaxed): egressSat=" << bestEs
+                      << " islHops=" << islHops
+                      << " usedEgress=" << (usedEgress ? "true" : "false")
+                      << " relaxedEdges=" << (relaxIdx + 1)
+                      << " path=";
+            for (size_t i = 0; i < bestPath.size(); ++i)
+            {
+                if (i) std::cout << "->";
+                std::cout << bestPath[i];
+            }
+            std::cout << "\n";
+            return bestPath;
+        }
+    }
+
+    std::cout << "[MR-ALT-ISL] " << pathLabel << " no alternate ISL path found after full relaxation\n";
+    return {};
+}
+
+} // anonymous namespace
+
 void
 RefreshHighPriorityMrDataPlaneFromExplicitPaths(
     MixedBusinessApps& mixedApps,
@@ -3477,19 +3911,60 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
         flow.qosNodeIds.insert(flow.srcNodeId);
         flow.qosNodeIds.insert(flow.dstNodeId);
 
+        // Pre-compute Path 1 for edge-blocking purposes
+        std::vector<uint32_t> path1Nodes;
+        {
+            auto it = ospfBusinessPaths.find(static_cast<int>(flow.businessId));
+            if (it != ospfBusinessPaths.end())
+            {
+                path1Nodes = ConvertIntPathToUintPath(it->second);
+            }
+        }
+
+        std::set<std::pair<uint32_t, uint32_t>> blockedEdges;
+        std::set<uint32_t> usedEgressSatIds; // track egress satellites for GSL diversity
+
+        // Extract egress satellite from Path 1 (second-to-last node in path).
+        if (path1Nodes.size() >= 2)
+        {
+            uint32_t path1Egress = path1Nodes[path1Nodes.size() - 2];
+            usedEgressSatIds.insert(path1Egress);
+        }
+
         for (uint32_t pathId = 1; pathId <= std::max<uint32_t>(1u, flow.pathCount); ++pathId)
         {
             std::vector<uint32_t> pathNodes;
             if (pathId == 1)
             {
-                auto it = ospfBusinessPaths.find(static_cast<int>(flow.businessId));
-                if (it != ospfBusinessPaths.end())
+                pathNodes = path1Nodes;
+            }
+            else if (pathId <= 3 && !path1Nodes.empty())
+            {
+                // Compute alternate path on ISL-only graph, bypassing the broken
+                // OspfRsvpRouteProvider which includes shared ground network edges.
+                pathNodes = ComputeMrAlternatePathIsl(
+                    allNodes,
+                    flow.srcNodeId,
+                    flow.dstNodeId,
+                    path1Nodes,
+                    blockedEdges,
+                    usedEgressSatIds,
+                    "pathId=" + std::to_string(pathId));
+                if (!pathNodes.empty())
                 {
-                    pathNodes = ConvertIntPathToUintPath(it->second);
+                    // Block edges of this alternate path for next path
+                    auto altEdges = PathEdgesFromNodes(pathNodes);
+                    for (auto& e : altEdges) blockedEdges.insert(e);
+                    // Track egress satellite for GSL diversity (second-to-last node).
+                    if (pathNodes.size() >= 2)
+                    {
+                        usedEgressSatIds.insert(pathNodes[pathNodes.size() - 2]);
+                    }
                 }
             }
             if (pathNodes.empty() && flow.provider)
             {
+                // Fallback to original provider (unlikely to succeed for paths 2/3)
                 pathNodes = flow.provider->GetMrPathNodes(flow.srcNodeId, flow.dstNodeId, pathId);
             }
 
@@ -3527,6 +4002,7 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
                                                          pathId,
                                                          firstNextHop);
             }
+
         }
 
         std::sort(flow.installResult.installedPathIds.begin(),
@@ -4305,6 +4781,10 @@ WriteHighPriorityMrRsvpQosDiagnosis(const std::filesystem::path& outputPath,
                 out << " childSessionId=" << childIt->second
                     << " qosReservationCount=" << CountQosReservationsForSession(qosState, childIt->second);
             }
+            if (flow.receiver)
+            {
+                out << " pathRxCount=" << flow.receiver->GetPathRxCount(pathId);
+            }
             out << "\n";
         }
 
@@ -4385,6 +4865,250 @@ PrintTrafficClassSummary(const TrafficClassStats& s)
 
 
 } // namespace
+
+// GSL 可见性运行时状态：周期性检查每颗卫星是否能通过仰角/距离约束看到至少一个信关站
+struct GslVisibilityRuntime
+{
+    // 每颗卫星对应的GSL设备列表（仅包含GSLNetDevice，每颗卫星最多6个）
+    std::vector<std::vector<Ptr<NetDevice>>> perSatGslDevs;
+    std::vector<bool> perSatGslDown;  // 当前周期是否已断开
+    // GSL断开时添加的备份路由：每条 {neighborIp, islIfIndex, staticRouteIndex}
+    struct BackupRoute { Ipv4Address nextHop; uint32_t islIf; int32_t routeIdx; uint32_t metric; };
+    std::vector<std::vector<BackupRoute>> perSatBackupRoutes;
+    double checkPeriodSeconds{0.0};
+    double stopSeconds{0.0};
+    uint64_t cycleIndex{0};
+};
+
+// 检查卫星当前是否可以看到至少一个信关站
+static bool
+CanSatSeeAnyGateway(Ptr<Node> sat, const NodeContainer& gateways)
+{
+    Ptr<MobilityModel> satMob = sat->GetObject<MobilityModel>();
+    if (!satMob)
+    {
+        return true; // 无移动模型时假设永远可见
+    }
+    const Vector3D satPos = satMob->GetPosition();
+    const double satVisibleAngle = M_PI / 3.0; // 60° 天底角
+
+    for (uint32_t i = 0; i < gateways.GetN(); ++i)
+    {
+        Ptr<Node> gw = gateways.Get(i);
+        if (!gw) continue;
+        Ptr<MobilityModel> gwMob = gw->GetObject<MobilityModel>();
+        if (!gwMob) continue;
+
+        const Vector3D gwPos = gwMob->GetPosition();
+        double gwMinElevation = 10.0; // 默认最小仰角
+        Ptr<GroundStation> gs = gw->GetObject<GroundStation>();
+        if (gs)
+        {
+            gwMinElevation = gs->GetMinElevationAngle();
+        }
+        const double gwVisibleAngle = (90.0 - gwMinElevation) * M_PI / 180.0;
+
+        if (Sat_GS_Visible(satPos, gwPos, satVisibleAngle, gwVisibleAngle))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 周期性 GSL 可见性检查回调
+static void
+RunPeriodicGslVisibilityCheck(const NodeContainer& satellites,
+                              const NodeContainer& gateways,
+                              std::shared_ptr<GslVisibilityRuntime> runtime)
+{
+    if (!runtime) return;
+
+    const double nowSeconds = Simulator::Now().GetSeconds();
+    if (nowSeconds >= runtime->stopSeconds - 1e-9) return;
+
+    uint32_t disconnectedCount = 0;
+    uint32_t reconnectedCount = 0;
+
+    for (uint32_t satIdx = 0; satIdx < satellites.GetN(); ++satIdx)
+    {
+        Ptr<Node> sat = satellites.Get(satIdx);
+        if (!sat) continue;
+
+        const bool canSee = CanSatSeeAnyGateway(sat, gateways);
+        const bool currentlyDown = runtime->perSatGslDown[satIdx];
+
+        if (!canSee && !currentlyDown)
+        {
+            // 断开GSL：setDown所有GSL接口
+            Ptr<Ipv4> ipv4 = sat->GetObject<Ipv4>();
+            for (auto& dev : runtime->perSatGslDevs[satIdx])
+            {
+                if (ipv4)
+                {
+                    int32_t ifIndex = ipv4->GetInterfaceForDevice(dev);
+                    if (ifIndex >= 0)
+                    {
+                        ipv4->SetDown(static_cast<uint32_t>(ifIndex));
+                    }
+                }
+            }
+            // 为所有ISL邻居添加静态路由 10.1.0.0/16，不同metric，
+            // Ipv4StaticRouting会自动跳过DOWN接口选择可达的下一跳
+            // 兼容 MyRoutingProtocol 替换 Ipv4StaticRouting 后的访问方式
+            Ipv4StaticRoutingHelper routingHelper;
+            Ptr<Ipv4StaticRouting> sRouting = routingHelper.GetStaticRouting(ipv4);
+            if (!sRouting) {
+                Ptr<MyRoutingProtocol> mr = DynamicCast<MyRoutingProtocol>(ipv4->GetRoutingProtocol());
+                if (mr) sRouting = mr->GetStaticRoutingFallback();
+            }
+            if (sRouting) for (auto& br : runtime->perSatBackupRoutes[satIdx])
+            {
+                if (br.routeIdx < 0 && !br.nextHop.IsAny())
+                {
+                    sRouting->AddNetworkRouteTo(Ipv4Address("10.1.0.0"),
+                                                Ipv4Mask("255.255.0.0"),
+                                                br.nextHop, br.islIf, br.metric);
+                    br.routeIdx = static_cast<int32_t>(sRouting->GetNRoutes() - 1);
+                }
+            }
+            runtime->perSatGslDown[satIdx] = true;
+            ++disconnectedCount;
+        }
+        else if (canSee && currentlyDown)
+        {
+            // 清除所有备份静态路由，恢复GSL
+            Ptr<Ipv4> ipv4 = sat->GetObject<Ipv4>();
+            Ipv4StaticRoutingHelper routingHelper;
+            Ptr<Ipv4StaticRouting> sRouting2 = routingHelper.GetStaticRouting(ipv4);
+            if (!sRouting2) {
+                Ptr<MyRoutingProtocol> mr2 = DynamicCast<MyRoutingProtocol>(ipv4->GetRoutingProtocol());
+                if (mr2) sRouting2 = mr2->GetStaticRoutingFallback();
+            }
+            // 从后往前删，避免索引偏移
+            if (sRouting2) for (auto it = runtime->perSatBackupRoutes[satIdx].rbegin();
+                 it != runtime->perSatBackupRoutes[satIdx].rend(); ++it)
+            {
+                if (it->routeIdx >= 0 &&
+                    static_cast<uint32_t>(it->routeIdx) < sRouting2->GetNRoutes())
+                {
+                    sRouting2->RemoveRoute(static_cast<uint32_t>(it->routeIdx));
+                }
+                it->routeIdx = -1;
+            }
+            for (auto& dev : runtime->perSatGslDevs[satIdx])
+            {
+                if (ipv4)
+                {
+                    int32_t ifIndex = ipv4->GetInterfaceForDevice(dev);
+                    if (ifIndex >= 0)
+                    {
+                        ipv4->SetUp(static_cast<uint32_t>(ifIndex));
+                    }
+                }
+            }
+            runtime->perSatGslDown[satIdx] = false;
+            ++reconnectedCount;
+        }
+    }
+
+    if (disconnectedCount > 0 || reconnectedCount > 0)
+    {
+        std::cout << "[GSL-VISIBILITY] cycle=" << runtime->cycleIndex
+                  << " time=" << nowSeconds
+                  << " disconnected=" << disconnectedCount
+                  << " reconnected=" << reconnectedCount
+                  << std::endl;
+    }
+
+    runtime->cycleIndex++;
+    const double nextTime = nowSeconds + runtime->checkPeriodSeconds;
+    if (nextTime < runtime->stopSeconds - 1e-9)
+    {
+        Simulator::Schedule(Seconds(runtime->checkPeriodSeconds),
+                            &RunPeriodicGslVisibilityCheck,
+                            satellites, gateways, runtime);
+    }
+}
+
+// 调度入口：收集每颗卫星的GSL设备，启动周期性检查
+static void
+SchedulePeriodicGslVisibilityCheck(const NodeContainer& satellites,
+                                   const NodeContainer& gateways,
+                                   const NetDeviceContainer& gslDevices,
+                                   double checkPeriodSeconds,
+                                   double startSeconds,
+                                   double stopSeconds)
+{
+    auto runtime = std::make_shared<GslVisibilityRuntime>();
+    runtime->checkPeriodSeconds = checkPeriodSeconds;
+    runtime->stopSeconds = stopSeconds;
+    runtime->cycleIndex = 0;
+
+    runtime->perSatGslDevs.resize(satellites.GetN());
+    runtime->perSatGslDown.resize(satellites.GetN(), false);
+
+    // gslDevices 布局：sat[0]*6, sat[1]*6, ..., sat[N-1]*6, gw[0]*1, gw[1]*1, ...
+    for (uint32_t satIdx = 0; satIdx < satellites.GetN(); ++satIdx)
+    {
+        for (uint32_t j = 0; j < 6; ++j)
+        {
+            const uint32_t devIdx = satIdx * 6 + j;
+            if (devIdx < gslDevices.GetN())
+            {
+                Ptr<NetDevice> dev = gslDevices.Get(devIdx);
+                if (DynamicCast<GSLNetDevice>(dev))
+                {
+                    runtime->perSatGslDevs[satIdx].push_back(dev);
+                }
+            }
+        }
+    }
+
+    // 预计算每颗卫星的所有ISL邻居（IP+接口+metric），GSL断开时添加多条备份静态路由
+    runtime->perSatBackupRoutes.resize(satellites.GetN());
+    for (uint32_t satIdx = 0; satIdx < satellites.GetN(); ++satIdx)
+    {
+        Ptr<Node> sat = satellites.Get(satIdx);
+        Ptr<Ipv4> ipv4 = sat->GetObject<Ipv4>();
+        if (!ipv4) continue;
+
+        uint32_t metric = 1;
+        for (uint32_t devIdx = 0; devIdx < sat->GetNDevices(); ++devIdx)
+        {
+            Ptr<NetDevice> dev = sat->GetDevice(devIdx);
+            Ptr<PointToPointNetDevice> p2p = DynamicCast<PointToPointNetDevice>(dev);
+            if (!p2p) continue;
+            Ptr<Channel> ch = dev->GetChannel();
+            if (!ch) continue;
+            for (uint32_t j = 0; j < ch->GetNDevices(); ++j)
+            {
+                Ptr<NetDevice> peer = ch->GetDevice(j);
+                if (!peer || peer == dev) continue;
+                Ptr<Node> peerNode = peer->GetNode();
+                if (!peerNode) continue;
+                Ptr<Ipv4> peerIpv4 = peerNode->GetObject<Ipv4>();
+                if (!peerIpv4) continue;
+                int32_t peerIfIdx = peerIpv4->GetInterfaceForDevice(peer);
+                if (peerIfIdx < 0) continue;
+                Ipv4Address peerAddr = peerIpv4->GetAddress(peerIfIdx, 0).GetLocal();
+                if (peerAddr == Ipv4Address::GetAny()) continue;
+                int32_t localIfIdx = ipv4->GetInterfaceForDevice(dev);
+                if (localIfIdx < 0) continue;
+                runtime->perSatBackupRoutes[satIdx].push_back(
+                    {peerAddr, static_cast<uint32_t>(localIfIdx), -1, metric++});
+            }
+        }
+    }
+
+    std::cout << "[GSL-VISIBILITY] scheduling armed: period=" << checkPeriodSeconds
+              << "s start=" << startSeconds << "s stop=" << stopSeconds << "s"
+              << std::endl;
+
+    Simulator::Schedule(Seconds(startSeconds),
+                        &RunPeriodicGslVisibilityCheck,
+                        satellites, gateways, runtime);
+}
 
 // 前向声明
 void printtime();
@@ -4816,9 +5540,6 @@ ScheduleOspfNeighborSnapshotLog(const NodeContainer& satellites, double atSecond
         uint64_t totalFullNeighborCount = 0;
         uint64_t totalRouterLsaType1ResolvableLinkCount = 0;
         uint32_t sampledRouters = 0;
-        uint32_t sat0RouterLsaType1ResolvableLinkCount = 0;
-        bool sat0Captured = false;
-
         for (uint32_t i = 0; i < satellites.GetN(); ++i)
         {
             Ptr<Node> sat = satellites.Get(i);
@@ -4833,12 +5554,6 @@ ScheduleOspfNeighborSnapshotLog(const NodeContainer& satellites, double atSecond
             totalFullNeighborCount += snapshot.fullNeighborCount;
             totalRouterLsaType1ResolvableLinkCount += snapshot.routerLsaType1ResolvableLinkCount;
             ++sampledRouters;
-
-            if (sat->GetId() == 0)
-            {
-                sat0RouterLsaType1ResolvableLinkCount = snapshot.routerLsaType1ResolvableLinkCount;
-                sat0Captured = true;
-            }
         }
     });
 }
@@ -4883,10 +5598,15 @@ main(int argc, char* argv[])
     double failurePeriodSeconds = 30.0;
     double failureStartSeconds = -1.0; // <0 表示按业务开始时刻触发
     double failureStopSeconds = -1.0;  // <0 表示按业务结束时刻停止
+    // [GSL-VISIBILITY] 周期性检查卫星对信关站的可见性（仰角+距离约束）
+    bool enableScheduledGslVisibility = true;
+    double gslVisibilityPeriodSeconds = 30.0;
+    double gslVisibilityStartSeconds = -1.0; // <0 表示按业务开始时刻触发
+    double gslVisibilityStopSeconds = -1.0;  // <0 表示按业务结束时刻停止
     bool enableLinkEventDrivenFlowtableRefresh = true;
-    double ospfConvergenceProbeIntervalSeconds = 1.0;
-    uint32_t ospfConvergenceStableSamples = 3;
-    double ospfConvergenceTimeoutSeconds = 30.0;
+    double ospfConvergenceProbeIntervalSeconds = 1.0;      // OSPF收敛探针的时间间隔
+    uint32_t ospfConvergenceStableSamples = 3;  // 稳定样本数量
+    double ospfConvergenceTimeoutSeconds = 30.0;    // OSPF收敛探针超时时间
 
     cmd.AddValue("dynamicMetricSampleWindowSeconds",
                  "Window seconds for directed ISL metric sampling",
@@ -4993,6 +5713,19 @@ main(int argc, char* argv[])
     cmd.AddValue("failureStopSeconds",
                  "Periodic outage stop time in seconds; negative means business stop",
                  failureStopSeconds);
+    // [GSL-VISIBILITY] 命令行控制 GSL 可见性检查
+    cmd.AddValue("enableScheduledGslVisibility",
+                 "Enable periodic GSL visibility check based on elevation/distance",
+                 enableScheduledGslVisibility);
+    cmd.AddValue("gslVisibilityPeriodSeconds",
+                 "GSL visibility check period in seconds",
+                 gslVisibilityPeriodSeconds);
+    cmd.AddValue("gslVisibilityStartSeconds",
+                 "GSL visibility check start time; negative means business start",
+                 gslVisibilityStartSeconds);
+    cmd.AddValue("gslVisibilityStopSeconds",
+                 "GSL visibility check stop time; negative means business stop",
+                 gslVisibilityStopSeconds);
     cmd.AddValue("enableLinkEventDrivenFlowtableRefresh",
                  "Refresh business flowtables only after link-state events and post-convergence",
                  enableLinkEventDrivenFlowtableRefresh);
@@ -5151,19 +5884,16 @@ main(int argc, char* argv[])
     UserManagerHelper userMgr;
     NoccManagerHelper noccMgr;
     noccMgr.SetUnifiedUpdateDelay(Seconds(unifiedUpdateDelay));
-    userMgr.SetUserDistribution(user.totalUser, uniform);
-    userMgr.SetUserPosList(user.userPositions);
+    // 所有地面节点（用户）已移除，仅保留信关站
     userMgr.SetGate(6, gatewayPosList);
     userMgr.SetGatewayBps(DataRate(gateway.uplink), DataRate(gateway.downlink));
-    userMgr.SetUserLinkRate(DataRate("500Mbps"));
-    NodeContainer users = userMgr.GenerateUser();
+    NodeContainer users;
     NodeContainer gateways = userMgr.GenerateGateway();
     NodeContainer nocc = userMgr.GenerateNOCC(nocc_location.x, nocc_location.y, nocc_location.z);
 
     // 将所有节点添加到allNodes容器中
     NodeContainer allNodes;
     allNodes.Add(satellites_DGM);
-    allNodes.Add(users);
     allNodes.Add(gateways);
     allNodes.Add(nocc);
 
@@ -5244,7 +5974,7 @@ main(int argc, char* argv[])
     // 设置轨道参数（为了兼容旧的 InitializeFlowtable 函数）
     // 使用第一个星座的参数作为默认值
 
-    noccMgr.SetNumbers(satellites.GetN(), users.GetN());
+    noccMgr.SetNumbers(satellites.GetN(), 0);
     noccMgr.SetportMaps(&portMaps);
     noccMgr.SetNeighborPortMaps(&neighborPortMaps);
     noccMgr.m_droppacketcount.resize(10000);
@@ -5375,9 +6105,10 @@ main(int argc, char* argv[])
 
     for (uint32_t cycle = 0; cycle < highPriorityCycleCount; ++cycle)
     {
-        const uint32_t satIndex = cycle % satelliteCount;
+        const uint32_t satIndex = (cycle + 150) % satelliteCount;
         const double taskStartSeconds = businessStartOffsetSeconds +
-                                        static_cast<double>(cycle) * g_highPriorityTaskPeriodSeconds;
+                                        static_cast<double>(cycle) * g_highPriorityTaskPeriodSeconds +
+                                        30.0;
         const double taskStopSeconds = taskStartSeconds + highPrioritySendDurationSeconds;
         const int sourceSatelliteIndex = static_cast<int>(satIndex);
         const int destinationGatewayIndex =
@@ -5495,7 +6226,7 @@ main(int argc, char* argv[])
 
     std::vector<NodeContainer> allNodes_vector;
     allNodes_vector.push_back(satellites);
-    allNodes_vector.push_back(users);
+    allNodes_vector.push_back(NodeContainer());  // 空容器替代已删除的用户节点
     allNodes_vector.push_back(gateways);
     allNodes_vector.push_back(nocc);
 
@@ -5587,6 +6318,8 @@ main(int argc, char* argv[])
         const uint32_t areaId = static_cast<uint32_t>(i / static_cast<uint32_t>(orbitSat)) + 1;
         app->SetArea(areaId);
     }
+
+
     ospfHelper.ConfigureInterfaceAreasFromPartitions(satellites);
     const double ospfStopSeconds =
         keepOspfAliveDuringBusiness
@@ -5648,6 +6381,23 @@ main(int argc, char* argv[])
                                                   failurePeriodSeconds,
                                                   effectiveFailureStartSeconds,
                                                   effectiveFailureStopSeconds);
+    }
+
+    // [GSL-VISIBILITY] 按周期检查每颗卫星对信关站的可见性，不可见时断开其GSL设备
+    if (enableScheduledGslVisibility)
+    {
+        const double effectiveGslStartSeconds =
+            gslVisibilityStartSeconds < 0.0 ? businessStartOffsetSeconds : gslVisibilityStartSeconds;
+        const double effectiveGslStopSeconds =
+            gslVisibilityStopSeconds < 0.0
+                ? (businessStartOffsetSeconds + simulate_end)
+                : gslVisibilityStopSeconds;
+        SchedulePeriodicGslVisibilityCheck(satellites,
+                                           gateways,
+                                           gsl,
+                                           gslVisibilityPeriodSeconds,
+                                           effectiveGslStartSeconds,
+                                           effectiveGslStopSeconds);
     }
 
     // 高优先级应用不在OSPF预热前安装；
@@ -5812,23 +6562,8 @@ main(int argc, char* argv[])
         return 1;
     }
 
-    NetDeviceContainer switches =
-        noccMgr.InitializeSwitch(gsl, isl, gnl, satellites, users, gateways, nocc);
-    if (enableMrRsvp)
-    {
-        const uint32_t installedSwitchRsvpQdiscs =
-            InstallRsvpSessionQueueDiscs(switches,
-                                         rsvpQosState,
-                                         "single-dgm300-mr-rsvp-switches");
-        std::cout << "[MR-RSVP-QDISC-SETUP] Installed " << installedSwitchRsvpQdiscs
-                  << " RsvpSessionQueueDisc instances on switch devices after InitializeSwitch"
-                  << std::endl;
-    }
-    else
-    {
-        std::cout << "[MR-RSVP-DISABLED] Skip RsvpSessionQueueDisc setup on switch devices"
-                  << std::endl;
-    }
+    // 交换机已移除，不再初始化卫星交换设备
+    NetDeviceContainer switches;
     const auto gatewayAttachments = BuildGatewayAttachmentInfo(gateways, GatewayToSatelliteMap);
     auto fullFibResult = BuildFullSatelliteFibFromBridgeTable(
         satellites, gateways, bridgeTable, GatewayToSatelliteMap, gatewayAttachments);
@@ -5842,8 +6577,7 @@ main(int argc, char* argv[])
             fullFibResult.satelliteFlowtables,
             dirName / "high_priority_mr_rsvp_dataplane_refresh.txt");
     }
-    InstallFullSatelliteFib(switches, satellites.GetN(), fullFibResult.satelliteFlowtables);
-    noccMgr.SetRoutingProtocol(satellites, users, gateways, nocc);
+    // 交换机已移除，不再安装流表；noccMgr.SetRoutingProtocol 已跳过
     dumpNeighborDebugForNodes(baseNeighborDebugNodes, "after_warmup_before_probe");
     InstallDirectedIslTrafficMonitor(satellites,
                                      graph_init,
@@ -5906,20 +6640,7 @@ main(int argc, char* argv[])
                   << fullFibResult.gatewayProjectionSkipped << std::endl;
         OspfReadonlyBridgeHelper::WriteCandidateSummary(candidateSummary, wiringOut,businessesExt.size());
     }
-    DumpSat0FlowTableSnapshot(
-        satellites,
-        "Statistics_874/output/sat0_flowtable_" + algoForFile + "_" +
-            std::to_string(numBusinesses) + ".txt",
-        Simulator::Now().GetSeconds(),
-        firstFlowTableWrite);
-    const SatelliteFlowTableDumpStats satelliteFlowtableStats =
-        DumpSatelliteFlowTablesWithIndex(
-            satellites, dirName, ospfBusinessPaths, Simulator::Now().GetSeconds());
-    const std::vector<int> boundarySatellitesToExplain = {31, 256};
-    const auto boundaryUsage =
-        AnalyzeBoundarySatelliteUsages(ospfBusinessPaths, boundarySatellitesToExplain, satellites.GetN());
-    WriteBoundaryEmptySatelliteExplanation(
-        dirName / "boundary_empty_satellite_explanation.txt", boundaryUsage);
+    // 流表导出已移除：无交换机设备，卫星上不存在 satelliteNetDevice，无法导出流表
     if (wiringOut.is_open())
     {
         wiringOut << "satelliteFlowtableDumpDir=" << (dirName / "satellite_flowtables").string()
@@ -5929,20 +6650,13 @@ main(int argc, char* argv[])
         wiringOut << "boundaryEmptySatelliteExplanationPath="
                   << (dirName / "boundary_empty_satellite_explanation.txt").string()
                   << std::endl;
-        wiringOut << "satelliteFlowtableTotalSatellites="
-                  << satelliteFlowtableStats.totalSatellites << std::endl;
-        wiringOut << "satelliteFlowtableNonEmptySatellites="
-                  << satelliteFlowtableStats.nonEmptyFlowtableSatellites << std::endl;
-        wiringOut << "satelliteFlowtableEmptySatellites="
-                  << satelliteFlowtableStats.emptyFlowtableSatellites << std::endl;
-        wiringOut << "satelliteFlowtableSatellitesOnAnyBusinessPath="
-                  << satelliteFlowtableStats.satellitesOnAnyBusinessPath << std::endl;
-        wiringOut << "satelliteFlowtableOnPathButEmpty="
-                  << satelliteFlowtableStats.satellitesOnBusinessPathButEmpty << std::endl;
-        wiringOut << "satelliteFlowtableNoDeviceSatellites="
-                  << satelliteFlowtableStats.noFlowtableDeviceSatellites << std::endl;
-        wiringOut << "satelliteFlowtableDumpFailedSatellites="
-                  << satelliteFlowtableStats.dumpFailedSatellites
+        wiringOut << "satelliteFlowtableTotalSatellites=0 (switches removed)" << std::endl;
+        wiringOut << "satelliteFlowtableNonEmptySatellites=0" << std::endl;
+        wiringOut << "satelliteFlowtableEmptySatellites=0" << std::endl;
+        wiringOut << "satelliteFlowtableSatellitesOnAnyBusinessPath=0" << std::endl;
+        wiringOut << "satelliteFlowtableOnPathButEmpty=0" << std::endl;
+        wiringOut << "satelliteFlowtableNoDeviceSatellites=" << satellites.GetN() << std::endl;
+        wiringOut << "satelliteFlowtableDumpFailedSatellites=0"
                   << std::endl;
     }
     std::cout << "OSPF 初始收敛完成时刻: " << Simulator::Now().GetSeconds() << "s" << std::endl;
@@ -5953,22 +6667,7 @@ main(int argc, char* argv[])
               << " reachablePairs=" << fullFibResult.reachableSatellitePairs
               << " unresolvedPairs=" << fullFibResult.unresolvedSatellitePairs
               << " gatewaySkipped=" << fullFibResult.gatewayProjectionSkipped << std::endl;
-    std::cout << "卫星流表快照目录: " << (dirName / "satellite_flowtables").string()
-              << std::endl;
-    std::cout << "卫星流表索引文件: " << (dirName / "satellite_flowtable_index.txt").string()
-              << std::endl;
-    std::cout << "边界空表解释文件: "
-              << (dirName / "boundary_empty_satellite_explanation.txt").string()
-              << std::endl;
-    std::cout << "卫星流表导出统计: totalSatellites="
-              << satelliteFlowtableStats.totalSatellites
-              << " nonEmpty=" << satelliteFlowtableStats.nonEmptyFlowtableSatellites
-              << " empty=" << satelliteFlowtableStats.emptyFlowtableSatellites
-              << " onAnyBusinessPath=" << satelliteFlowtableStats.satellitesOnAnyBusinessPath
-              << " onPathButEmpty="
-              << satelliteFlowtableStats.satellitesOnBusinessPathButEmpty
-              << " noDevice=" << satelliteFlowtableStats.noFlowtableDeviceSatellites
-              << " dumpFailed=" << satelliteFlowtableStats.dumpFailedSatellites << std::endl;
+    std::cout << "卫星流表快照已移除（无交换机设备）" << std::endl;
 
     const std::filesystem::path dynamicFlowtableRefreshLogPath =
         dirName / "ospf_link_event_flowtable_refresh.txt";

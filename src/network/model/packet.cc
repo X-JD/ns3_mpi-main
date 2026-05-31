@@ -153,11 +153,11 @@ Packet::Packet()
 }
 
 Packet::Packet(const Packet& o)
-    : m_buffer(o.m_buffer),
+    : FlowID(o.FlowID),
+      m_buffer(o.m_buffer),
       m_byteTagList(o.m_byteTagList),
       m_packetTagList(o.m_packetTagList),
-      m_metadata(o.m_metadata),
-      FlowID(o.FlowID)
+      m_metadata(o.m_metadata)
 {
     o.m_nixVector ? m_nixVector = o.m_nixVector->Copy() : m_nixVector = nullptr;
 }

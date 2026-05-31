@@ -164,10 +164,10 @@ AssignDgmMpiSystemIdsLocal(NodeContainer& satellites,
     }
 }
 
-static constexpr uint32_t kTaskSliceSizeBytes = 1000; // 任务分片大小，单位字节；
-static constexpr uint32_t kNormalTaskPacketCount = 125000;// 常态化任务每条MR-RSVP路径的分片数量；
-static constexpr double kNormalTaskPeriodSeconds = 600.0;// 常态化任务周期，单位秒；
-static constexpr uint32_t kHighPriorityTaskPacketCount = 1250;// 高优先级任务每条MR-RSVP路径的分片数量；
+static constexpr uint32_t kTaskSliceSizeBytes = 64000; // 任务分片大小，单位字节；
+static constexpr uint32_t kNormalTaskPacketCount = 100;// 常态化任务的分片数量；
+static constexpr double kNormalTaskPeriodSeconds = 100;// 常态化任务周期，单位秒；
+static constexpr uint32_t kHighPriorityTaskPacketCount = 20;// 高优先级任务每条MR-RSVP路径的分片数量；
 static constexpr double kHighPriorityTaskPeriodSeconds = 3600.0;// 高优先级任务周期，单位秒；
 static constexpr double kHighPriorityTaskDeadlineSeconds = 10.0; // 高优先级任务截止时间，单位秒；
 
@@ -2245,6 +2245,8 @@ struct HighPriorityRsvpFlowContext
     Ptr<RsvpApp> receiverRsvp;
     Ptr<RsvpTaggedUdpClient> client;
     Ptr<RsvpMrUdpReceiver> receiver;
+    Ptr<MyUdpClient> normalClient;
+    Ptr<MyUdpServer> normalServer;
     std::set<uint32_t> qosNodeIds;
     MrPathInstallResult installResult;
     std::map<uint32_t, std::vector<uint32_t>> pathNodesById;
@@ -2762,7 +2764,7 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
         if (!srcNode || !dstNode)
         {
             flow.installResult.success = false;
-            flow.installResult.reason = "源节点或目的节点不存在，无法安装Tagged UDP数据应用";
+            flow.installResult.reason = "源节点或目的节点不存在，无法安装MyUdpClient/MyUdpServer数据应用";
             ++failedCount;
             continue;
         }
@@ -2776,52 +2778,49 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
         flow.pathNodesById.clear();
         flow.qosNodeIds.clear();
 
-        const double flowControlStartSeconds = std::max(startSeconds, flow.startSeconds);
         const double flowDataStartSeconds = flow.startSeconds;
         const double flowDataStopSeconds = flow.stopSeconds;
 
         if (IsLocalNodeForMpi(dstNode))
         {
-            flow.receiver = CreateObject<RsvpMrUdpReceiver>();
-            flow.receiver->SetAttribute("ListenPort", UintegerValue(flow.dataPort));
-            flow.receiver->SetAttribute("WindowSize", UintegerValue(10000));
-            dstNode->AddApplication(flow.receiver);
-            flow.receiver->SetStartTime(Seconds(flowControlStartSeconds));
-            flow.receiver->SetStopTime(Seconds(flowDataStopSeconds + highPriorityReceiverDrainSeconds));
-            mixedApps.rsvpReceiverApps.Add(flow.receiver);
+            NodeContainer serverNode;
+            serverNode.Add(dstNode);
+            MyUdpServerHelper serverHelper(flow.dataPort);
+            ApplicationContainer serverApp = serverHelper.Install(serverNode);
+            serverApp.Start(Seconds(flowDataStartSeconds));
+            serverApp.Stop(Seconds(flowDataStopSeconds + highPriorityReceiverDrainSeconds));
+            mixedApps.normalServerApps.Add(serverApp);
+            flow.normalServer = DynamicCast<MyUdpServer>(serverApp.Get(0));
         }
 
         if (IsLocalNodeForMpi(srcNode))
         {
-            flow.client = CreateObject<RsvpTaggedUdpClient>();
-            flow.client->SetAttribute("RemoteAddress",
-                                      AddressValue(InetSocketAddress(flow.dstAddress, flow.dataPort)));
-        flow.client->SetAttribute("RemotePort", UintegerValue(flow.dataPort));
-        flow.client->SetAttribute("PacketSize", UintegerValue(flow.packetSizeBytes));
-        flow.client->SetAttribute("DataRate",
-                                  DataRateValue(DataRate(std::to_string(flow.reservedBandwidthKbps) + "Kbps")));
-        flow.client->SetAttribute("SessionId", UintegerValue(flow.sessionId));
-        flow.client->SetAttribute("IsReserved", BooleanValue(false));
-        flow.client->SetAttribute("EnableMrRsvp", BooleanValue(false));
-        flow.client->SetAttribute("MrGroupId", UintegerValue(flow.mrGroupId));
-        flow.client->SetAttribute("MrReplicaCount", UintegerValue(1));
-            srcNode->AddApplication(flow.client);
-            flow.client->SetStartTime(Seconds(flowDataStartSeconds));
-            flow.client->SetStopTime(Seconds(flowDataStopSeconds));
-            mixedApps.rsvpClientApps.Add(flow.client);
+            MyUdpClientHelper clientHelper(Address(InetSocketAddress(flow.dstAddress, flow.dataPort)),
+                                           flow.dataPort);
+            clientHelper.SetFlowId(flow.flowId);
+            clientHelper.SetAttribute("PacketSize", UintegerValue(flow.packetSizeBytes));
+            clientHelper.SetAttribute("MaxPackets", UintegerValue(flow.maxPackets));
+            clientHelper.SetAttribute("Interval",
+                                      TimeValue(Seconds(std::max(1e-9, flow.deadlineSeconds /
+                                                                           static_cast<double>(flow.maxPackets)))));
+            ApplicationContainer clientApp = clientHelper.Install(srcNode);
+            clientApp.Start(Seconds(flowDataStartSeconds));
+            clientApp.Stop(Seconds(flowDataStopSeconds));
+            mixedApps.normalClientApps.Add(clientApp);
+            flow.normalClient = DynamicCast<MyUdpClient>(clientApp.Get(0));
         }
 
         flow.installResult.success = true;
-        flow.installResult.reason = "MR-RSVP关闭：仅安装RsvpTaggedUdpClient/RsvpMrUdpReceiver数据应用，数据按OSPF路由转发";
+        flow.installResult.reason = "MR-RSVP关闭：安装MyUdpClient/MyUdpServer数据应用，数据按OSPF路由转发";
         ++successCount;
     }
 
     std::ofstream out(summaryPath, std::ios::out | std::ios::trunc);
     if (out.is_open())
     {
-        out << "[高优先级Tagged UDP-only安装汇总]\n";
+        out << "[高优先级MyUdpClient/MyUdpServer安装汇总]\n";
         out << "enableMrRsvp=false\n";
-        out << "说明：关闭MR-RSVP协议时，不安装RsvpApp、MR路径、QoS预留和RsvpSessionQueueDisc；高优先级业务仅保留RsvpTaggedUdpClient/RsvpMrUdpReceiver收发包。\n";
+        out << "说明：关闭MR-RSVP协议时，不安装RsvpApp、MR路径、QoS预留和RsvpSessionQueueDisc；高优先级业务改用MyUdpClient/MyUdpServer，与常态化业务使用相同的应用实现。\n";
         out << "安装成功数量 successCount=" << successCount << "\n";
         out << "安装失败数量 failedCount=" << failedCount << "\n";
         out << "高优先级业务总数 highPriorityFlowCount=" << mixedApps.highPriorityFlows.size() << "\n";
@@ -2831,14 +2830,17 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
             out << "业务ID businessId=" << flow.businessId
                 << " 源节点ID srcNodeId=" << flow.srcNodeId
                 << " 目的节点ID dstNodeId=" << flow.dstNodeId
-                << " SessionId=" << flow.sessionId
                 << " 数据端口 dataPort=" << flow.dataPort
+                << " 包大小 packetSizeBytes=" << flow.packetSizeBytes
+                << " 包数量 maxPackets=" << flow.maxPackets
+                << " 发送间隔 intervalSeconds=" << (flow.deadlineSeconds / static_cast<double>(flow.maxPackets))
+                << " 截止时间 deadlineSeconds=" << flow.deadlineSeconds
                 << " 安装是否成功 installSuccess=" << (flow.installResult.success ? "true" : "false")
                 << " 原因 reason=" << flow.installResult.reason << "\n";
         }
     }
 
-    std::cout << "MR-RSVP已关闭：高优先级业务仅安装RsvpTaggedUdpClient/RsvpMrUdpReceiver。"
+    std::cout << "MR-RSVP已关闭：高优先级业务安装MyUdpClient/MyUdpServer。"
               << "安装成功数量 successCount=" << successCount
               << "，安装失败数量 failedCount=" << failedCount << std::endl;
 }
@@ -2967,6 +2969,10 @@ CollectHighPriorityFlowE2eStats(const std::vector<HighPriorityRsvpFlowContext>& 
             stats.replicaTxPackets = flow.client->GetReplicaTxPackets();
             stats.txPackets = stats.originalTxPackets;
         }
+        else if (flow.normalClient)
+        {
+            stats.txPackets = flow.normalClient->GetSent();
+        }
         if (flow.receiver)
         {
             stats.uniqueRxPackets = flow.receiver->GetUniqueRx();
@@ -2983,6 +2989,38 @@ CollectHighPriorityFlowE2eStats(const std::vector<HighPriorityRsvpFlowContext>& 
             stats.jitterSumMs = flow.receiver->GetJitterSumMs();
             stats.jitterMs = flow.receiver->GetJitterMs();
             stats.delaySamplesMs = flow.receiver->GetDelaySamplesMs();
+        }
+        else if (flow.normalServer)
+        {
+            stats.rxPackets = flow.normalServer->GetReceivedByFlowId(flow.flowId);
+            stats.rxBytes = flow.normalServer->GetReceivedBytesByFlowId(flow.flowId);
+            stats.delaySampleCount = flow.normalServer->GetDelaySampleCountByFlowId(flow.flowId);
+            stats.delaySumMs = stats.delaySampleCount == 0
+                                   ? 0.0
+                                   : flow.normalServer->GetAverageDelayMsByFlowId(flow.flowId) *
+                                         static_cast<double>(stats.delaySampleCount);
+            stats.minDelayMs = flow.normalServer->GetMinDelayMsByFlowId(flow.flowId);
+            stats.maxDelayMs = flow.normalServer->GetMaxDelayMsByFlowId(flow.flowId);
+            stats.p95DelayMs = flow.normalServer->GetP95DelayMsByFlowId(flow.flowId);
+            stats.jitterSampleCount = flow.normalServer->GetJitterSampleCountByFlowId(flow.flowId);
+            stats.jitterSumMs = flow.normalServer->GetJitterSumMsByFlowId(flow.flowId);
+            stats.jitterMs = flow.normalServer->GetJitterMsByFlowId(flow.flowId);
+            stats.delaySamplesMs = flow.normalServer->GetDelaySamplesMsByFlowId(flow.flowId);
+
+            if (stats.rxPackets == 0 && flow.normalServer->GetReceived() > 0)
+            {
+                stats.rxPackets = flow.normalServer->GetReceived();
+                stats.rxBytes = flow.normalServer->GetReceivedBytes();
+                stats.delaySampleCount = flow.normalServer->GetDelaySampleCount();
+                stats.delaySumMs = flow.normalServer->GetDelaySumMs();
+                stats.minDelayMs = flow.normalServer->GetMinDelayMs();
+                stats.maxDelayMs = flow.normalServer->GetMaxDelayMs();
+                stats.p95DelayMs = flow.normalServer->GetP95DelayMs();
+                stats.jitterSampleCount = flow.normalServer->GetJitterSampleCount();
+                stats.jitterSumMs = flow.normalServer->GetJitterSumMs();
+                stats.jitterMs = flow.normalServer->GetJitterMs();
+                stats.delaySamplesMs = flow.normalServer->GetDelaySamplesMs();
+            }
         }
 
         FinalizeBusinessFlowE2eStats(stats, flow.startSeconds, flow.stopSeconds);
@@ -3291,7 +3329,7 @@ WriteTwoClassTrafficStats(const std::filesystem::path& outputPath, const TwoClas
     };
 
     out << "说明：端到端时延统计口径为应用发包时间戳到接收应用收包时刻。\n";
-    out << "说明：常态化任务来自MyUdpClient/MyUdpServer；高优先级任务来自RsvpTaggedUdpClient/RsvpMrUdpReceiver。\n";
+    out << "说明：常态化任务来自MyUdpClient/MyUdpServer；高优先级任务启用MR-RSVP时来自RsvpTaggedUdpClient/RsvpMrUdpReceiver，关闭MR-RSVP时来自MyUdpClient/MyUdpServer。\n";
     out << "说明：高优先级任务开启MR-RSVP时按去重后的首个到达副本计算接收包、时延和吞吐量；10秒期限合格口径见 high_priority_mr_rsvp_qos_diagnosis.txt。\n";
     out << "----\n";
     writeClass(stats.highPriorityRsvp);
@@ -4930,7 +4968,7 @@ main(int argc, char* argv[])
     MpiReduceBusinessFlowStatsLocal(twoClassStats.highPriorityFlows);
     twoClassStats.normalUdp = BuildTrafficClassStatsFromFlows("普通业务汇总", twoClassStats.normalUdpFlows);
     twoClassStats.highPriorityRsvp = BuildTrafficClassStatsFromFlows(
-        enableMrRsvp ? "高优先级业务汇总(MR-RSVP)" : "高优先级业务汇总(OSPF-only Tagged UDP)",
+        enableMrRsvp ? "高优先级业务汇总(MR-RSVP)" : "高优先级业务汇总(MyUdpClient/MyUdpServer)",
         twoClassStats.highPriorityFlows);
     twoClassStats.overall = BuildOverallStats(twoClassStats.normalUdp, twoClassStats.highPriorityRsvp);
     const std::filesystem::path e2eFlowCsvPath =

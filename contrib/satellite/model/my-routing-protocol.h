@@ -5,6 +5,7 @@
 
 #include "ns3/ipv4-header.h"
 #include "ns3/ipv4-routing-protocol.h"
+#include "ns3/ipv4-static-routing.h"
 #include "ns3/ipv4.h"
 #include "ns3/ipv4-address.h"
 #include "ns3/ptr.h"
@@ -64,9 +65,14 @@ class MyRoutingProtocol : public Ipv4RoutingProtocol
     void SetIpv4(Ptr<Ipv4> ipv4) override;
     void PrintRoutingTable(Ptr<OutputStreamWrapper> stream,
                            Time::Unit unit = Time::S) const override {};
-    
+
+    // Set/get the Ipv4StaticRouting fallback (with OSPF routes) for non-flowId traffic.
+    void SetStaticRoutingFallback(Ptr<Ipv4StaticRouting> staticRouting);
+    Ptr<Ipv4StaticRouting> GetStaticRoutingFallback() const;
+
     private:
     Ptr<Ipv4> m_ipv4;
+    Ptr<Ipv4StaticRouting> m_staticRoutingFallback;
     static bool IsOspfControlPacket(const Ipv4Header& header);
     static std::atomic<uint64_t> s_ospfRouteOutputCalled;
     static std::atomic<uint64_t> s_ospfRouteOutputSuccess;

@@ -548,29 +548,6 @@ RsvpSessionQueueDisc::DoEnqueue(Ptr<QueueDiscItem> item)
 
     Ptr<Packet> packet = item->GetPacket();
 
-    SocketIpTosTag tosTag;
-    uint8_t dscp = 0;
-    uint32_t dscpChildSessionId = 0;
-    uint32_t dscpPathId = 0;
-    bool hasDscp = false;
-
-    if (packet->PeekPacketTag(tosTag))
-    {
-        uint8_t tos = tosTag.GetTos();
-        dscp = tos >> 2;
-        if (dscp > 0)
-        {
-            hasDscp = true;
-            uint32_t baseSessionId = (dscp >> 2) & 0x0F;
-            dscpPathId = dscp & 0x03;
-            dscpChildSessionId = baseSessionId * 100 + dscpPathId;
-        }
-    }
-
-    RsvpFlowTag flowTag;
-    bool hasFlowTag = packet->PeekPacketTag(flowTag);
-
-
     const PacketClassification cls = ClassifyPacket(packet);
 
     // Only RSVP control packets bypass data queues. Untagged ordinary UDP

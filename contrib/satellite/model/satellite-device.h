@@ -108,6 +108,7 @@ class satelliteNetDevice : public NetDevice
     void SetIp2MacMappings(std::vector<std::pair<Ipv4Address, Mac48Address>> ip2mac);
     void RunThroughFlowTable(Ptr<Packet> packet);
     Ptr<Ipv4Route> SearchRoute(Ptr<Packet> packet);
+    int32_t LookupPortIndexForNetDevice(Ptr<NetDevice> dev) const;
 
     NodeContainer All_Nodes;
     void handledata(std::string data);

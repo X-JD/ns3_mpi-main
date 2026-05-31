@@ -8,6 +8,9 @@
 #include "ns3/data-rate.h"
 #include "ns3/event-id.h"
 #include "rsvp-qos-forwarder.h"
+#include "ns3/ipv4-route.h"
+
+#include <unordered_map>
 
 namespace ns3
 {
@@ -68,8 +71,14 @@ class RsvpTaggedUdpClient : public Application
     Address BuildRemote() const;
     Ptr<Socket> GetOrCreateSocketForPath(uint32_t pathId, const Ipv4Address& nextHop);
 
+    /**
+     * \brief Build (or look up) an explicit Ipv4Route for the given MR path.
+     */
+    bool BuildRouteForPath(uint32_t pathId, Ptr<Ipv4Route>& route);
+
     Ptr<Socket> m_socket;
     std::map<uint32_t, Ptr<Socket>> m_pathSockets; // Per-path sockets for MR
+    std::map<uint32_t, Ptr<Ipv4Route>> m_pathRoutes; // Per-path explicit routes for MR
     Address m_remoteAddress;
     uint16_t m_remotePort;
     uint32_t m_packetSize;

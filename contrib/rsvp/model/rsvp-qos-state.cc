@@ -266,7 +266,26 @@ RsvpQosState::GetReservation(uint32_t interfaceIndex,
 std::vector<uint32_t>
 RsvpQosState::GetReservedSessions(uint32_t interfaceIndex) const
 {
-    return GetReservedSessions(LEGACY_NODE_SCOPE, interfaceIndex);
+    // Aggregate across all node IDs to capture both legacy and node-aware reservations
+    std::set<uint32_t> sessionSet;
+    for (const auto& niEntry : m_interfaceSessions)
+    {
+        if (niEntry.first.second != interfaceIndex)
+        {
+            continue;
+        }
+        const uint32_t nodeId = niEntry.first.first;
+        for (uint32_t sessionId : niEntry.second)
+        {
+            const ReservationKey key = std::make_tuple(nodeId, interfaceIndex, sessionId);
+            auto it = m_reservations.find(key);
+            if (it != m_reservations.end() && it->second.active)
+            {
+                sessionSet.insert(sessionId);
+            }
+        }
+    }
+    return std::vector<uint32_t>(sessionSet.begin(), sessionSet.end());
 }
 
 bool

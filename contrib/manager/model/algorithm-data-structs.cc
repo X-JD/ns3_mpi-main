@@ -32,7 +32,7 @@ std::vector<BusinessSimple> ConvertBusinessExtToSimple(const std::vector<Busines
         simpleList.push_back(BusinessSimple{
             ext.FlowID,
             ext.SourceUserID,
-            ext.DestinationUserID
+            static_cast<uint32_t>(ext.DestinationUserID)
         });
     }
     return simpleList;

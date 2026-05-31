@@ -188,11 +188,23 @@ MyRoutingProtocol::RouteOutput(Ptr<Packet> p, const Ipv4Header& header, Ptr<NetD
         if (satDev != nullptr)
         {
             Ptr<Packet> pakt = packet->Copy();
+            // Packet::Copy() does not preserve the FlowID custom member,
+            // so we must explicitly copy it for SearchRoute to use.
+            pakt->FlowID = packet->FlowID;
             Ptr<Ipv4Route> rt = satDev->SearchRoute(pakt);
             rtentry = rt;
-            // groundDev->RunThroughFlowTable(pakt);
         }
     }
+
+    // If satelliteNetDevice/groundNetDevice produced no route, try the detached
+    // Ipv4StaticRouting as fallback. Although detached, OSPF continues adding
+    // routes to this object after convergence, so it works at runtime.
+    if (!rtentry && m_staticRoutingFallback)
+    {
+        Socket::SocketErrno fallbackErr;
+        rtentry = m_staticRoutingFallback->RouteOutput(p, header, oif, fallbackErr);
+    }
+
     return rtentry;
 }
 
@@ -258,18 +270,40 @@ MyRoutingProtocol::RouteInput(Ptr<const Packet> p,
         return true;
     }
 
-    if (isOspfControlPacket || destination.IsMulticast())
+    // Non-local unicast packet: try to forward via ucb.
+    // The satelliteNetDevice::ReceiveFromDevice normally intercepts packets at
+    // intermediate nodes before they reach this method.  This path is a fallback
+    // for cases where the switch handler is bypassed (e.g. control packets that
+    // are not registered with the switch).
+    if (!ucb.IsNull())
     {
-        if (isOspfControlPacket)
+        // Look up a forwarding route using RouteOutput
+        Socket::SocketErrno sockerr;
+        Ptr<Ipv4Route> rt = RouteOutput(p->Copy(), ipHeader, nullptr, sockerr);
+        if (rt)
         {
-            s_ospfRouteInputDropped.fetch_add(1);
+            NS_LOG_LOGIC("Forwarding via ucb to " << destination);
+            ucb(rt, p, ipHeader);
+            return true;
         }
-        NS_LOG_WARN("MyRoutingProtocol intercepted packet without local delivery: src="
-                    << ipHeader.GetSource() << " dst=" << destination
-                    << " proto=" << uint32_t(ipHeader.GetProtocol())
-                    << " iif=" << iif);
+        // Try fallback static routing
+        if (m_staticRoutingFallback)
+        {
+            Ptr<Ipv4Route> fallbackRt = m_staticRoutingFallback->RouteOutput(
+                p->Copy(), ipHeader, nullptr, sockerr);
+            if (fallbackRt)
+            {
+                NS_LOG_LOGIC("Forwarding via fallback static route to " << destination);
+                ucb(fallbackRt, p, ipHeader);
+                return true;
+            }
+        }
     }
-    return true;//如果目标地址不在本地网络中，则返回true，表示需要继续路由。
+    NS_LOG_WARN("MyRoutingProtocol::RouteInput cannot forward: src="
+                << ipHeader.GetSource() << " dst=" << destination
+                << " proto=" << uint32_t(ipHeader.GetProtocol())
+                << " iif=" << iif);
+    return false;
 }
 
 void
@@ -278,6 +312,18 @@ MyRoutingProtocol::SetIpv4(Ptr<Ipv4> ipv4)
     NS_LOG_FUNCTION(this << ipv4);
     NS_ASSERT(!m_ipv4 && ipv4);
     m_ipv4 = ipv4;
+}
+
+void
+MyRoutingProtocol::SetStaticRoutingFallback(Ptr<Ipv4StaticRouting> staticRouting)
+{
+    m_staticRoutingFallback = staticRouting;
+}
+
+Ptr<Ipv4StaticRouting>
+MyRoutingProtocol::GetStaticRoutingFallback() const
+{
+    return m_staticRoutingFallback;
 }
 
 }

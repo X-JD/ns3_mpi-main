@@ -44,8 +44,8 @@
     "userFile": "users.txt"
   },
   "gateway": {
-    "uplink": 100000000,
-    "downlink": 100000000,
+    "uplink": 10000000,
+    "downlink": 10000000,
     "minElevation": 10.0,
     "maxElevation": 90.0,
     "positions": [

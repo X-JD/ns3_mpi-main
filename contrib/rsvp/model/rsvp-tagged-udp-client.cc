@@ -25,6 +25,9 @@
 #include "ns3/socket.h"
 #include "ns3/uinteger.h"
 #include "ns3/udp-socket-factory.h"
+#include "ns3/ipv4-route.h"
+#include "ns3/udp-header.h"
+#include "ns3/udp-l4-protocol.h"
 
 #include <algorithm>
 #include <map>
@@ -360,6 +363,29 @@ RsvpTaggedUdpClient::SendPacket()
             pathIds.push_back(1u);
             replicaCount = 1u;
         }
+
+        // When SIGNAL_PER_PATH has not yet established paths 2/3 via RESV
+        // (known app-level limitation), fall back to the sender's cached
+        // MR next-hop table so that all three replicas are still sent.
+        if (m_rsvpApp && pathIds.size() < 3u)
+        {
+            for (uint32_t pid = 1u; pid <= 3u; ++pid)
+            {
+                if (std::find(pathIds.begin(), pathIds.end(), pid) != pathIds.end())
+                {
+                    continue;
+                }
+                Ipv4Address hop;
+                if (m_rsvpApp->LookupMrDownstreamNextHop(m_mrGroupId, pid, hop) &&
+                    hop != Ipv4Address::GetAny())
+                {
+                    pathIds.push_back(pid);
+                }
+            }
+            std::sort(pathIds.begin(), pathIds.end());
+            replicaCount = static_cast<uint32_t>(pathIds.size());
+        }
+
         if (pathIds.size() < replicaCount)
         {
             uint32_t nextPathId = pathIds.empty() ? 1u : (pathIds.back() + 1u);
@@ -446,11 +472,13 @@ RsvpTaggedUdpClient::SendPacket()
         int sendResult = -1;
         uint32_t outInterface = 0;
 
+        // All MR paths use the same standard UDP socket path.
+        // The flowId-specific flowtable entries in the satelliteNetDevice
+        // on the source node steer each replica to the correct first hop.
         if (m_enableMrRsvp && m_rsvpApp &&
             m_rsvpApp->LookupMrDownstreamNextHop(m_mrGroupId, pathId, nextHop) &&
             nextHop != Ipv4Address::GetAny())
         {
-            // Use per-path socket with explicit next-hop
             socketToUse = GetOrCreateSocketForPath(pathId, nextHop);
             if (socketToUse)
             {
@@ -612,6 +640,52 @@ RsvpTaggedUdpClient::GetOrCreateSocketForPath(uint32_t pathId, const Ipv4Address
                 << " ifIndex=" << outIfIndex);
 
     return socket;
+}
+
+bool
+RsvpTaggedUdpClient::BuildRouteForPath(uint32_t pathId, Ptr<Ipv4Route>& route)
+{
+    // Check cache first
+    auto it = m_pathRoutes.find(pathId);
+    if (it != m_pathRoutes.end() && it->second)
+    {
+        route = it->second;
+        return true;
+    }
+
+    Ipv4Address nextHop = Ipv4Address::GetAny();
+    if (!m_rsvpApp ||
+        !m_rsvpApp->LookupMrDownstreamNextHop(m_mrGroupId, pathId, nextHop) ||
+        nextHop == Ipv4Address::GetAny())
+    {
+        return false;
+    }
+
+    Ptr<NetDevice> outDevice;
+    Ipv4Address localAddr;
+    uint32_t outIfIndex = 0;
+    if (!FindExactOutgoingDeviceForNextHop(GetNode(), nextHop, outDevice,
+                                            localAddr, outIfIndex))
+    {
+        NS_LOG_WARN("BuildRouteForPath: cannot resolve device for pathId="
+                    << pathId << " nextHop=" << nextHop);
+        return false;
+    }
+
+    route = Create<Ipv4Route>();
+    route->SetDestination(
+        InetSocketAddress::ConvertFrom(m_remoteAddress).GetIpv4());
+    route->SetGateway(nextHop);
+    route->SetSource(localAddr);
+    route->SetOutputDevice(outDevice);
+
+    m_pathRoutes[pathId] = route;
+
+    NS_LOG_INFO("Built explicit Ipv4Route for pathId=" << pathId
+                << " dst=" << route->GetDestination()
+                << " gw=" << nextHop
+                << " ifIndex=" << outIfIndex);
+    return true;
 }
 
 } // namespace ns3

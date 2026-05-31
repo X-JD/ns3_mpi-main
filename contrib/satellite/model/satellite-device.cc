@@ -860,6 +860,18 @@ satelliteNetDevice::SearchRoute(Ptr<Packet> packet)
     }
 }
 
+int32_t
+satelliteNetDevice::LookupPortIndexForNetDevice(Ptr<NetDevice> dev) const
+{
+    if (!dev) return -1;
+    auto it = m_portIndexCache.find(PeekPointer(dev));
+    if (it != m_portIndexCache.end())
+    {
+        return static_cast<int32_t>(it->second);
+    }
+    return -1;
+}
+
 void
 satelliteNetDevice::AddFlowEntry(FlowEntry entry)
 {
