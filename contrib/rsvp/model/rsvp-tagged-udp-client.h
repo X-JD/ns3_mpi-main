@@ -74,6 +74,7 @@ class RsvpTaggedUdpClient : public Application
     uint16_t m_remotePort;
     uint32_t m_packetSize;
     DataRate m_dataRate;
+    uint32_t m_maxPackets;
     bool m_enableSendJitter;
     double m_sendJitterFraction;
     Ptr<UniformRandomVariable> m_sendJitterRv;
