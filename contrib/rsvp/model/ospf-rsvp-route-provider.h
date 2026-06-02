@@ -5,6 +5,7 @@
 #include "rsvp-route-provider.h"
 
 #include "ns3/ipv4-address.h"
+#include "ns3/ospf-app.h"
 #include "ns3/ptr.h"
 
 #include <map>
@@ -16,7 +17,16 @@ namespace ns3
 {
 
 class Node;
-class OspfApp;
+
+enum class OspfRsvpPathSource
+{
+    OSPF_PRIMARY_ROUTE,
+    OSPF_ALTERNATE_ROUTE,
+    TOPOLOGY_FALLBACK,
+    UNKNOWN
+};
+
+std::string ToString(OspfRsvpPathSource source);
 
 /**
  * \ingroup applications
@@ -31,6 +41,13 @@ class OspfApp;
 class OspfRsvpRouteProvider : public RsvpRouteProvider
 {
   public:
+    struct OspfAlternateGraphEdge
+    {
+        uint32_t fromNodeId = 0;
+        uint32_t toNodeId = 0;
+        uint32_t metric = 0;
+    };
+
     struct MrPathEntry
     {
         uint32_t srcNodeId = 0;
@@ -72,6 +89,27 @@ class OspfRsvpRouteProvider : public RsvpRouteProvider
                                                    uint32_t maxPaths) const override;
 
     /**
+     * \brief Set the aggregated OSPF control-plane graph used for MR alternate paths.
+     *
+     * The caller must build these edges from OspfApp::ExportOspfControlPlaneGraph()
+     * across the OSPF-speaking satellite nodes.  The provider treats this as a
+     * strict OSPF-derived graph and uses it before falling back to simulation
+     * topology connectivity.
+     */
+    void SetAggregatedOspfControlPlaneGraph(const std::vector<OspfAlternateGraphEdge>& edges);
+
+    /**
+     * \brief Provide the OSPF candidate primary path used by the scenario.
+     *
+     * If present and resolvable, BuildPrimaryMrPath() installs this path as
+     * pathId=1.  Without a hint the provider keeps its original hop-by-hop OSPF
+     * route tracing behavior.
+     */
+    void SetPrimaryMrPathHint(uint32_t srcNodeId,
+                              uint32_t dstNodeId,
+                              const std::vector<uint32_t>& pathNodes);
+
+    /**
      * \brief Export OSPF primary path (fixed pathId=1) into MR path table.
      *
      * The method traces hop-by-hop from srcNodeId to dstNodeId using existing
@@ -84,8 +122,9 @@ class OspfRsvpRouteProvider : public RsvpRouteProvider
      * \brief Build MR path entries up to maxPaths (1..3).
      *
      * pathId=1 uses current OSPF route lookup trace.
-     * pathId=2/pathId=3 are computed on a local logical topology graph and do
-     * not modify real topology, OSPF LSDB, or normal OSPF routing table.
+     * pathId=2/pathId=3 first use the caller-supplied aggregated OSPF
+     * control-plane graph.  The local logical topology graph is only a
+     * fallback and is reported as TOPOLOGY_FALLBACK.
      */
     bool BuildMrPaths(uint32_t srcNodeId, uint32_t dstNodeId, uint32_t maxPaths);
 
@@ -93,7 +132,7 @@ class OspfRsvpRouteProvider : public RsvpRouteProvider
      * \brief Build one MR pathId.
      *
      * - pathId=1: same behavior as BuildPrimaryMrPath().
-     * - pathId=2/3: edge-blocking SPF on local logical topology.
+     * - pathId=2/3: edge-blocking SPF on aggregated OSPF graph, then topology fallback.
      *   Shared nodes are allowed; link overlap is minimized first.
      */
     bool BuildMrPath(uint32_t srcNodeId, uint32_t dstNodeId, uint32_t pathId);
@@ -112,6 +151,21 @@ class OspfRsvpRouteProvider : public RsvpRouteProvider
     std::vector<uint32_t> GetMrPathNodes(uint32_t srcNodeId,
                                          uint32_t dstNodeId,
                                          uint32_t pathId) const;
+
+    OspfRsvpPathSource GetMrPathSource(uint32_t srcNodeId,
+                                       uint32_t dstNodeId,
+                                       uint32_t pathId) const;
+
+    std::string GetMrPathBuildReason(uint32_t srcNodeId,
+                                     uint32_t dstNodeId,
+                                     uint32_t pathId) const;
+
+    std::vector<OspfApp::OspfControlPlaneEdge> ExportProviderOspfGraphForDebug() const;
+
+    std::string BuildOspfControlPlaneGraphDebugReport(
+        uint32_t srcNodeId,
+        uint32_t dstNodeId,
+        const std::vector<uint32_t>& primaryPath) const;
 
     /**
      * \brief Lookup MR-aware next hop for a specific pathId at currentNodeId.
@@ -157,6 +211,7 @@ class OspfRsvpRouteProvider : public RsvpRouteProvider
     };
 
     using LogicalAdjacency = std::map<uint32_t, std::set<uint32_t>>;
+    using OspfAlternateAdjacency = std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>>;
     using EdgeSequence = std::vector<EdgeKey>;
 
     Ptr<OspfApp> FindOspfAppOnNode(Ptr<Node> node) const;
@@ -167,11 +222,18 @@ class OspfRsvpRouteProvider : public RsvpRouteProvider
                                      uint32_t nextHopNodeId,
                                      Ipv4Address& nextHopAddress) const;
     LogicalAdjacency BuildLogicalTopologyGraph() const;
+    OspfAlternateAdjacency BuildOspfAlternateGraphAdjacency() const;
     bool ComputeShortestPathOnLogicalGraph(const LogicalAdjacency& graph,
                                            uint32_t srcNodeId,
                                            uint32_t dstNodeId,
                                            const std::set<EdgeKey>& blockedEdges,
                                            std::vector<uint32_t>& pathNodes) const;
+    bool ComputeShortestPathOnOspfAlternateGraph(const OspfAlternateAdjacency& graph,
+                                                 uint32_t srcNodeId,
+                                                 uint32_t dstNodeId,
+                                                 const std::set<EdgeKey>& blockedEdges,
+                                                 std::vector<uint32_t>& pathNodes,
+                                                 uint32_t& pathCost) const;
     bool BuildMrPathEntriesFromNodes(uint32_t srcNodeId,
                                      uint32_t dstNodeId,
                                      uint32_t pathId,
@@ -191,6 +253,12 @@ class OspfRsvpRouteProvider : public RsvpRouteProvider
                                          const std::set<EdgeKey>& initialBlockedEdges,
                                          const std::vector<EdgeSequence>& existingEdgeSequences,
                                          std::vector<uint32_t>& outPathNodes) const;
+    bool BuildOspfAlternateMrPath(uint32_t srcNodeId,
+                                  uint32_t dstNodeId,
+                                  uint32_t pathId,
+                                  const std::vector<uint32_t>& primaryPath,
+                                  const std::vector<EdgeSequence>& existingEdgeSequences,
+                                  const std::set<EdgeKey>& blockedEdges);
     std::string PathNodesToString(const std::vector<uint32_t>& pathNodes) const;
     MrPathKey MakeMrPathKey(uint32_t srcNodeId, uint32_t dstNodeId, uint32_t pathId) const;
 
@@ -199,6 +267,10 @@ class OspfRsvpRouteProvider : public RsvpRouteProvider
     Ptr<OspfApp> m_ospf;
     Ptr<Node> m_node;
     std::map<MrPathKey, std::vector<MrPathEntry>> m_mrPathTable;
+    std::map<MrPathKey, OspfRsvpPathSource> m_mrPathSourceTable;
+    std::map<MrPathKey, std::string> m_mrPathBuildReasonTable;
+    std::vector<OspfAlternateGraphEdge> m_aggregatedOspfGraphEdges;
+    std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> m_primaryPathHints;
 };
 
 } // namespace ns3

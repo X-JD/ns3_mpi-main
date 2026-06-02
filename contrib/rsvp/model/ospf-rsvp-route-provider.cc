@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <queue>
 #include <set>
 #include <sstream>
@@ -23,6 +24,23 @@ namespace ns3
 NS_LOG_COMPONENT_DEFINE("OspfRsvpRouteProvider");
 
 NS_OBJECT_ENSURE_REGISTERED(OspfRsvpRouteProvider);
+
+std::string
+ToString(OspfRsvpPathSource source)
+{
+    switch (source)
+    {
+    case OspfRsvpPathSource::OSPF_PRIMARY_ROUTE:
+        return "OSPF_PRIMARY_ROUTE";
+    case OspfRsvpPathSource::OSPF_ALTERNATE_ROUTE:
+        return "OSPF_ALTERNATE_ROUTE";
+    case OspfRsvpPathSource::TOPOLOGY_FALLBACK:
+        return "TOPOLOGY_FALLBACK";
+    case OspfRsvpPathSource::UNKNOWN:
+        return "UNKNOWN";
+    }
+    return "UNKNOWN";
+}
 
 TypeId
 OspfRsvpRouteProvider::GetTypeId()
@@ -61,6 +79,55 @@ OspfRsvpRouteProvider::OspfRsvpRouteProvider()
 }
 
 OspfRsvpRouteProvider::~OspfRsvpRouteProvider() = default;
+
+void
+OspfRsvpRouteProvider::SetAggregatedOspfControlPlaneGraph(
+    const std::vector<OspfAlternateGraphEdge>& edges)
+{
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> dedupedEdges;
+    for (const auto& edge : edges)
+    {
+        if (edge.metric == 0 || edge.fromNodeId == edge.toNodeId)
+        {
+            continue;
+        }
+        const auto key = std::make_pair(edge.fromNodeId, edge.toNodeId);
+        auto it = dedupedEdges.find(key);
+        if (it == dedupedEdges.end())
+        {
+            dedupedEdges[key] = edge.metric;
+        }
+        else
+        {
+            it->second = std::min(it->second, edge.metric);
+        }
+    }
+
+    m_aggregatedOspfGraphEdges.clear();
+    m_aggregatedOspfGraphEdges.reserve(dedupedEdges.size());
+    for (const auto& [key, metric] : dedupedEdges)
+    {
+        OspfAlternateGraphEdge edge;
+        edge.fromNodeId = key.first;
+        edge.toNodeId = key.second;
+        edge.metric = metric;
+        m_aggregatedOspfGraphEdges.push_back(edge);
+    }
+}
+
+void
+OspfRsvpRouteProvider::SetPrimaryMrPathHint(uint32_t srcNodeId,
+                                            uint32_t dstNodeId,
+                                            const std::vector<uint32_t>& pathNodes)
+{
+    const auto key = std::make_pair(srcNodeId, dstNodeId);
+    if (pathNodes.size() < 2 || pathNodes.front() != srcNodeId || pathNodes.back() != dstNodeId)
+    {
+        m_primaryPathHints.erase(key);
+        return;
+    }
+    m_primaryPathHints[key] = pathNodes;
+}
 
 void
 OspfRsvpRouteProvider::SetOspfApp(Ptr<OspfApp> ospf)
@@ -208,6 +275,32 @@ OspfRsvpRouteProvider::BuildPrimaryMrPath(uint32_t srcNodeId, uint32_t dstNodeId
 {
     const MrPathKey key = MakeMrPathKey(srcNodeId, dstNodeId, MR_PRIMARY_PATH_ID);
     m_mrPathTable.erase(key);
+    m_mrPathSourceTable.erase(key);
+    m_mrPathBuildReasonTable.erase(key);
+
+    auto hintIt = m_primaryPathHints.find(std::make_pair(srcNodeId, dstNodeId));
+    if (hintIt != m_primaryPathHints.end())
+    {
+        std::vector<MrPathEntry> hintedEntries;
+        if (BuildMrPathEntriesFromNodes(srcNodeId,
+                                        dstNodeId,
+                                        MR_PRIMARY_PATH_ID,
+                                        hintIt->second,
+                                        hintedEntries))
+        {
+            m_mrPathTable[key] = hintedEntries;
+            m_mrPathSourceTable[key] = OspfRsvpPathSource::OSPF_PRIMARY_ROUTE;
+            m_mrPathBuildReasonTable[key] =
+                "primary path supplied from OSPF candidate business path";
+            NS_LOG_INFO("BuildPrimaryMrPath success from hint: src="
+                        << srcNodeId << " dst=" << dstNodeId
+                        << " path=" << PathNodesToString(hintIt->second));
+            return true;
+        }
+        NS_LOG_WARN("BuildPrimaryMrPath hint ignored: cannot resolve next-hop addresses for src="
+                    << srcNodeId << " dst=" << dstNodeId
+                    << " path=" << PathNodesToString(hintIt->second));
+    }
 
     const uint32_t nodeCount = NodeList::GetNNodes();
     Ptr<Node> srcNode = FindNodeById(srcNodeId);
@@ -347,6 +440,8 @@ OspfRsvpRouteProvider::BuildPrimaryMrPath(uint32_t srcNodeId, uint32_t dstNodeId
     }
 
     m_mrPathTable[key] = entries;
+    m_mrPathSourceTable[key] = OspfRsvpPathSource::OSPF_PRIMARY_ROUTE;
+    m_mrPathBuildReasonTable[key] = "primary path traced from OSPF routing result";
     NS_LOG_INFO("BuildPrimaryMrPath success: src="
                 << srcNodeId << " dst=" << dstNodeId << " pathId=" << MR_PRIMARY_PATH_ID
                 << " hops=" << hopCount << " path=" << PathNodesToString(pathNodes));
@@ -419,7 +514,10 @@ OspfRsvpRouteProvider::BuildMrPath(uint32_t srcNodeId, uint32_t dstNodeId, uint3
         return false;
     }
 
-    m_mrPathTable.erase(MakeMrPathKey(srcNodeId, dstNodeId, pathId));
+    const MrPathKey key = MakeMrPathKey(srcNodeId, dstNodeId, pathId);
+    m_mrPathTable.erase(key);
+    m_mrPathSourceTable.erase(key);
+    m_mrPathBuildReasonTable.erase(key);
 
     if (!HasMrPath(srcNodeId, dstNodeId, MR_PRIMARY_PATH_ID) &&
         !BuildPrimaryMrPath(srcNodeId, dstNodeId))
@@ -462,6 +560,16 @@ OspfRsvpRouteProvider::BuildMrPath(uint32_t srcNodeId, uint32_t dstNodeId, uint3
         blockedEdges.insert(path2Edges.begin(), path2Edges.end());
     }
 
+    if (BuildOspfAlternateMrPath(srcNodeId,
+                                 dstNodeId,
+                                 pathId,
+                                 path1,
+                                 existingEdgeSequences,
+                                 blockedEdges))
+    {
+        return true;
+    }
+
     const LogicalAdjacency graph = BuildLogicalTopologyGraph();
     if (graph.empty())
     {
@@ -490,7 +598,10 @@ OspfRsvpRouteProvider::BuildMrPath(uint32_t srcNodeId, uint32_t dstNodeId, uint3
         return false;
     }
 
-    m_mrPathTable[MakeMrPathKey(srcNodeId, dstNodeId, pathId)] = entries;
+    m_mrPathTable[key] = entries;
+    m_mrPathSourceTable[key] = OspfRsvpPathSource::TOPOLOGY_FALLBACK;
+    m_mrPathBuildReasonTable[key] =
+        "alternate path computed from physical topology fallback, not strict OSPF";
 
 
     NS_LOG_INFO("BuildMrPath success: src="
@@ -530,6 +641,368 @@ OspfRsvpRouteProvider::GetMrPathNodes(uint32_t srcNodeId, uint32_t dstNodeId, ui
         return {};
     }
     return entries.front().pathNodes;
+}
+
+OspfRsvpPathSource
+OspfRsvpRouteProvider::GetMrPathSource(uint32_t srcNodeId,
+                                       uint32_t dstNodeId,
+                                       uint32_t pathId) const
+{
+    const MrPathKey key = MakeMrPathKey(srcNodeId, dstNodeId, pathId);
+    auto it = m_mrPathSourceTable.find(key);
+    if (it == m_mrPathSourceTable.end())
+    {
+        return OspfRsvpPathSource::UNKNOWN;
+    }
+    return it->second;
+}
+
+std::string
+OspfRsvpRouteProvider::GetMrPathBuildReason(uint32_t srcNodeId,
+                                            uint32_t dstNodeId,
+                                            uint32_t pathId) const
+{
+    const MrPathKey key = MakeMrPathKey(srcNodeId, dstNodeId, pathId);
+    auto it = m_mrPathBuildReasonTable.find(key);
+    if (it == m_mrPathBuildReasonTable.end())
+    {
+        return "path source unknown";
+    }
+    return it->second;
+}
+
+std::vector<OspfApp::OspfControlPlaneEdge>
+OspfRsvpRouteProvider::ExportProviderOspfGraphForDebug() const
+{
+    if (!m_ospf)
+    {
+        return {};
+    }
+
+    auto edges = m_ospf->ExportOspfControlPlaneGraph();
+    for (auto& edge : edges)
+    {
+        uint32_t nodeId = std::numeric_limits<uint32_t>::max();
+        if (ResolveNodeIdByAddress(Ipv4Address(edge.fromRouterId), nodeId))
+        {
+            edge.fromNodeId = nodeId;
+        }
+        nodeId = std::numeric_limits<uint32_t>::max();
+        if (ResolveNodeIdByAddress(Ipv4Address(edge.toRouterId), nodeId))
+        {
+            edge.toNodeId = nodeId;
+        }
+    }
+    return edges;
+}
+
+std::string
+OspfRsvpRouteProvider::BuildOspfControlPlaneGraphDebugReport(
+    uint32_t srcNodeId,
+    uint32_t dstNodeId,
+    const std::vector<uint32_t>& primaryPath) const
+{
+    std::ostringstream out;
+    out << "[OspfControlPlaneGraphDebug]\n";
+    out << "srcNodeId=" << srcNodeId << "\n";
+    out << "dstNodeId=" << dstNodeId << "\n";
+
+    if (!m_ospf)
+    {
+        out << "providerMissing=false\n";
+        out << "ospfAppMissing=true\n";
+        out << "reason=provider has no OspfApp\n";
+        return out.str();
+    }
+
+    const auto edges = ExportProviderOspfGraphForDebug();
+    std::set<uint32_t> routerIds;
+    std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> adjacency;
+    for (const auto& edge : edges)
+    {
+        routerIds.insert(edge.fromRouterId);
+        routerIds.insert(edge.toRouterId);
+        adjacency[edge.fromRouterId].push_back({edge.toRouterId, edge.metric});
+    }
+
+    auto nodeToRouterId = [this](uint32_t nodeId, uint32_t& routerId) {
+        Ptr<Node> node = FindNodeById(nodeId);
+        if (!node)
+        {
+            return false;
+        }
+        Ipv4Address address = ResolvePrimaryAddress(node);
+        if (address == Ipv4Address::GetAny())
+        {
+            return false;
+        }
+        routerId = address.Get();
+        return true;
+    };
+
+    auto formatNodePath = [this](const std::vector<uint32_t>& routerPath) {
+        if (routerPath.empty())
+        {
+            return std::string("none");
+        }
+        std::ostringstream oss;
+        for (size_t i = 0; i < routerPath.size(); ++i)
+        {
+            if (i != 0)
+            {
+                oss << "->";
+            }
+            uint32_t nodeId = std::numeric_limits<uint32_t>::max();
+            if (ResolveNodeIdByAddress(Ipv4Address(routerPath[i]), nodeId))
+            {
+                oss << nodeId;
+            }
+            else
+            {
+                oss << "rid(" << Ipv4Address(routerPath[i]) << ")";
+            }
+        }
+        return oss.str();
+    };
+
+    auto hasEdge = [&adjacency](uint32_t from, uint32_t to) {
+        auto it = adjacency.find(from);
+        if (it == adjacency.end())
+        {
+            return false;
+        }
+        for (const auto& [next, metric] : it->second)
+        {
+            (void)metric;
+            if (next == to)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto edgeKey = [](uint32_t from, uint32_t to) {
+        return std::make_pair(from, to);
+    };
+
+    auto shortestPath =
+        [&adjacency](uint32_t src,
+                     uint32_t dst,
+                     const std::set<std::pair<uint32_t, uint32_t>>& blockedEdges,
+                     std::vector<uint32_t>& path,
+                     uint32_t& cost) {
+            path.clear();
+            cost = 0;
+            const uint32_t inf = std::numeric_limits<uint32_t>::max() / 4;
+            std::map<uint32_t, uint32_t> dist;
+            std::map<uint32_t, uint32_t> prev;
+            for (const auto& [node, neighbors] : adjacency)
+            {
+                dist[node] = inf;
+                for (const auto& [neighbor, metric] : neighbors)
+                {
+                    (void)metric;
+                    dist[neighbor] = inf;
+                }
+            }
+            if (dist.find(src) == dist.end() || dist.find(dst) == dist.end())
+            {
+                return false;
+            }
+            dist[src] = 0;
+            std::priority_queue<std::pair<uint32_t, uint32_t>,
+                                std::vector<std::pair<uint32_t, uint32_t>>,
+                                std::greater<std::pair<uint32_t, uint32_t>>>
+                pq;
+            pq.push({0, src});
+            while (!pq.empty())
+            {
+                auto [currentCost, node] = pq.top();
+                pq.pop();
+                if (currentCost != dist[node])
+                {
+                    continue;
+                }
+                if (node == dst)
+                {
+                    break;
+                }
+                auto it = adjacency.find(node);
+                if (it == adjacency.end())
+                {
+                    continue;
+                }
+                for (const auto& [neighbor, metric] : it->second)
+                {
+                    if (blockedEdges.count({node, neighbor}) != 0)
+                    {
+                        continue;
+                    }
+                    const uint32_t nextCost = currentCost + metric;
+                    if (nextCost < dist[neighbor])
+                    {
+                        dist[neighbor] = nextCost;
+                        prev[neighbor] = node;
+                        pq.push({nextCost, neighbor});
+                    }
+                }
+            }
+            if (dist[dst] == inf)
+            {
+                return false;
+            }
+            std::vector<uint32_t> reversePath;
+            for (uint32_t current = dst;; current = prev[current])
+            {
+                reversePath.push_back(current);
+                if (current == src)
+                {
+                    break;
+                }
+                if (prev.find(current) == prev.end())
+                {
+                    return false;
+                }
+            }
+            std::reverse(reversePath.begin(), reversePath.end());
+            path = reversePath;
+            cost = dist[dst];
+            return true;
+        };
+
+    uint32_t srcRouterId = 0;
+    const bool srcMapped = nodeToRouterId(srcNodeId, srcRouterId);
+    uint32_t dstRouterId = 0;
+    const bool dstMapped = nodeToRouterId(dstNodeId, dstRouterId);
+
+    std::vector<uint32_t> primaryRouterPath;
+    for (uint32_t nodeId : primaryPath)
+    {
+        uint32_t routerId = 0;
+        if (nodeToRouterId(nodeId, routerId))
+        {
+            primaryRouterPath.push_back(routerId);
+        }
+    }
+
+    uint32_t primaryEgressNodeId = std::numeric_limits<uint32_t>::max();
+    uint32_t primaryEgressRouterId = 0;
+    bool primaryEgressMapped = false;
+    if (primaryPath.size() >= 2)
+    {
+        primaryEgressNodeId = primaryPath[primaryPath.size() - 2];
+        primaryEgressMapped = nodeToRouterId(primaryEgressNodeId, primaryEgressRouterId);
+    }
+
+    std::set<std::pair<uint32_t, uint32_t>> primaryBlockedEdges;
+    std::vector<std::string> missingPrimaryEdges;
+    bool primaryPathEdgesPresent = !primaryRouterPath.empty();
+    for (size_t i = 0; i + 1 < primaryRouterPath.size(); ++i)
+    {
+        const uint32_t from = primaryRouterPath[i];
+        const uint32_t to = primaryRouterPath[i + 1];
+        primaryBlockedEdges.insert(edgeKey(from, to));
+        if (!hasEdge(from, to))
+        {
+            primaryPathEdgesPresent = false;
+            std::ostringstream missing;
+            missing << Ipv4Address(from) << "->" << Ipv4Address(to);
+            missingPrimaryEdges.push_back(missing.str());
+        }
+    }
+
+    auto joinStrings = [](const std::vector<std::string>& values) {
+        if (values.empty())
+        {
+            return std::string("none");
+        }
+        std::ostringstream oss;
+        for (size_t i = 0; i < values.size(); ++i)
+        {
+            if (i != 0)
+            {
+                oss << ",";
+            }
+            oss << values[i];
+        }
+        return oss.str();
+    };
+
+    std::vector<uint32_t> shortestToEgress;
+    uint32_t shortestCost = 0;
+    const bool canReachEgress =
+        srcMapped && primaryEgressMapped &&
+        shortestPath(srcRouterId, primaryEgressRouterId, {}, shortestToEgress, shortestCost);
+
+    std::vector<uint32_t> alternatePath;
+    uint32_t alternateCost = 0;
+    const bool foundAlternate =
+        srcMapped && primaryEgressMapped &&
+        shortestPath(srcRouterId, primaryEgressRouterId, primaryBlockedEdges, alternatePath, alternateCost);
+
+    bool relaxationTried = false;
+    std::vector<std::string> relaxedEdges;
+    std::vector<uint32_t> relaxedPath;
+    uint32_t relaxedCost = 0;
+    if (!foundAlternate && srcMapped && primaryEgressMapped)
+    {
+        relaxationTried = true;
+        auto restoreOrder = primaryBlockedEdges;
+        std::set<std::pair<uint32_t, uint32_t>> currentBlocked = primaryBlockedEdges;
+        for (const auto& restored : restoreOrder)
+        {
+            currentBlocked.erase(restored);
+            std::ostringstream restoredText;
+            restoredText << Ipv4Address(restored.first) << "->" << Ipv4Address(restored.second);
+            relaxedEdges.push_back(restoredText.str());
+            if (shortestPath(srcRouterId,
+                             primaryEgressRouterId,
+                             currentBlocked,
+                             relaxedPath,
+                             relaxedCost))
+            {
+                break;
+            }
+        }
+    }
+
+    out << "ospfGraphNodeCount=" << routerIds.size() << "\n";
+    out << "ospfGraphDirectedEdgeCount=" << edges.size() << "\n";
+    out << "containsSrcNode=" << (srcMapped && routerIds.count(srcRouterId) ? "true" : "false")
+        << "\n";
+    out << "containsDstNode=" << (dstMapped && routerIds.count(dstRouterId) ? "true" : "false")
+        << "\n";
+    out << "srcRouterId=" << (srcMapped ? std::to_string(srcRouterId) : "unmapped") << "\n";
+    out << "dstRouterId=" << (dstMapped ? std::to_string(dstRouterId) : "unmapped") << "\n";
+    out << "primaryPath=" << PathNodesToString(primaryPath) << "\n";
+    out << "primaryPathEdgesPresent=" << (primaryPathEdgesPresent ? "true" : "false") << "\n";
+    out << "missingPrimaryPathEdges=" << joinStrings(missingPrimaryEdges) << "\n";
+    out << "primaryEgressNodeId="
+        << (primaryEgressNodeId == std::numeric_limits<uint32_t>::max()
+                ? std::string("none")
+                : std::to_string(primaryEgressNodeId))
+        << "\n";
+    out << "primaryEgressRouterId="
+        << (primaryEgressMapped ? std::to_string(primaryEgressRouterId) : "unmapped") << "\n";
+    out << "canReachPrimaryEgressOnOspfGraph=" << (canReachEgress ? "true" : "false") << "\n";
+    out << "shortestPathToPrimaryEgress=" << formatNodePath(shortestToEgress) << "\n";
+    out << "shortestPathCost=" << (canReachEgress ? std::to_string(shortestCost) : "unreachable") << "\n";
+    out << "afterRemovingPrimaryPathEdgesFoundAlternate=" << (foundAlternate ? "true" : "false")
+        << "\n";
+    out << "alternatePathAfterRemovingPrimaryEdges=" << formatNodePath(alternatePath) << "\n";
+    out << "alternateCost=" << (foundAlternate ? std::to_string(alternateCost) : "unreachable")
+        << "\n";
+    out << "relaxationTried=" << (relaxationTried ? "true" : "false") << "\n";
+    out << "relaxedEdges=" << joinStrings(relaxedEdges) << "\n";
+    out << "alternatePathAfterRelaxation=" << formatNodePath(relaxedPath) << "\n";
+    out << "reason="
+        << (foundAlternate ? "strict OSPF graph alternate exists after removing primary edges"
+                           : (relaxedPath.empty()
+                                  ? "no strict OSPF graph alternate found by diagnostic"
+                                  : "alternate found only after relaxing primary-edge constraints"))
+        << "\n";
+    return out.str();
 }
 
 Ptr<OspfApp>
@@ -758,6 +1231,34 @@ OspfRsvpRouteProvider::BuildLogicalTopologyGraph() const
     return graph;
 }
 
+OspfRsvpRouteProvider::OspfAlternateAdjacency
+OspfRsvpRouteProvider::BuildOspfAlternateGraphAdjacency() const
+{
+    OspfAlternateAdjacency graph;
+    for (const auto& edge : m_aggregatedOspfGraphEdges)
+    {
+        if (edge.metric == 0 || edge.fromNodeId == edge.toNodeId)
+        {
+            continue;
+        }
+        graph[edge.fromNodeId].push_back({edge.toNodeId, edge.metric});
+        graph[edge.toNodeId];
+    }
+
+    for (auto& [_, neighbors] : graph)
+    {
+        std::sort(neighbors.begin(), neighbors.end(), [](const auto& lhs, const auto& rhs) {
+            if (lhs.first != rhs.first)
+            {
+                return lhs.first < rhs.first;
+            }
+            return lhs.second < rhs.second;
+        });
+        neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
+    }
+    return graph;
+}
+
 bool
 OspfRsvpRouteProvider::ComputeShortestPathOnLogicalGraph(const LogicalAdjacency& graph,
                                                           uint32_t srcNodeId,
@@ -883,6 +1384,132 @@ OspfRsvpRouteProvider::ComputeShortestPathOnLogicalGraph(const LogicalAdjacency&
 
     std::reverse(reversePath.begin(), reversePath.end());
     pathNodes = reversePath;
+    return true;
+}
+
+bool
+OspfRsvpRouteProvider::ComputeShortestPathOnOspfAlternateGraph(
+    const OspfAlternateAdjacency& graph,
+    uint32_t srcNodeId,
+    uint32_t dstNodeId,
+    const std::set<EdgeKey>& blockedEdges,
+    std::vector<uint32_t>& pathNodes,
+    uint32_t& pathCost) const
+{
+    pathNodes.clear();
+    pathCost = 0;
+
+    if (srcNodeId == dstNodeId)
+    {
+        pathNodes.push_back(srcNodeId);
+        return true;
+    }
+
+    if (graph.find(srcNodeId) == graph.end() || graph.find(dstNodeId) == graph.end())
+    {
+        return false;
+    }
+
+    const uint32_t inf = std::numeric_limits<uint32_t>::max() / 4;
+    std::map<uint32_t, uint32_t> dist;
+    std::map<uint32_t, uint32_t> prev;
+    for (const auto& [nodeId, _] : graph)
+    {
+        dist[nodeId] = inf;
+    }
+
+    dist[srcNodeId] = 0;
+    std::priority_queue<std::pair<uint32_t, uint32_t>,
+                        std::vector<std::pair<uint32_t, uint32_t>>,
+                        std::greater<std::pair<uint32_t, uint32_t>>>
+        pq;
+    pq.push({0u, srcNodeId});
+
+    while (!pq.empty())
+    {
+        const auto [cost, nodeId] = pq.top();
+        pq.pop();
+
+        auto dit = dist.find(nodeId);
+        if (dit == dist.end() || cost != dit->second)
+        {
+            continue;
+        }
+        if (nodeId == dstNodeId)
+        {
+            break;
+        }
+
+        auto git = graph.find(nodeId);
+        if (git == graph.end())
+        {
+            continue;
+        }
+
+        for (const auto& [neighborId, metric] : git->second)
+        {
+            if (metric == 0 || blockedEdges.find(MakeEdgeKey(nodeId, neighborId)) != blockedEdges.end())
+            {
+                continue;
+            }
+            auto ndit = dist.find(neighborId);
+            if (ndit == dist.end())
+            {
+                continue;
+            }
+            const uint32_t nextCost = cost + metric;
+            if (nextCost < ndit->second)
+            {
+                ndit->second = nextCost;
+                prev[neighborId] = nodeId;
+                pq.push({nextCost, neighborId});
+                continue;
+            }
+            if (nextCost == ndit->second)
+            {
+                auto pit = prev.find(neighborId);
+                if (pit == prev.end() || nodeId < pit->second)
+                {
+                    prev[neighborId] = nodeId;
+                    pq.push({nextCost, neighborId});
+                }
+            }
+        }
+    }
+
+    auto dstIt = dist.find(dstNodeId);
+    if (dstIt == dist.end() || dstIt->second == inf)
+    {
+        return false;
+    }
+
+    std::vector<uint32_t> reversePath;
+    std::set<uint32_t> guard;
+    uint32_t current = dstNodeId;
+    while (true)
+    {
+        reversePath.push_back(current);
+        if (current == srcNodeId)
+        {
+            break;
+        }
+        if (guard.find(current) != guard.end())
+        {
+            return false;
+        }
+        guard.insert(current);
+
+        auto pit = prev.find(current);
+        if (pit == prev.end())
+        {
+            return false;
+        }
+        current = pit->second;
+    }
+
+    std::reverse(reversePath.begin(), reversePath.end());
+    pathNodes = reversePath;
+    pathCost = dstIt->second;
     return true;
 }
 
@@ -1051,6 +1678,155 @@ OspfRsvpRouteProvider::FindAlternatePathWithRelaxation(
     }
 
     return false;
+}
+
+bool
+OspfRsvpRouteProvider::BuildOspfAlternateMrPath(
+    uint32_t srcNodeId,
+    uint32_t dstNodeId,
+    uint32_t pathId,
+    const std::vector<uint32_t>& primaryPath,
+    const std::vector<EdgeSequence>& existingEdgeSequences,
+    const std::set<EdgeKey>& blockedEdges)
+{
+    const OspfAlternateAdjacency graph = BuildOspfAlternateGraphAdjacency();
+    if (graph.empty() || primaryPath.size() < 2)
+    {
+        return false;
+    }
+    if (pathId == MR_ALTERNATE_PATH3_ID &&
+        GetMrPathSource(srcNodeId, dstNodeId, MR_ALTERNATE_PATH2_ID) !=
+            OspfRsvpPathSource::OSPF_ALTERNATE_ROUTE)
+    {
+        return false;
+    }
+
+    const uint32_t primaryEgressNodeId = primaryPath[primaryPath.size() - 2];
+    if (graph.find(srcNodeId) == graph.end() || graph.find(primaryEgressNodeId) == graph.end())
+    {
+        return false;
+    }
+
+    auto makeFullPath = [dstNodeId](std::vector<uint32_t> satellitePath) {
+        if (satellitePath.empty() || satellitePath.back() != dstNodeId)
+        {
+            satellitePath.push_back(dstNodeId);
+        }
+        return satellitePath;
+    };
+
+    auto isUsableCandidate = [this, &existingEdgeSequences](
+                                 const std::vector<uint32_t>& fullPath) {
+        if (fullPath.size() < 2)
+        {
+            return false;
+        }
+        const EdgeSequence candidateEdges = BuildPathEdgeSequence(fullPath);
+        return !IsDuplicateAgainst(candidateEdges, existingEdgeSequences);
+    };
+
+    std::set<EdgeKey> currentBlockedEdges = blockedEdges;
+    std::vector<uint32_t> satellitePath;
+    uint32_t pathCost = 0;
+    std::vector<EdgeKey> restoredEdges;
+    bool found = false;
+    bool foundAfterRelaxation = false;
+
+    if (ComputeShortestPathOnOspfAlternateGraph(graph,
+                                                srcNodeId,
+                                                primaryEgressNodeId,
+                                                currentBlockedEdges,
+                                                satellitePath,
+                                                pathCost))
+    {
+        found = isUsableCandidate(makeFullPath(satellitePath));
+    }
+
+    if (!found)
+    {
+        std::vector<EdgeKey> restoreOrder(currentBlockedEdges.begin(), currentBlockedEdges.end());
+        std::sort(restoreOrder.begin(), restoreOrder.end(), [](const EdgeKey& lhs, const EdgeKey& rhs) {
+            if (lhs.a != rhs.a)
+            {
+                return lhs.a < rhs.a;
+            }
+            return lhs.b < rhs.b;
+        });
+
+        for (const auto& restoreEdge : restoreOrder)
+        {
+            currentBlockedEdges.erase(restoreEdge);
+            restoredEdges.push_back(restoreEdge);
+
+            satellitePath.clear();
+            pathCost = 0;
+            if (!ComputeShortestPathOnOspfAlternateGraph(graph,
+                                                         srcNodeId,
+                                                         primaryEgressNodeId,
+                                                         currentBlockedEdges,
+                                                         satellitePath,
+                                                         pathCost))
+            {
+                continue;
+            }
+
+            if (!isUsableCandidate(makeFullPath(satellitePath)))
+            {
+                continue;
+            }
+            found = true;
+            foundAfterRelaxation = true;
+            break;
+        }
+    }
+
+    if (!found)
+    {
+        return false;
+    }
+
+    std::vector<uint32_t> alternatePathNodes = makeFullPath(satellitePath);
+    std::vector<MrPathEntry> entries;
+    if (!BuildMrPathEntriesFromNodes(srcNodeId, dstNodeId, pathId, alternatePathNodes, entries))
+    {
+        NS_LOG_WARN("BuildOspfAlternateMrPath failed: cannot resolve next-hop addresses for src="
+                    << srcNodeId << " dst=" << dstNodeId << " pathId=" << pathId
+                    << " path=" << PathNodesToString(alternatePathNodes));
+        return false;
+    }
+
+    std::ostringstream reason;
+    if (pathId == MR_ALTERNATE_PATH2_ID)
+    {
+        reason << "alternate path computed from aggregated OSPF control-plane graph after removing primary ISL edges";
+    }
+    else
+    {
+        reason << "second alternate path computed from aggregated OSPF control-plane graph after removing accepted ISL edges";
+    }
+    reason << " cost=" << pathCost;
+    if (foundAfterRelaxation)
+    {
+        reason << " relaxedEdges=" << restoredEdges.size() << " restoredEdges=";
+        for (size_t i = 0; i < restoredEdges.size(); ++i)
+        {
+            if (i != 0)
+            {
+                reason << "|";
+            }
+            reason << restoredEdges[i].a << "-" << restoredEdges[i].b;
+        }
+    }
+
+    const MrPathKey key = MakeMrPathKey(srcNodeId, dstNodeId, pathId);
+    m_mrPathTable[key] = entries;
+    m_mrPathSourceTable[key] = OspfRsvpPathSource::OSPF_ALTERNATE_ROUTE;
+    m_mrPathBuildReasonTable[key] = reason.str();
+
+    NS_LOG_INFO("BuildOspfAlternateMrPath success: src="
+                << srcNodeId << " dst=" << dstNodeId << " pathId=" << pathId
+                << " path=" << PathNodesToString(alternatePathNodes));
+    return true;
 }
 
 std::string
