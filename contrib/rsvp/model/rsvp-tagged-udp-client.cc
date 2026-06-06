@@ -160,6 +160,11 @@ RsvpTaggedUdpClient::GetTypeId()
                                           DataRateValue(DataRate("200Kbps")),
                                           MakeDataRateAccessor(&RsvpTaggedUdpClient::m_dataRate),
                                           MakeDataRateChecker())
+                            .AddAttribute("MaxPackets",
+                                          "Maximum number of original packets to send; zero means unlimited.",
+                                          UintegerValue(0),
+                                          MakeUintegerAccessor(&RsvpTaggedUdpClient::m_maxPackets),
+                                          MakeUintegerChecker<uint32_t>())
                             .AddAttribute("EnableSendJitter",
                                           "Enable optional per-packet send interval jitter to avoid deterministic phase locking.",
                                           BooleanValue(false),
@@ -207,6 +212,7 @@ RsvpTaggedUdpClient::RsvpTaggedUdpClient()
     : m_remotePort(0),
       m_packetSize(200),
       m_dataRate(DataRate("200Kbps")),
+      m_maxPackets(0),
       m_enableSendJitter(false),
       m_sendJitterFraction(0.0),
       m_sendJitterRv(nullptr),
@@ -331,6 +337,11 @@ RsvpTaggedUdpClient::SendPacket()
 {
     if (!m_running)
     {
+        return;
+    }
+    if (m_maxPackets != 0 && m_originalTxPackets >= m_maxPackets)
+    {
+        m_running = false;
         return;
     }
 
@@ -537,6 +548,11 @@ RsvpTaggedUdpClient::ScheduleNextTx()
 {
     if (!m_running)
     {
+        return;
+    }
+    if (m_maxPackets != 0 && m_originalTxPackets >= m_maxPackets)
+    {
+        m_running = false;
         return;
     }
 

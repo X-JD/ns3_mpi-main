@@ -3505,7 +3505,9 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
                                  double normalUdpRateCapMbps,
                                  double normalUdpReceiverDrainSeconds,
                                  uint32_t normalPacketSizeBytes,
-                                 uint32_t highPriorityPacketSizeBytes)
+                                 uint32_t highPriorityPacketSizeBytes,
+                                 bool enableNormalSendJitter,
+                                 double normalSendJitterFraction)
 {
     MixedBusinessApps result;
     uint32_t highPriorityIndex = 0;
@@ -3608,6 +3610,8 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
         clientHelper.SetAttribute("PacketSize", UintegerValue(flow.packetSizeBytes));
         clientHelper.SetAttribute("MaxPackets", UintegerValue(flow.maxPackets));
         clientHelper.SetAttribute("Interval", TimeValue(Seconds(std::max(1e-9, flow.intervalSeconds))));
+        clientHelper.SetAttribute("EnableSendJitter", BooleanValue(enableNormalSendJitter));
+        clientHelper.SetAttribute("SendJitterFraction", DoubleValue(normalSendJitterFraction));
         ApplicationContainer clientApp = clientHelper.Install(srcNode);
         clientApp.Start(Seconds(startSeconds));
         clientApp.Stop(Seconds(stopSeconds));
@@ -4422,6 +4426,8 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
                                       double startSeconds,
                                       double stopSeconds,
                                       double highPriorityRsvpReceiverDrainSeconds,
+                                      bool enableHighPrioritySendJitter,
+                                      double highPrioritySendJitterFraction,
                                       const std::filesystem::path& summaryPath,
                                       bool allowTopologyFallbackMrPaths,
                                       const std::vector<OspfRsvpRouteProvider::OspfAlternateGraphEdge>&
@@ -4540,8 +4546,18 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         srcNode->AddApplication(flow.senderRsvp);
         const double flowControlStartSeconds = std::max(startSeconds, flow.startSeconds - 2.0);
         const double flowDataStartSeconds = flow.startSeconds;
-        const double flowDataStopSeconds = flow.stopSeconds;
-        const double flowReceiverStopSeconds = std::max(flow.stopSeconds, stopSeconds);
+        const double highPriorityBaseIntervalSeconds =
+            static_cast<double>(flow.packetSizeBytes) * 8.0 /
+            std::max(1.0, static_cast<double>(flow.reservedBandwidthKbps) * 1000.0);
+        const double highPriorityWorstCaseSendSeconds =
+            flow.maxPackets <= 1
+                ? 1e-6
+                : (static_cast<double>(flow.maxPackets - 1) * highPriorityBaseIntervalSeconds *
+                       (1.0 + (enableHighPrioritySendJitter ? highPrioritySendJitterFraction : 0.0)) +
+                   1e-6);
+        const double flowDataStopSeconds =
+            std::max(flow.stopSeconds, flowDataStartSeconds + highPriorityWorstCaseSendSeconds);
+        const double flowReceiverStopSeconds = std::max(flowDataStopSeconds, stopSeconds);
 
         flow.senderRsvp->SetStartTime(Seconds(flowControlStartSeconds));
         flow.senderRsvp->SetStopTime(Seconds(flowReceiverStopSeconds + highPriorityRsvpReceiverDrainSeconds));
@@ -4591,6 +4607,9 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.client->SetAttribute("MrGroupId", UintegerValue(flow.mrGroupId));
         // 由 RsvpTaggedUdpClient 按"已建立路径数"自适应副本数，避免在路径未就绪时盲目多副本突发。
         flow.client->SetAttribute("MrReplicaCount", UintegerValue(0));
+        flow.client->SetAttribute("MaxPackets", UintegerValue(flow.maxPackets));
+        flow.client->SetAttribute("EnableSendJitter", BooleanValue(enableHighPrioritySendJitter));
+        flow.client->SetAttribute("SendJitterFraction", DoubleValue(highPrioritySendJitterFraction));
         flow.client->SetRsvpApp(flow.senderRsvp);
         srcNode->AddApplication(flow.client);
         flow.client->SetStartTime(Seconds(flowDataStartSeconds));
@@ -4741,6 +4760,8 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
                                              double startSeconds,
                                              double stopSeconds,
                                              double highPriorityReceiverDrainSeconds,
+                                             bool enableHighPrioritySendJitter,
+                                             double highPrioritySendJitterFraction,
                                              const std::filesystem::path& summaryPath)
 {
     uint32_t successCount = 0;
@@ -4779,8 +4800,18 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
         dstNode->AddApplication(flow.receiver);
         const double flowControlStartSeconds = std::max(startSeconds, flow.startSeconds);
         const double flowDataStartSeconds = flow.startSeconds;
-        const double flowDataStopSeconds = flow.stopSeconds;
-        const double flowReceiverStopSeconds = std::max(flow.stopSeconds, stopSeconds);
+        const double highPriorityBaseIntervalSeconds =
+            static_cast<double>(flow.packetSizeBytes) * 8.0 /
+            std::max(1.0, static_cast<double>(flow.reservedBandwidthKbps) * 1000.0);
+        const double highPriorityWorstCaseSendSeconds =
+            flow.maxPackets <= 1
+                ? 1e-6
+                : (static_cast<double>(flow.maxPackets - 1) * highPriorityBaseIntervalSeconds *
+                       (1.0 + (enableHighPrioritySendJitter ? highPrioritySendJitterFraction : 0.0)) +
+                   1e-6);
+        const double flowDataStopSeconds =
+            std::max(flow.stopSeconds, flowDataStartSeconds + highPriorityWorstCaseSendSeconds);
+        const double flowReceiverStopSeconds = std::max(flowDataStopSeconds, stopSeconds);
 
         flow.receiver->SetStartTime(Seconds(flowControlStartSeconds));
         flow.receiver->SetStopTime(Seconds(flowReceiverStopSeconds + highPriorityReceiverDrainSeconds));
@@ -4799,6 +4830,9 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
         flow.client->SetAttribute("EnableMrRsvp", BooleanValue(false));
         flow.client->SetAttribute("MrGroupId", UintegerValue(flow.mrGroupId));
         flow.client->SetAttribute("MrReplicaCount", UintegerValue(1));
+        flow.client->SetAttribute("MaxPackets", UintegerValue(flow.maxPackets));
+        flow.client->SetAttribute("EnableSendJitter", BooleanValue(enableHighPrioritySendJitter));
+        flow.client->SetAttribute("SendJitterFraction", DoubleValue(highPrioritySendJitterFraction));
         srcNode->AddApplication(flow.client);
         flow.client->SetStartTime(Seconds(flowDataStartSeconds));
         flow.client->SetStopTime(Seconds(flowDataStopSeconds));
@@ -7126,6 +7160,10 @@ main(int argc, char* argv[])
     double normalUdpReceiverDrainSeconds = 5.0; // 普通UDP接收端额外保留时间，避免业务停止边界在途包被误判为丢包
     double simulateEndOverrideSeconds = -1.0; // 命令行覆盖业务阶段持续时间，小于0表示使用配置文件中的simulate_end
     uint32_t totalBusinessCountOverride = 0; // 0表示使用配置文件中的numBusinesses
+    bool enableNormalSendJitter = false;
+    double normalSendJitterFraction = 0.05;
+    bool enableHighPrioritySendJitter = false;
+    double highPrioritySendJitterFraction = 0.05;
 
     // [SCHEDULED-LINK-FAILURE] 默认在业务阶段按统一概率进行周期断链/恢复。
     bool enableScheduledLinkFailure = true;
@@ -7180,6 +7218,12 @@ main(int argc, char* argv[])
     cmd.AddValue("normalTaskPeriodSeconds",
                  "常态化任务周期/发送窗口 normalTaskPeriodSeconds，单位秒；默认100s，每颗卫星每周期产生1条业务流",
                  g_normalTaskPeriodSeconds);
+    cmd.AddValue("enableNormalSendJitter",
+                 "Enable per-packet proportional send jitter for normal MyUdpClient traffic",
+                 enableNormalSendJitter);
+    cmd.AddValue("normalSendJitterFraction",
+                 "Normal traffic send jitter fraction; 0.05 means +/-5%",
+                 normalSendJitterFraction);
     cmd.AddValue("highPriorityTaskSliceSizeBytes",
                  "高优先级任务切片大小 highPriorityTaskSliceSizeBytes，单位Byte；默认1000Byte",
                  g_highPriorityTaskSliceSizeBytes);
@@ -7198,6 +7242,12 @@ main(int argc, char* argv[])
     cmd.AddValue("highPriorityTaskBandwidthKbps",
                  "高优先级任务发送/预留带宽别名，等同于 highPriorityRsvpBandwidthKbps，单位Kbps",
                  highPriorityRsvpBandwidthKbps);
+    cmd.AddValue("enableHighPrioritySendJitter",
+                 "Enable per-packet proportional send jitter for high priority RsvpTaggedUdpClient traffic",
+                 enableHighPrioritySendJitter);
+    cmd.AddValue("highPrioritySendJitterFraction",
+                 "High priority traffic send jitter fraction; 0.05 means +/-5%",
+                 highPrioritySendJitterFraction);
     cmd.AddValue("highPriorityRsvpReceiverDrainSeconds",
                  "高优先级MR-RSVP接收端额外保留时间 highPriorityRsvpReceiverDrainSeconds，单位秒，用于排空在途副本和设备层队列",
                  highPriorityRsvpReceiverDrainSeconds);
@@ -7315,6 +7365,14 @@ main(int argc, char* argv[])
     if (failurePeriodSeconds <= 0.0)
     {
         NS_FATAL_ERROR("链路断开周期参数非法：failurePeriodSeconds 必须大于0");
+    }
+    if (normalSendJitterFraction < 0.0)
+    {
+        NS_FATAL_ERROR("普通业务发送抖动参数非法：normalSendJitterFraction 必须大于等于0");
+    }
+    if (highPrioritySendJitterFraction < 0.0)
+    {
+        NS_FATAL_ERROR("高优先级业务发送抖动参数非法：highPrioritySendJitterFraction 必须大于等于0");
     }
 
     // 新业务模型：普通业务走 MyUdpClient/MyUdpServer；高优先级业务默认走MR-RSVP，
@@ -7689,6 +7747,8 @@ main(int argc, char* argv[])
                      << "\n";
         taskModelOut << "normalCycleCount=" << normalCycleCount << "\n";
         taskModelOut << "normalFlowCount=" << normalCreated << "\n";
+        taskModelOut << "enableNormalSendJitter=" << (enableNormalSendJitter ? "true" : "false") << "\n";
+        taskModelOut << "normalSendJitterFraction=" << normalSendJitterFraction << "\n";
         taskModelOut << "highPriorityPeriodSeconds=" << g_highPriorityTaskPeriodSeconds << "\n";
         taskModelOut << "highPriorityDeadlineSeconds=" << g_highPriorityTaskDeadlineSeconds << "\n";
         taskModelOut << "highPriorityPacketsPerTask=" << g_highPriorityTaskPacketCount << "\n";
@@ -7697,6 +7757,10 @@ main(int argc, char* argv[])
                      << "\n";
         taskModelOut << "highPriorityRsvpBandwidthKbps=" << highPriorityRsvpBandwidthKbps << "\n";
         taskModelOut << "highPrioritySendDurationSeconds=" << highPrioritySendDurationSeconds << "\n";
+        taskModelOut << "enableHighPrioritySendJitter="
+                     << (enableHighPrioritySendJitter ? "true" : "false") << "\n";
+        taskModelOut << "highPrioritySendJitterFraction=" << highPrioritySendJitterFraction << "\n";
+        taskModelOut << "highPriorityMaxPacketsStrict=true\n";
         taskModelOut << "highPriorityCycleCount=" << highPriorityCycleCount << "\n";
         taskModelOut << "highPriorityFlowCount=" << highCreated << "\n";
         taskModelOut << "businessStartSeconds=" << businessStartOffsetSeconds << "\n";
@@ -7718,6 +7782,11 @@ main(int argc, char* argv[])
               << "，高优先级任务期限s=" << g_highPriorityTaskDeadlineSeconds
               << "，高优先级任务发送/预留带宽Mbps=" << highPriorityRequiredBandwidthMbps
               << "，高优先级任务发送持续时间s=" << highPrioritySendDurationSeconds
+              << "，普通业务发送抖动=" << (enableNormalSendJitter ? "true" : "false")
+              << "，普通业务发送抖动比例=" << normalSendJitterFraction
+              << "，高优先级发送抖动=" << (enableHighPrioritySendJitter ? "true" : "false")
+              << "，高优先级发送抖动比例=" << highPrioritySendJitterFraction
+              << "，高优先级严格MaxPackets=true"
               << "，MR-RSVP预留带宽按 highPriorityRsvpBandwidthKbps 设置" << std::endl;
 
     MixedBusinessApps mixedApps = InstallMixedBusinessApplications(businessesExt,
@@ -7734,7 +7803,9 @@ main(int argc, char* argv[])
                                                                 normalUdpRateCapMbps,
                                                                 normalUdpReceiverDrainSeconds,
                                                                 g_normalTaskSliceSizeBytes,
-                                                                g_highPriorityTaskSliceSizeBytes);
+                                                                g_highPriorityTaskSliceSizeBytes,
+                                                                enableNormalSendJitter,
+                                                                normalSendJitterFraction);
     ApplicationContainer serverApps = mixedApps.normalServerApps;
     ApplicationContainer clientApps = mixedApps.normalClientApps;
 
@@ -8016,6 +8087,8 @@ main(int argc, char* argv[])
                                               mrRsvpStartTime,
                                               mrRsvpStopTime,
                                               highPriorityRsvpReceiverDrainSeconds,
+                                              enableHighPrioritySendJitter,
+                                              highPrioritySendJitterFraction,
                                               dirName / "high_priority_mr_rsvp_install_summary.txt",
                                               allowTopologyFallbackMrPaths,
                                               aggregatedOspfGraphEdgesForProvider);
@@ -8027,6 +8100,8 @@ main(int argc, char* argv[])
                                                      mrRsvpStartTime,
                                                      mrRsvpStopTime,
                                                      highPriorityRsvpReceiverDrainSeconds,
+                                                     enableHighPrioritySendJitter,
+                                                     highPrioritySendJitterFraction,
                                                      dirName / "high_priority_tagged_udp_only_install_summary.txt");
     }
     // ===== 高优先级应用安装结束 =====

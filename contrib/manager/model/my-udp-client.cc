@@ -29,6 +29,7 @@
 #include "ns3/mpi-interface.h"
 #include "ns3/nstime.h"
 #include "ns3/packet.h"
+#include "ns3/random-variable-stream.h"
 #include "ns3/simulator.h"
 #include "ns3/socket-factory.h"
 #include "ns3/socket.h"
@@ -36,9 +37,12 @@
 #include "ns3/timeslottable.h"
 #include "ns3/flowid-header.h"
 #include "ns3/flow-id-tag.h"
+#include "ns3/boolean.h"
+#include "ns3/double.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <fstream>
 #include <filesystem>
 #include <string>
@@ -88,6 +92,16 @@ MyUdpClient::GetTypeId()
                          TimeValue(Seconds(1.0)),
                          MakeTimeAccessor(&MyUdpClient::m_interval),
                          MakeTimeChecker())
+           .AddAttribute("EnableSendJitter",
+                         "Enable optional per-packet proportional send interval jitter.",
+                         BooleanValue(false),
+                         MakeBooleanAccessor(&MyUdpClient::m_enableSendJitter),
+                         MakeBooleanChecker())
+           .AddAttribute("SendJitterFraction",
+                         "Fractional jitter range for the send interval, e.g., 0.05 means +/-5%.",
+                         DoubleValue(0.0),
+                         MakeDoubleAccessor(&MyUdpClient::m_sendJitterFraction),
+                         MakeDoubleChecker<double>(0.0))
            .AddAttribute("RemoteAddress",
                          "The destination Address of the outbound packets",
                          AddressValue(),
@@ -124,6 +138,9 @@ MyUdpClient::MyUdpClient()
    m_sendEvent = EventId();
    m_data = nullptr;
    m_dataSize = 0;
+   m_enableSendJitter = false;
+   m_sendJitterFraction = 0.0;
+   m_sendJitterRv = nullptr;
 }
 
 MyUdpClient::~MyUdpClient()
@@ -378,10 +395,29 @@ MyUdpClient::Send()
 
     }
 //   }
-   if (m_sent < m_count || m_count == 0)
+   ScheduleNextTx();
+}
+
+void
+MyUdpClient::ScheduleNextTx()
+{
+   if (m_sent >= m_count && m_count != 0)
    {
-       m_sendEvent = Simulator::Schedule(m_interval, &MyUdpClient::Send, this);
+       return;
    }
+
+   Time interval = m_interval;
+   if (m_enableSendJitter && m_sendJitterFraction > 0.0)
+   {
+       if (!m_sendJitterRv)
+       {
+           m_sendJitterRv = CreateObject<UniformRandomVariable>();
+       }
+       const double jitter = m_sendJitterRv->GetValue(-m_sendJitterFraction, m_sendJitterFraction);
+       interval = Seconds(std::max(1e-9, m_interval.GetSeconds() * (1.0 + jitter)));
+   }
+
+   m_sendEvent = Simulator::Schedule(interval, &MyUdpClient::Send, this);
 }
 
 } // Namespace ns3

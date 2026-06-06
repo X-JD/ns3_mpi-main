@@ -37,6 +37,7 @@ namespace ns3
 
 class Socket;
 class Packet;
+class UniformRandomVariable;
 
 /**
 * \ingroup udpclientserver
@@ -89,6 +90,7 @@ class MyUdpClient : public Application
  private:
 
    void StopApplication() override;
+   void ScheduleNextTx();
 
    /**
     * \brief Send a packet
@@ -103,6 +105,9 @@ class MyUdpClient : public Application
 
    uint32_t m_count; //!< Maximum number of packets the application will send
    Time m_interval;  //!< Packet inter-send time
+   bool m_enableSendJitter; //!< Enable per-packet proportional send jitter
+   double m_sendJitterFraction; //!< Jitter range fraction, e.g. 0.05 means +/-5%
+   Ptr<UniformRandomVariable> m_sendJitterRv; //!< Random source for send jitter
    uint32_t m_size;  //!< Size of the sent packet (including the SeqTsHeader)
    uint8_t* m_data;
    uint32_t m_dataSize; //!< packet payload size (must be equal to m_size)
