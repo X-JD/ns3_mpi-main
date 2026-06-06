@@ -50,6 +50,7 @@
 #include <map>
 #include <set>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -410,6 +411,25 @@ public:
    * connected-prefix routes are insufficient to reconstruct hop-by-hop paths.
    */
   std::vector<ExportedRouterNextHop> ExportRouterNextHops () const;
+
+  struct OspfControlPlaneEdge
+  {
+    uint32_t fromRouterId{0};
+    uint32_t toRouterId{0};
+    uint32_t fromNodeId{std::numeric_limits<uint32_t>::max ()};
+    uint32_t toNodeId{std::numeric_limits<uint32_t>::max ()};
+    uint32_t metric{0};
+  };
+
+  /**
+   * \brief Export directed L1 SPF candidate edges from Router-LSA LSDB.
+   *
+   * This is a read-only control-plane view. It walks m_routerLsdb and exports
+   * valid type-1 Router-LSA links with non-zero metrics, matching the edge
+   * source used by UpdateL1ShortestPath(). It does not inspect NodeList,
+   * NetDevice, Channel, or any physical topology object.
+   */
+  std::vector<OspfControlPlaneEdge> ExportOspfControlPlaneGraph () const;
 
   struct ExportedResolvedFirstHop
   {

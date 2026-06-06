@@ -50,6 +50,7 @@
 #include <memory>
 #include <sstream>
 #include <set>
+#include <system_error>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -112,6 +113,49 @@ struct HighPriorityQdiscQueueTraceStats
 };
 static std::map<std::pair<uint32_t, uint32_t>, HighPriorityQdiscQueueTraceStats>
     g_highPriorityQdiscQueueTraceByHop;
+
+struct AggregatedOspfControlPlaneEdge
+{
+    uint32_t fromNodeId{0};
+    uint32_t toNodeId{0};
+    uint32_t metric{0};
+    uint32_t observedCount{0};
+    std::string observedByNodeIds;
+    bool metricMismatch{false};
+};
+
+void
+CleanupStaleMrRsvpOutputFiles(const std::filesystem::path& resultsDir)
+{
+    const std::vector<std::string> staleFileNames = {
+        "high_priority_mr_rsvp_install_summary.txt",
+        "high_priority_mr_rsvp_qos_diagnosis.txt",
+        "high_priority_mr_rsvp_dataplane_refresh.txt",
+        "high_priority_mr_rsvp_dataplane_refresh_dynamic.txt",
+        "high_priority_mr_rsvp_forward_trace.csv",
+        "high_priority_forward_trace.csv",
+        "high_priority_forward_trace_summary.txt",
+        "high_priority_qdisc_queue_trace.csv",
+        "high_priority_qdisc_queue_trace_summary.txt",
+        "mr_rsvp_summary.txt",
+        "mr_rsvp_mode_summary.txt",
+        "mr_path_diff.csv",
+        "ospf_control_plane_graph_debug.txt",
+        "ospf_aggregated_control_plane_graph_debug.txt",
+    };
+
+    for (const auto& fileName : staleFileNames)
+    {
+        const auto filePath = resultsDir / fileName;
+        std::error_code ec;
+        std::filesystem::remove(filePath, ec);
+        if (ec)
+        {
+            std::cerr << "[OUTPUT-CLEANUP-WARN] failed to remove stale file "
+                      << filePath << ": " << ec.message() << std::endl;
+        }
+    }
+}
 
 bool
 IsTrackedHighPriorityQueueDiscPacket(Ptr<const QueueDiscItem> item)
@@ -3062,6 +3106,110 @@ struct NormalUdpFlowContext
     Ptr<MyUdpServer> server;
 };
 
+enum class HighPriorityEffectiveMode
+{
+    DISABLED_OSPF_ONLY,
+    THREE_PATH_MR_RSVP,
+    TWO_PATH_MR_RSVP_FALLBACK,
+    SINGLE_PATH_RSVP_FALLBACK,
+    FAILED
+};
+
+enum class HighPriorityMrPathSource
+{
+    OSPF_CANDIDATE_PATH,
+    OSPF_RSVP_PROVIDER,
+    PROVIDER_TOPOLOGY_FALLBACK,
+    ISL_BFS_FALLBACK,
+    UNKNOWN
+};
+
+std::string
+ToString(HighPriorityEffectiveMode mode)
+{
+    switch (mode)
+    {
+    case HighPriorityEffectiveMode::DISABLED_OSPF_ONLY:
+        return "DISABLED_OSPF_ONLY";
+    case HighPriorityEffectiveMode::THREE_PATH_MR_RSVP:
+        return "THREE_PATH_MR_RSVP";
+    case HighPriorityEffectiveMode::TWO_PATH_MR_RSVP_FALLBACK:
+        return "TWO_PATH_MR_RSVP_FALLBACK";
+    case HighPriorityEffectiveMode::SINGLE_PATH_RSVP_FALLBACK:
+        return "SINGLE_PATH_RSVP_FALLBACK";
+    case HighPriorityEffectiveMode::FAILED:
+        return "FAILED";
+    }
+    return "UNKNOWN";
+}
+
+std::string
+ToString(HighPriorityMrPathSource source)
+{
+    switch (source)
+    {
+    case HighPriorityMrPathSource::OSPF_CANDIDATE_PATH:
+        return "OSPF_CANDIDATE_PATH";
+    case HighPriorityMrPathSource::OSPF_RSVP_PROVIDER:
+        return "OSPF_RSVP_PROVIDER";
+    case HighPriorityMrPathSource::PROVIDER_TOPOLOGY_FALLBACK:
+        return "PROVIDER_TOPOLOGY_FALLBACK";
+    case HighPriorityMrPathSource::ISL_BFS_FALLBACK:
+        return "ISL_BFS_FALLBACK";
+    case HighPriorityMrPathSource::UNKNOWN:
+        return "UNKNOWN";
+    }
+    return "UNKNOWN";
+}
+
+HighPriorityEffectiveMode
+GetHighPriorityEffectiveModeForInstalledPathCount(uint32_t installedPathCount)
+{
+    if (installedPathCount >= 3)
+    {
+        return HighPriorityEffectiveMode::THREE_PATH_MR_RSVP;
+    }
+    if (installedPathCount == 2)
+    {
+        return HighPriorityEffectiveMode::TWO_PATH_MR_RSVP_FALLBACK;
+    }
+    if (installedPathCount == 1)
+    {
+        return HighPriorityEffectiveMode::SINGLE_PATH_RSVP_FALLBACK;
+    }
+    return HighPriorityEffectiveMode::FAILED;
+}
+
+std::string
+GetHighPriorityEffectiveModeReason(HighPriorityEffectiveMode mode)
+{
+    switch (mode)
+    {
+    case HighPriorityEffectiveMode::DISABLED_OSPF_ONLY:
+        return "MR-RSVP关闭：仅安装RsvpTaggedUdpClient/RsvpMrUdpReceiver数据应用，数据按OSPF路由转发";
+    case HighPriorityEffectiveMode::THREE_PATH_MR_RSVP:
+        return "3路MR-RSVP路径/QoS状态安装成功";
+    case HighPriorityEffectiveMode::TWO_PATH_MR_RSVP_FALLBACK:
+        return "仅找到2条可用路径，回退为2路MR-RSVP";
+    case HighPriorityEffectiveMode::SINGLE_PATH_RSVP_FALLBACK:
+        return "仅找到1条可用路径，回退为单路径RSVP";
+    case HighPriorityEffectiveMode::FAILED:
+        return "未找到可用路径，RSVP/MR-RSVP安装失败";
+    }
+    return "未知高优先级有效模式";
+}
+
+struct HighPriorityMrPathCandidateRecord
+{
+    uint32_t pathId{0};
+    HighPriorityMrPathSource pathSource{HighPriorityMrPathSource::UNKNOWN};
+    std::string providerInternalSource{"UNKNOWN"};
+    std::string providerBuildReason;
+    std::vector<uint32_t> nodes;
+    bool acceptedForDataPlane{false};
+    std::string rejectReason;
+};
+
 struct HighPriorityRsvpFlowContext
 {
     uint32_t businessId{0};
@@ -3090,7 +3238,12 @@ struct HighPriorityRsvpFlowContext
     Ptr<RsvpMrUdpReceiver> receiver;
     std::set<uint32_t> qosNodeIds;
     MrPathInstallResult installResult;
+    HighPriorityEffectiveMode effectiveMode{HighPriorityEffectiveMode::FAILED};
     std::map<uint32_t, std::vector<uint32_t>> pathNodesById;
+    std::map<uint32_t, HighPriorityMrPathSource> pathSourceById;
+    std::map<uint32_t, OspfRsvpPathSource> providerInternalSourceById;
+    std::map<uint32_t, std::string> providerBuildReasonById;
+    std::vector<HighPriorityMrPathCandidateRecord> pathCandidates;
 };
 
 struct MixedBusinessApps
@@ -3103,6 +3256,68 @@ struct MixedBusinessApps
     std::vector<NormalUdpFlowContext> normalUdpFlows;
     std::vector<HighPriorityRsvpFlowContext> highPriorityFlows;
 };
+
+void
+ApplyHighPriorityEffectiveModeFromInstalledPathCount(HighPriorityRsvpFlowContext& flow)
+{
+    flow.effectiveMode =
+        GetHighPriorityEffectiveModeForInstalledPathCount(flow.installResult.installedPathCount);
+    flow.installResult.success =
+        flow.effectiveMode != HighPriorityEffectiveMode::FAILED;
+    flow.installResult.reason = GetHighPriorityEffectiveModeReason(flow.effectiveMode);
+}
+
+HighPriorityMrPathSource
+MapProviderPathSourceToHighPrioritySource(OspfRsvpPathSource providerSource)
+{
+    switch (providerSource)
+    {
+    case OspfRsvpPathSource::OSPF_PRIMARY_ROUTE:
+    case OspfRsvpPathSource::OSPF_ALTERNATE_ROUTE:
+        return HighPriorityMrPathSource::OSPF_RSVP_PROVIDER;
+    case OspfRsvpPathSource::TOPOLOGY_FALLBACK:
+        return HighPriorityMrPathSource::PROVIDER_TOPOLOGY_FALLBACK;
+    case OspfRsvpPathSource::UNKNOWN:
+        return HighPriorityMrPathSource::UNKNOWN;
+    }
+    return HighPriorityMrPathSource::UNKNOWN;
+}
+
+bool
+IsStrictOspfAcceptablePathSource(HighPriorityMrPathSource source,
+                                 const std::string& providerInternalSource,
+                                 bool allowTopologyFallbackMrPaths)
+{
+    if (source == HighPriorityMrPathSource::OSPF_CANDIDATE_PATH)
+    {
+        return true;
+    }
+    if (source == HighPriorityMrPathSource::OSPF_RSVP_PROVIDER)
+    {
+        return providerInternalSource == ToString(OspfRsvpPathSource::OSPF_PRIMARY_ROUTE) ||
+               providerInternalSource == ToString(OspfRsvpPathSource::OSPF_ALTERNATE_ROUTE);
+    }
+    if (allowTopologyFallbackMrPaths &&
+        (source == HighPriorityMrPathSource::PROVIDER_TOPOLOGY_FALLBACK ||
+         source == HighPriorityMrPathSource::ISL_BFS_FALLBACK))
+    {
+        return true;
+    }
+    return false;
+}
+
+std::string
+GetHighPriorityPathRejectReason(HighPriorityMrPathSource source,
+                                const std::string& providerInternalSource)
+{
+    if (source == HighPriorityMrPathSource::PROVIDER_TOPOLOGY_FALLBACK ||
+        source == HighPriorityMrPathSource::ISL_BFS_FALLBACK ||
+        providerInternalSource == ToString(OspfRsvpPathSource::TOPOLOGY_FALLBACK))
+    {
+        return "non_ospf_topology_fallback";
+    }
+    return "non_strict_ospf_path_source";
+}
 
 struct BusinessFlowE2eStats
 {
@@ -3290,7 +3505,9 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
                                  double normalUdpRateCapMbps,
                                  double normalUdpReceiverDrainSeconds,
                                  uint32_t normalPacketSizeBytes,
-                                 uint32_t highPriorityPacketSizeBytes)
+                                 uint32_t highPriorityPacketSizeBytes,
+                                 bool enableNormalSendJitter,
+                                 double normalSendJitterFraction)
 {
     MixedBusinessApps result;
     uint32_t highPriorityIndex = 0;
@@ -3393,6 +3610,8 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
         clientHelper.SetAttribute("PacketSize", UintegerValue(flow.packetSizeBytes));
         clientHelper.SetAttribute("MaxPackets", UintegerValue(flow.maxPackets));
         clientHelper.SetAttribute("Interval", TimeValue(Seconds(std::max(1e-9, flow.intervalSeconds))));
+        clientHelper.SetAttribute("EnableSendJitter", BooleanValue(enableNormalSendJitter));
+        clientHelper.SetAttribute("SendJitterFraction", DoubleValue(normalSendJitterFraction));
         ApplicationContainer clientApp = clientHelper.Install(srcNode);
         clientApp.Start(Seconds(startSeconds));
         clientApp.Stop(Seconds(stopSeconds));
@@ -3715,6 +3934,25 @@ PathEdgesFromNodes(const std::vector<uint32_t>& nodes)
     return edges;
 }
 
+bool
+IsPathIdenticalToExistingPath(const std::map<uint32_t, std::vector<uint32_t>>& existingPaths,
+                              const std::vector<uint32_t>& candidate,
+                              uint32_t* identicalPathId)
+{
+    for (const auto& [pathId, nodes] : existingPaths)
+    {
+        if (nodes == candidate)
+        {
+            if (identicalPathId)
+            {
+                *identicalPathId = pathId;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 // Filter edge set to keep only edges that exist in the ISL adjacency graph.
 // GSL edges (satellite-ground) are excluded because they don't appear in the ISL graph.
 std::set<std::pair<uint32_t, uint32_t>>
@@ -3881,14 +4119,17 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
     NodeContainer& allNodes,
     Ptr<RsvpQosState> qosState,
     std::vector<std::vector<std::string>>& satelliteFlowtables,
-    const std::filesystem::path& detailPath)
+    const std::filesystem::path& detailPath,
+    bool allowTopologyFallbackMrPaths)
 {
     std::ofstream detail(detailPath, std::ios::out | std::ios::trunc);
     if (detail.is_open())
     {
         detail << "[HighPriorityMrDataPlaneRefresh]\n";
+        detail << "allowTopologyFallbackMrPaths="
+               << (allowTopologyFallbackMrPaths ? "true" : "false") << "\n";
         detail << "说明：pathId=1 使用 OSPF candidate business path，以保证与 full-FIB 实际转发路径一致；"
-                  "pathId=2/3 使用 OspfRsvpRouteProvider 产生的显式 MR path。\n";
+                  "pathId=2/3 优先使用 OspfRsvpRouteProvider，provider无有效差异路径时才回退到本地ISL BFS。\n";
         detail << "说明：每条 MR path 使用独立 dataPlaneFlowId=flowId*100+pathId 写入卫星流表。\n";
         detail << "----\n";
     }
@@ -3907,6 +4148,10 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
         flow.installResult.childSessionIdByPathId.clear();
         flow.installResult.installedHops.clear();
         flow.pathNodesById.clear();
+        flow.pathSourceById.clear();
+        flow.providerInternalSourceById.clear();
+        flow.providerBuildReasonById.clear();
+        flow.pathCandidates.clear();
         flow.qosNodeIds.clear();
         flow.qosNodeIds.insert(flow.srcNodeId);
         flow.qosNodeIds.insert(flow.dstNodeId);
@@ -3920,6 +4165,11 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
                 path1Nodes = ConvertIntPathToUintPath(it->second);
             }
         }
+        if (flow.provider && path1Nodes.size() >= 2)
+        {
+            flow.provider->SetPrimaryMrPathHint(flow.srcNodeId, flow.dstNodeId, path1Nodes);
+            flow.provider->BuildMrPaths(flow.srcNodeId, flow.dstNodeId, flow.pathCount);
+        }
 
         std::set<std::pair<uint32_t, uint32_t>> blockedEdges;
         std::set<uint32_t> usedEgressSatIds; // track egress satellites for GSL diversity
@@ -3931,48 +4181,155 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
             usedEgressSatIds.insert(path1Egress);
         }
 
+        auto rememberPathForDiversity = [&blockedEdges, &usedEgressSatIds](
+                                            const std::vector<uint32_t>& nodes) {
+            auto edges = PathEdgesFromNodes(nodes);
+            for (const auto& edge : edges)
+            {
+                blockedEdges.insert(edge);
+            }
+            if (nodes.size() >= 2)
+            {
+                usedEgressSatIds.insert(nodes[nodes.size() - 2]);
+            }
+        };
+
         for (uint32_t pathId = 1; pathId <= std::max<uint32_t>(1u, flow.pathCount); ++pathId)
         {
             std::vector<uint32_t> pathNodes;
+            HighPriorityMrPathSource pathSource = HighPriorityMrPathSource::UNKNOWN;
+            OspfRsvpPathSource providerInternalSource = OspfRsvpPathSource::UNKNOWN;
+            std::string providerBuildReason = "path source unknown";
             if (pathId == 1)
             {
                 pathNodes = path1Nodes;
+                pathSource = HighPriorityMrPathSource::OSPF_CANDIDATE_PATH;
             }
-            else if (pathId <= 3 && !path1Nodes.empty())
+            else
             {
-                // Compute alternate path on ISL-only graph, bypassing the broken
-                // OspfRsvpRouteProvider which includes shared ground network edges.
-                pathNodes = ComputeMrAlternatePathIsl(
-                    allNodes,
-                    flow.srcNodeId,
-                    flow.dstNodeId,
-                    path1Nodes,
-                    blockedEdges,
-                    usedEgressSatIds,
-                    "pathId=" + std::to_string(pathId));
-                if (!pathNodes.empty())
+                if (flow.provider)
                 {
-                    // Block edges of this alternate path for next path
-                    auto altEdges = PathEdgesFromNodes(pathNodes);
-                    for (auto& e : altEdges) blockedEdges.insert(e);
-                    // Track egress satellite for GSL diversity (second-to-last node).
-                    if (pathNodes.size() >= 2)
+                    auto providerPath =
+                        flow.provider->GetMrPathNodes(flow.srcNodeId, flow.dstNodeId, pathId);
+                    providerInternalSource =
+                        flow.provider->GetMrPathSource(flow.srcNodeId, flow.dstNodeId, pathId);
+                    providerBuildReason =
+                        flow.provider->GetMrPathBuildReason(flow.srcNodeId, flow.dstNodeId, pathId);
+                    if (providerPath.size() >= 2)
                     {
-                        usedEgressSatIds.insert(pathNodes[pathNodes.size() - 2]);
+                        uint32_t identicalPathId = 0;
+                        if (IsPathIdenticalToExistingPath(flow.pathNodesById,
+                                                          providerPath,
+                                                          &identicalPathId))
+                        {
+                            if (detail.is_open())
+                            {
+                                detail << "pathId=" << pathId
+                                       << " providerPathRejected"
+                                       << " reason=identical_to_existing_path"
+                                       << " identicalPathId=" << identicalPathId
+                                       << " providerInternalSource=" << ToString(providerInternalSource)
+                                       << " providerBuildReason=" << providerBuildReason
+                                       << "\n";
+                            }
+                        }
+                        else
+                        {
+                            pathNodes = providerPath;
+                            pathSource = MapProviderPathSourceToHighPrioritySource(providerInternalSource);
+                        }
+                    }
+                    else if (detail.is_open())
+                    {
+                        detail << "pathId=" << pathId
+                               << " providerPathRejected reason=no_provider_path"
+                               << " providerInternalSource=" << ToString(providerInternalSource)
+                               << " providerBuildReason=" << providerBuildReason
+                               << "\n";
                     }
                 }
-            }
-            if (pathNodes.empty() && flow.provider)
-            {
-                // Fallback to original provider (unlikely to succeed for paths 2/3)
-                pathNodes = flow.provider->GetMrPathNodes(flow.srcNodeId, flow.dstNodeId, pathId);
+                else if (detail.is_open())
+                {
+                    detail << "pathId=" << pathId
+                           << " providerPathRejected reason=no_provider\n";
+                }
+
+                if (pathNodes.empty() && !path1Nodes.empty())
+                {
+                    auto fallbackPath = ComputeMrAlternatePathIsl(
+                        allNodes,
+                        flow.srcNodeId,
+                        flow.dstNodeId,
+                        path1Nodes,
+                        blockedEdges,
+                        usedEgressSatIds,
+                        "pathId=" + std::to_string(pathId));
+                    if (fallbackPath.size() >= 2)
+                    {
+                        uint32_t identicalPathId = 0;
+                        if (IsPathIdenticalToExistingPath(flow.pathNodesById,
+                                                          fallbackPath,
+                                                          &identicalPathId))
+                        {
+                            if (detail.is_open())
+                            {
+                                detail << "pathId=" << pathId
+                                       << " fallbackPathRejected"
+                                       << " reason=identical_to_existing_path"
+                                       << " identicalPathId=" << identicalPathId
+                                       << "\n";
+                            }
+                        }
+                        else
+                        {
+                            pathNodes = fallbackPath;
+                            pathSource = HighPriorityMrPathSource::ISL_BFS_FALLBACK;
+                        }
+                    }
+                    else if (detail.is_open())
+                    {
+                        detail << "pathId=" << pathId
+                               << " fallbackPathRejected reason=no_isl_bfs_path\n";
+                    }
+                }
             }
 
             if (pathNodes.size() < 2)
             {
                 if (detail.is_open())
                 {
-                    detail << "pathId=" << pathId << " skipped reason=no_path\n";
+                    detail << "pathId=" << pathId
+                           << " pathSource=" << ToString(pathSource)
+                           << " skipped reason=no_path\n";
+                }
+                continue;
+            }
+
+            HighPriorityMrPathCandidateRecord candidate;
+            candidate.pathId = pathId;
+            candidate.pathSource = pathSource;
+            candidate.providerInternalSource = ToString(providerInternalSource);
+            candidate.providerBuildReason = providerBuildReason;
+            candidate.nodes = pathNodes;
+            candidate.acceptedForDataPlane = IsStrictOspfAcceptablePathSource(
+                pathSource,
+                candidate.providerInternalSource,
+                allowTopologyFallbackMrPaths);
+            if (!candidate.acceptedForDataPlane)
+            {
+                candidate.rejectReason =
+                    GetHighPriorityPathRejectReason(pathSource, candidate.providerInternalSource);
+                flow.pathCandidates.push_back(candidate);
+                if (detail.is_open())
+                {
+                    detail << "pathId=" << pathId
+                           << " pathCandidate=true"
+                           << " pathSource=" << ToString(pathSource)
+                           << " providerInternalSource=" << candidate.providerInternalSource
+                           << " providerBuildReason=" << providerBuildReason
+                           << " acceptedForDataPlane=false"
+                           << " rejectReason=" << candidate.rejectReason
+                           << "\n";
                 }
                 continue;
             }
@@ -3988,19 +4345,47 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
                                                                        &detail);
             if (!ok)
             {
+                candidate.acceptedForDataPlane = false;
+                candidate.rejectReason = "dataplane_install_failed";
+                flow.pathCandidates.push_back(candidate);
                 continue;
             }
 
+            candidate.acceptedForDataPlane = true;
+            candidate.rejectReason.clear();
+            flow.pathCandidates.push_back(candidate);
             const uint32_t childSessionId = GetMrChildSessionIdLocal(flow.sessionId, pathId);
             flow.pathNodesById[pathId] = pathNodes;
+            flow.pathSourceById[pathId] = pathSource;
+            if (providerInternalSource != OspfRsvpPathSource::UNKNOWN ||
+                providerBuildReason != "path source unknown")
+            {
+                flow.providerInternalSourceById[pathId] = providerInternalSource;
+                flow.providerBuildReasonById[pathId] = providerBuildReason;
+            }
             flow.installResult.installedPathIds.push_back(pathId);
             flow.installResult.childSessionIdByPathId[pathId] = childSessionId;
+            if (pathId >= 2)
+            {
+                rememberPathForDiversity(pathNodes);
+            }
             if (flow.senderRsvp)
             {
                 flow.senderRsvp->RegisterInstalledMrPath(flow.sessionId,
                                                          flow.mrGroupId,
                                                          pathId,
                                                          firstNextHop);
+            }
+
+            if (detail.is_open())
+            {
+                detail << "pathId=" << pathId
+                       << " pathCandidate=true"
+                       << " pathSource=" << ToString(pathSource)
+                       << " providerInternalSource=" << ToString(providerInternalSource)
+                       << " providerBuildReason=" << providerBuildReason
+                       << " acceptedForDataPlane=true"
+                       << " pathInstalled=true\n";
             }
 
         }
@@ -4014,10 +4399,7 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
         flow.installResult.installedPathCount =
             static_cast<uint32_t>(flow.installResult.installedPathIds.size());
         flow.installResult.realDistinctPathCount = flow.installResult.installedPathCount;
-        flow.installResult.success = flow.installResult.installedPathCount >= 1;
-        flow.installResult.reason = flow.installResult.success
-                                        ? "显式MR数据面流表/QoS刷新成功"
-                                        : "显式MR数据面流表/QoS刷新失败";
+        ApplyHighPriorityEffectiveModeFromInstalledPathCount(flow);
 
         if (detail.is_open())
         {
@@ -4030,7 +4412,9 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
                 }
                 detail << flow.installResult.installedPathIds[i];
             }
-            detail << "\n----\n";
+            detail << "\neffectiveMode=" << ToString(flow.effectiveMode)
+                   << "\nreason=" << flow.installResult.reason
+                   << "\n----\n";
         }
     }
 }
@@ -4042,13 +4426,19 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
                                       double startSeconds,
                                       double stopSeconds,
                                       double highPriorityRsvpReceiverDrainSeconds,
-                                      const std::filesystem::path& summaryPath)
+                                      bool enableHighPrioritySendJitter,
+                                      double highPrioritySendJitterFraction,
+                                      const std::filesystem::path& summaryPath,
+                                      bool allowTopologyFallbackMrPaths,
+                                      const std::vector<OspfRsvpRouteProvider::OspfAlternateGraphEdge>&
+                                          aggregatedOspfGraphEdges)
 {
     uint32_t successCount = 0;
     uint32_t failedCount = 0;
 
     for (auto& flow : mixedApps.highPriorityFlows)
     {
+        flow.effectiveMode = HighPriorityEffectiveMode::FAILED;
         Ptr<Node> srcNode = FindNodeByIdLocal(allNodes, flow.srcNodeId);
         Ptr<Node> dstNode = FindNodeByIdLocal(allNodes, flow.dstNodeId);
         if (!srcNode || !dstNode)
@@ -4069,12 +4459,17 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.provider = CreateObject<OspfRsvpRouteProvider>();
         flow.provider->SetNode(srcNode);
         flow.provider->SetOspfApp(srcOspf);
+        flow.provider->SetAggregatedOspfControlPlaneGraph(aggregatedOspfGraphEdges);
         flow.provider->BuildMrPaths(flow.srcNodeId, flow.dstNodeId, flow.pathCount);
 
         flow.qosNodeIds.clear();
         flow.qosNodeIds.insert(flow.srcNodeId);
         flow.qosNodeIds.insert(flow.dstNodeId);
         flow.installResult.requestedPathCount = flow.pathCount;
+        flow.pathSourceById.clear();
+        flow.providerInternalSourceById.clear();
+        flow.providerBuildReasonById.clear();
+        flow.pathCandidates.clear();
 
         for (uint32_t pathId = 1; pathId <= flow.pathCount; ++pathId)
         {
@@ -4084,6 +4479,34 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
             }
             const auto pathNodes = flow.provider->GetMrPathNodes(flow.srcNodeId, flow.dstNodeId, pathId);
             flow.pathNodesById[pathId] = pathNodes;
+            const OspfRsvpPathSource providerSource =
+                flow.provider->GetMrPathSource(flow.srcNodeId, flow.dstNodeId, pathId);
+            const HighPriorityMrPathSource highPrioritySource =
+                MapProviderPathSourceToHighPrioritySource(providerSource);
+            const std::string providerSourceText = ToString(providerSource);
+            HighPriorityMrPathCandidateRecord candidate;
+            candidate.pathId = pathId;
+            candidate.pathSource = highPrioritySource;
+            candidate.providerInternalSource = providerSourceText;
+            candidate.providerBuildReason =
+                flow.provider->GetMrPathBuildReason(flow.srcNodeId, flow.dstNodeId, pathId);
+            candidate.nodes = pathNodes;
+            candidate.acceptedForDataPlane = IsStrictOspfAcceptablePathSource(
+                highPrioritySource,
+                providerSourceText,
+                allowTopologyFallbackMrPaths);
+            if (!candidate.acceptedForDataPlane)
+            {
+                candidate.rejectReason =
+                    GetHighPriorityPathRejectReason(highPrioritySource, providerSourceText);
+                flow.pathCandidates.push_back(candidate);
+                continue;
+            }
+
+            flow.pathSourceById[pathId] = highPrioritySource;
+            flow.providerInternalSourceById[pathId] = providerSource;
+            flow.providerBuildReasonById[pathId] = candidate.providerBuildReason;
+            flow.pathCandidates.push_back(candidate);
             for (uint32_t nodeId : pathNodes)
             {
                 flow.qosNodeIds.insert(nodeId);
@@ -4123,8 +4546,18 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         srcNode->AddApplication(flow.senderRsvp);
         const double flowControlStartSeconds = std::max(startSeconds, flow.startSeconds - 2.0);
         const double flowDataStartSeconds = flow.startSeconds;
-        const double flowDataStopSeconds = flow.stopSeconds;
-        const double flowReceiverStopSeconds = std::max(flow.stopSeconds, stopSeconds);
+        const double highPriorityBaseIntervalSeconds =
+            static_cast<double>(flow.packetSizeBytes) * 8.0 /
+            std::max(1.0, static_cast<double>(flow.reservedBandwidthKbps) * 1000.0);
+        const double highPriorityWorstCaseSendSeconds =
+            flow.maxPackets <= 1
+                ? 1e-6
+                : (static_cast<double>(flow.maxPackets - 1) * highPriorityBaseIntervalSeconds *
+                       (1.0 + (enableHighPrioritySendJitter ? highPrioritySendJitterFraction : 0.0)) +
+                   1e-6);
+        const double flowDataStopSeconds =
+            std::max(flow.stopSeconds, flowDataStartSeconds + highPriorityWorstCaseSendSeconds);
+        const double flowReceiverStopSeconds = std::max(flowDataStopSeconds, stopSeconds);
 
         flow.senderRsvp->SetStartTime(Seconds(flowControlStartSeconds));
         flow.senderRsvp->SetStopTime(Seconds(flowReceiverStopSeconds + highPriorityRsvpReceiverDrainSeconds));
@@ -4174,6 +4607,9 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.client->SetAttribute("MrGroupId", UintegerValue(flow.mrGroupId));
         // 由 RsvpTaggedUdpClient 按"已建立路径数"自适应副本数，避免在路径未就绪时盲目多副本突发。
         flow.client->SetAttribute("MrReplicaCount", UintegerValue(0));
+        flow.client->SetAttribute("MaxPackets", UintegerValue(flow.maxPackets));
+        flow.client->SetAttribute("EnableSendJitter", BooleanValue(enableHighPrioritySendJitter));
+        flow.client->SetAttribute("SendJitterFraction", DoubleValue(highPrioritySendJitterFraction));
         flow.client->SetRsvpApp(flow.senderRsvp);
         srcNode->AddApplication(flow.client);
         flow.client->SetStartTime(Seconds(flowDataStartSeconds));
@@ -4182,6 +4618,20 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
 
         for (uint32_t pathId = 1; pathId <= flow.pathCount; ++pathId)
         {
+            auto sourceIt = flow.pathSourceById.find(pathId);
+            const HighPriorityMrPathSource highPrioritySource =
+                sourceIt == flow.pathSourceById.end() ? HighPriorityMrPathSource::UNKNOWN : sourceIt->second;
+            auto providerSourceIt = flow.providerInternalSourceById.find(pathId);
+            const std::string providerSourceText =
+                providerSourceIt == flow.providerInternalSourceById.end()
+                    ? ToString(OspfRsvpPathSource::UNKNOWN)
+                    : ToString(providerSourceIt->second);
+            if (!IsStrictOspfAcceptablePathSource(highPrioritySource,
+                                                  providerSourceText,
+                                                  allowTopologyFallbackMrPaths))
+            {
+                continue;
+            }
             const auto entries = flow.provider->GetMrPathEntries(flow.srcNodeId, flow.dstNodeId, pathId);
             if (entries.empty())
             {
@@ -4229,9 +4679,7 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
 
         flow.installResult.installedPathCount = static_cast<uint32_t>(flow.installResult.installedPathIds.size());
         flow.installResult.realDistinctPathCount = flow.installResult.installedPathCount;
-        flow.installResult.success = flow.installResult.installedPathCount >= 1;
-        flow.installResult.reason = flow.installResult.success ? "高优先级设备层MR-RSVP路径/QoS状态安装成功"
-                                                               : "没有成功安装任何设备层MR-RSVP路径/QoS状态";
+        ApplyHighPriorityEffectiveModeFromInstalledPathCount(flow);
         if (flow.installResult.success)
         {
             ++successCount;
@@ -4261,6 +4709,7 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
                 << " 数据端口 dataPort=" << flow.dataPort
                 << " 安装是否成功 installSuccess=" << (flow.installResult.success ? "true" : "false")
                 << " 已安装路径数量 installedPathCount=" << flow.installResult.installedPathCount
+                << " effectiveMode=" << ToString(flow.effectiveMode)
                 << " 原因 reason=" << flow.installResult.reason << "\n";
             for (const auto& [pathId, nodes] : flow.pathNodesById)
             {
@@ -4273,7 +4722,22 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
                     }
                     out << nodes[i];
                 }
-                out << "\n";
+                auto sourceIt = flow.pathSourceById.find(pathId);
+                const HighPriorityMrPathSource source =
+                    sourceIt == flow.pathSourceById.end() ? HighPriorityMrPathSource::UNKNOWN : sourceIt->second;
+                auto providerSourceIt = flow.providerInternalSourceById.find(pathId);
+                const OspfRsvpPathSource providerSource =
+                    providerSourceIt == flow.providerInternalSourceById.end()
+                        ? OspfRsvpPathSource::UNKNOWN
+                        : providerSourceIt->second;
+                auto providerReasonIt = flow.providerBuildReasonById.find(pathId);
+                const std::string providerReason =
+                    providerReasonIt == flow.providerBuildReasonById.end()
+                        ? ""
+                        : providerReasonIt->second;
+                out << " pathSource=" << ToString(source)
+                    << " providerInternalSource=" << ToString(providerSource)
+                    << " providerBuildReason=" << providerReason << "\n";
             }
             for (const auto& [pathId, childSessionId] : flow.installResult.childSessionIdByPathId)
             {
@@ -4296,6 +4760,8 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
                                              double startSeconds,
                                              double stopSeconds,
                                              double highPriorityReceiverDrainSeconds,
+                                             bool enableHighPrioritySendJitter,
+                                             double highPrioritySendJitterFraction,
                                              const std::filesystem::path& summaryPath)
 {
     uint32_t successCount = 0;
@@ -4303,6 +4769,7 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
 
     for (auto& flow : mixedApps.highPriorityFlows)
     {
+        flow.effectiveMode = HighPriorityEffectiveMode::DISABLED_OSPF_ONLY;
         Ptr<Node> srcNode = FindNodeByIdLocal(allNodes, flow.srcNodeId);
         Ptr<Node> dstNode = FindNodeByIdLocal(allNodes, flow.dstNodeId);
         if (!srcNode || !dstNode)
@@ -4320,7 +4787,12 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
         flow.installResult.childSessionIdByPathId.clear();
         flow.installResult.installedHops.clear();
         flow.pathNodesById.clear();
+        flow.pathSourceById.clear();
+        flow.providerInternalSourceById.clear();
+        flow.providerBuildReasonById.clear();
+        flow.pathCandidates.clear();
         flow.qosNodeIds.clear();
+        flow.effectiveMode = HighPriorityEffectiveMode::DISABLED_OSPF_ONLY;
 
         flow.receiver = CreateObject<RsvpMrUdpReceiver>();
         flow.receiver->SetAttribute("ListenPort", UintegerValue(flow.dataPort));
@@ -4328,8 +4800,18 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
         dstNode->AddApplication(flow.receiver);
         const double flowControlStartSeconds = std::max(startSeconds, flow.startSeconds);
         const double flowDataStartSeconds = flow.startSeconds;
-        const double flowDataStopSeconds = flow.stopSeconds;
-        const double flowReceiverStopSeconds = std::max(flow.stopSeconds, stopSeconds);
+        const double highPriorityBaseIntervalSeconds =
+            static_cast<double>(flow.packetSizeBytes) * 8.0 /
+            std::max(1.0, static_cast<double>(flow.reservedBandwidthKbps) * 1000.0);
+        const double highPriorityWorstCaseSendSeconds =
+            flow.maxPackets <= 1
+                ? 1e-6
+                : (static_cast<double>(flow.maxPackets - 1) * highPriorityBaseIntervalSeconds *
+                       (1.0 + (enableHighPrioritySendJitter ? highPrioritySendJitterFraction : 0.0)) +
+                   1e-6);
+        const double flowDataStopSeconds =
+            std::max(flow.stopSeconds, flowDataStartSeconds + highPriorityWorstCaseSendSeconds);
+        const double flowReceiverStopSeconds = std::max(flowDataStopSeconds, stopSeconds);
 
         flow.receiver->SetStartTime(Seconds(flowControlStartSeconds));
         flow.receiver->SetStopTime(Seconds(flowReceiverStopSeconds + highPriorityReceiverDrainSeconds));
@@ -4348,13 +4830,16 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
         flow.client->SetAttribute("EnableMrRsvp", BooleanValue(false));
         flow.client->SetAttribute("MrGroupId", UintegerValue(flow.mrGroupId));
         flow.client->SetAttribute("MrReplicaCount", UintegerValue(1));
+        flow.client->SetAttribute("MaxPackets", UintegerValue(flow.maxPackets));
+        flow.client->SetAttribute("EnableSendJitter", BooleanValue(enableHighPrioritySendJitter));
+        flow.client->SetAttribute("SendJitterFraction", DoubleValue(highPrioritySendJitterFraction));
         srcNode->AddApplication(flow.client);
         flow.client->SetStartTime(Seconds(flowDataStartSeconds));
         flow.client->SetStopTime(Seconds(flowDataStopSeconds));
         mixedApps.rsvpClientApps.Add(flow.client);
 
         flow.installResult.success = true;
-        flow.installResult.reason = "MR-RSVP关闭：仅安装RsvpTaggedUdpClient/RsvpMrUdpReceiver数据应用，数据按OSPF路由转发";
+        flow.installResult.reason = GetHighPriorityEffectiveModeReason(flow.effectiveMode);
         ++successCount;
     }
 
@@ -4376,6 +4861,7 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
                 << " SessionId=" << flow.sessionId
                 << " 数据端口 dataPort=" << flow.dataPort
                 << " 安装是否成功 installSuccess=" << (flow.installResult.success ? "true" : "false")
+                << " effectiveMode=" << ToString(flow.effectiveMode)
                 << " 原因 reason=" << flow.installResult.reason << "\n";
         }
     }
@@ -4709,6 +5195,1088 @@ WritePerFlowE2eStatsCsv(const std::filesystem::path& outputPath,
     for (const auto& flow : normalFlows)
     {
         writeFlow(flow);
+    }
+}
+
+std::string
+JoinUint32Vector(const std::vector<uint32_t>& values)
+{
+    if (values.empty())
+    {
+        return "none";
+    }
+    std::ostringstream oss;
+    for (size_t i = 0; i < values.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << ",";
+        }
+        oss << values[i];
+    }
+    return oss.str();
+}
+
+std::string
+JoinChildSessionIdsByPathId(const std::map<uint32_t, uint32_t>& childSessionIdByPathId)
+{
+    if (childSessionIdByPathId.empty())
+    {
+        return "none";
+    }
+    std::ostringstream oss;
+    bool first = true;
+    for (const auto& [pathId, childSessionId] : childSessionIdByPathId)
+    {
+        if (!first)
+        {
+            oss << ",";
+        }
+        first = false;
+        oss << pathId << ":" << childSessionId;
+    }
+    return oss.str();
+}
+
+std::string
+JoinPathSourcesByPathId(const std::map<uint32_t, HighPriorityMrPathSource>& pathSourceById)
+{
+    if (pathSourceById.empty())
+    {
+        return "none";
+    }
+    std::ostringstream oss;
+    bool first = true;
+    for (const auto& [pathId, source] : pathSourceById)
+    {
+        if (!first)
+        {
+            oss << ",";
+        }
+        first = false;
+        oss << pathId << ":" << ToString(source);
+    }
+    return oss.str();
+}
+
+std::string
+JoinProviderInternalSourcesByPathId(
+    const std::map<uint32_t, OspfRsvpPathSource>& providerInternalSourceById)
+{
+    if (providerInternalSourceById.empty())
+    {
+        return "none";
+    }
+    std::ostringstream oss;
+    bool first = true;
+    for (const auto& [pathId, source] : providerInternalSourceById)
+    {
+        if (!first)
+        {
+            oss << ",";
+        }
+        first = false;
+        oss << pathId << ":" << ToString(source);
+    }
+    return oss.str();
+}
+
+std::string
+JoinCandidatePathSources(const std::vector<HighPriorityMrPathCandidateRecord>& candidates)
+{
+    if (candidates.empty())
+    {
+        return "none";
+    }
+    std::ostringstream oss;
+    bool first = true;
+    for (const auto& candidate : candidates)
+    {
+        if (!first)
+        {
+            oss << ",";
+        }
+        first = false;
+        oss << candidate.pathId << ":" << ToString(candidate.pathSource);
+    }
+    return oss.str();
+}
+
+std::string
+JoinCandidateProviderInternalSources(const std::vector<HighPriorityMrPathCandidateRecord>& candidates)
+{
+    std::ostringstream oss;
+    bool first = true;
+    for (const auto& candidate : candidates)
+    {
+        if (candidate.providerInternalSource.empty() ||
+            candidate.providerInternalSource == ToString(OspfRsvpPathSource::UNKNOWN))
+        {
+            continue;
+        }
+        if (!first)
+        {
+            oss << ",";
+        }
+        first = false;
+        oss << candidate.pathId << ":" << candidate.providerInternalSource;
+    }
+    return first ? "none" : oss.str();
+}
+
+std::string
+JoinRejectedCandidatePathIds(const std::vector<HighPriorityMrPathCandidateRecord>& candidates)
+{
+    std::ostringstream oss;
+    bool first = true;
+    for (const auto& candidate : candidates)
+    {
+        if (candidate.acceptedForDataPlane)
+        {
+            continue;
+        }
+        if (!first)
+        {
+            oss << ",";
+        }
+        first = false;
+        oss << candidate.pathId;
+    }
+    return first ? "none" : oss.str();
+}
+
+std::string
+JoinRejectedCandidatePathReasons(const std::vector<HighPriorityMrPathCandidateRecord>& candidates)
+{
+    std::ostringstream oss;
+    bool first = true;
+    for (const auto& candidate : candidates)
+    {
+        if (candidate.acceptedForDataPlane)
+        {
+            continue;
+        }
+        if (!first)
+        {
+            oss << ",";
+        }
+        first = false;
+        oss << candidate.pathId << ":" << candidate.rejectReason;
+    }
+    return first ? "none" : oss.str();
+}
+
+std::string
+JoinPathNodesForDiagnostics(const std::vector<uint32_t>& nodes)
+{
+    if (nodes.empty())
+    {
+        return "";
+    }
+    std::ostringstream oss;
+    for (size_t i = 0; i < nodes.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << "->";
+        }
+        oss << nodes[i];
+    }
+    return oss.str();
+}
+
+std::pair<uint32_t, uint32_t>
+MakeUndirectedEdgeKey(uint32_t a, uint32_t b)
+{
+    return {std::min(a, b), std::max(a, b)};
+}
+
+std::set<std::pair<uint32_t, uint32_t>>
+BuildPathEdgeSetForDiagnostics(const std::vector<uint32_t>& nodes, bool islOnly, uint32_t satelliteCount)
+{
+    std::set<std::pair<uint32_t, uint32_t>> edges;
+    for (size_t i = 0; i + 1 < nodes.size(); ++i)
+    {
+        const uint32_t a = nodes[i];
+        const uint32_t b = nodes[i + 1];
+        if (islOnly && (a >= satelliteCount || b >= satelliteCount))
+        {
+            continue;
+        }
+        edges.insert(MakeUndirectedEdgeKey(a, b));
+    }
+    return edges;
+}
+
+std::string
+JoinPathEdgesForDiagnostics(const std::set<std::pair<uint32_t, uint32_t>>& edges)
+{
+    if (edges.empty())
+    {
+        return "";
+    }
+    std::ostringstream oss;
+    bool first = true;
+    for (const auto& edge : edges)
+    {
+        if (!first)
+        {
+            oss << "|";
+        }
+        first = false;
+        oss << edge.first << "-" << edge.second;
+    }
+    return oss.str();
+}
+
+uint32_t
+CountPathEdgeOverlap(const std::set<std::pair<uint32_t, uint32_t>>& lhs,
+                     const std::set<std::pair<uint32_t, uint32_t>>& rhs)
+{
+    uint32_t overlap = 0;
+    for (const auto& edge : lhs)
+    {
+        if (rhs.count(edge) != 0)
+        {
+            ++overlap;
+        }
+    }
+    return overlap;
+}
+
+void
+WriteHighPriorityMrPathDiffCsv(const std::filesystem::path& outputPath,
+                               const std::vector<HighPriorityRsvpFlowContext>& flows,
+                               uint32_t satelliteCount)
+{
+    std::filesystem::create_directories(outputPath.parent_path());
+    std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        std::cerr << "无法写入MR-RSVP路径差异诊断CSV文件: " << outputPath << std::endl;
+        return;
+    }
+
+    out << "businessId,flowId,pathId,pathSource,providerInternalSource,providerBuildReason,"
+        << "acceptedForDataPlane,rejectReason,nodes,edgeSet,islEdgeSet,egressNodeId,"
+        << "nodeCount,edgeCount,identicalToPath1,identicalToAnyPreviousPath,"
+        << "overlapEdgesWithPath1,overlapRatioWithPath1,"
+        << "maxOverlapEdgesWithPrevious,maxOverlapRatioWithPrevious\n";
+
+    for (const auto& flow : flows)
+    {
+        std::vector<HighPriorityMrPathCandidateRecord> installedPathFallbackCandidates;
+        if (flow.pathCandidates.empty())
+        {
+            for (const auto& [pathId, nodes] : flow.pathNodesById)
+            {
+                HighPriorityMrPathCandidateRecord candidate;
+                candidate.pathId = pathId;
+                auto sourceIt = flow.pathSourceById.find(pathId);
+                candidate.pathSource =
+                    sourceIt == flow.pathSourceById.end() ? HighPriorityMrPathSource::UNKNOWN : sourceIt->second;
+                auto providerSourceIt = flow.providerInternalSourceById.find(pathId);
+                candidate.providerInternalSource =
+                    providerSourceIt == flow.providerInternalSourceById.end()
+                        ? ToString(OspfRsvpPathSource::UNKNOWN)
+                        : ToString(providerSourceIt->second);
+                auto providerReasonIt = flow.providerBuildReasonById.find(pathId);
+                candidate.providerBuildReason =
+                    providerReasonIt == flow.providerBuildReasonById.end() ? "" : providerReasonIt->second;
+                candidate.nodes = nodes;
+                candidate.acceptedForDataPlane = true;
+                installedPathFallbackCandidates.push_back(candidate);
+            }
+        }
+        const auto& candidates =
+            flow.pathCandidates.empty() ? installedPathFallbackCandidates : flow.pathCandidates;
+        const std::vector<uint32_t>* path1Nodes = nullptr;
+        for (const auto& candidate : candidates)
+        {
+            if (candidate.pathId == 1)
+            {
+                path1Nodes = &candidate.nodes;
+                break;
+            }
+        }
+        if (!path1Nodes)
+        {
+            auto path1It = flow.pathNodesById.find(1);
+            if (path1It != flow.pathNodesById.end())
+            {
+                path1Nodes = &path1It->second;
+            }
+        }
+        const auto path1IslEdges = path1Nodes
+                                       ? BuildPathEdgeSetForDiagnostics(*path1Nodes, true, satelliteCount)
+                                       : std::set<std::pair<uint32_t, uint32_t>>{};
+
+        std::map<uint32_t, std::set<std::pair<uint32_t, uint32_t>>> previousIslEdgesByPathId;
+        for (const auto& candidate : candidates)
+        {
+            const uint32_t pathId = candidate.pathId;
+            const auto& nodes = candidate.nodes;
+            const auto edgeSet = BuildPathEdgeSetForDiagnostics(nodes, false, satelliteCount);
+            const auto islEdgeSet = BuildPathEdgeSetForDiagnostics(nodes, true, satelliteCount);
+            const uint32_t edgeCount = nodes.size() >= 2 ? static_cast<uint32_t>(nodes.size() - 1) : 0;
+            const std::string egressNodeId =
+                nodes.size() >= 2 ? std::to_string(nodes[nodes.size() - 2]) : "";
+
+            std::string identicalToPath1 = "false";
+            if (pathId == 1)
+            {
+                identicalToPath1 = "self";
+            }
+            else if (path1Nodes && nodes == *path1Nodes)
+            {
+                identicalToPath1 = "true";
+            }
+
+            bool identicalToAnyPreviousPath = false;
+            uint32_t maxOverlapEdgesWithPrevious = 0;
+            double maxOverlapRatioWithPrevious = 0.0;
+            for (const auto& prevCandidate : candidates)
+            {
+                const uint32_t prevPathId = prevCandidate.pathId;
+                if (prevPathId >= pathId)
+                {
+                    break;
+                }
+                if (prevCandidate.nodes == nodes)
+                {
+                    identicalToAnyPreviousPath = true;
+                }
+                auto prevEdgesIt = previousIslEdgesByPathId.find(prevPathId);
+                if (prevEdgesIt != previousIslEdgesByPathId.end())
+                {
+                    const uint32_t overlap = CountPathEdgeOverlap(islEdgeSet, prevEdgesIt->second);
+                    const double ratio = islEdgeSet.empty()
+                                             ? 0.0
+                                             : static_cast<double>(overlap) /
+                                                   static_cast<double>(islEdgeSet.size());
+                    maxOverlapEdgesWithPrevious = std::max(maxOverlapEdgesWithPrevious, overlap);
+                    maxOverlapRatioWithPrevious = std::max(maxOverlapRatioWithPrevious, ratio);
+                }
+            }
+
+            const uint32_t overlapEdgesWithPath1 =
+                path1Nodes ? CountPathEdgeOverlap(islEdgeSet, path1IslEdges) : 0;
+            const double overlapRatioWithPath1 =
+                (path1Nodes && !islEdgeSet.empty())
+                    ? static_cast<double>(overlapEdgesWithPath1) /
+                          static_cast<double>(islEdgeSet.size())
+                    : 0.0;
+
+            out << flow.businessId << ','
+                << flow.flowId << ','
+                << pathId << ','
+                << ToString(candidate.pathSource) << ','
+                << candidate.providerInternalSource << ','
+                << CsvEscape(candidate.providerBuildReason) << ','
+                << (candidate.acceptedForDataPlane ? "true" : "false") << ','
+                << CsvEscape(candidate.rejectReason) << ','
+                << CsvEscape(JoinPathNodesForDiagnostics(nodes)) << ','
+                << CsvEscape(JoinPathEdgesForDiagnostics(edgeSet)) << ','
+                << CsvEscape(JoinPathEdgesForDiagnostics(islEdgeSet)) << ','
+                << egressNodeId << ','
+                << nodes.size() << ','
+                << edgeCount << ','
+                << identicalToPath1 << ','
+                << (identicalToAnyPreviousPath ? "true" : "false") << ','
+                << overlapEdgesWithPath1 << ','
+                << std::fixed << std::setprecision(6) << overlapRatioWithPath1 << ','
+                << maxOverlapEdgesWithPrevious << ','
+                << std::fixed << std::setprecision(6) << maxOverlapRatioWithPrevious
+                << '\n';
+
+            previousIslEdgesByPathId[pathId] = islEdgeSet;
+        }
+    }
+}
+
+void
+WriteHighPriorityMrRsvpModeSummary(const std::filesystem::path& outputPath,
+                                   bool enableMrRsvp,
+                                   uint32_t requestedPathCount,
+                                   bool allowTopologyFallbackMrPaths,
+                                   const std::vector<HighPriorityRsvpFlowContext>& flows)
+{
+    std::filesystem::create_directories(outputPath.parent_path());
+    std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        std::cerr << "无法写入MR-RSVP模式总结文件: " << outputPath << std::endl;
+        return;
+    }
+
+    out << "[HighPriorityMrRsvpModeSummary]\n";
+    out << "enableMrRsvp=" << (enableMrRsvp ? "true" : "false") << "\n";
+    out << "requestedPathCount=" << requestedPathCount << "\n";
+    out << "allowTopologyFallbackMrPaths="
+        << (allowTopologyFallbackMrPaths ? "true" : "false") << "\n";
+    out << "flowCount=" << flows.size() << "\n";
+    out << "----\n";
+
+    for (const auto& flow : flows)
+    {
+        const uint64_t originalTxPackets =
+            flow.client ? flow.client->GetOriginalTxPackets() : 0;
+        const uint64_t replicaTxPackets =
+            flow.client ? flow.client->GetReplicaTxPackets() : 0;
+        const uint64_t uniqueRxPackets =
+            flow.receiver ? flow.receiver->GetUniqueRx() : 0;
+        const uint64_t duplicateRxPackets =
+            flow.receiver ? flow.receiver->GetDuplicateRx() : 0;
+        const uint64_t totalReplicaRxPackets =
+            flow.receiver ? flow.receiver->GetTotalRx() : 0;
+
+        std::vector<std::string> sanityReasons;
+        std::string sanityCheckStatus = "PASS";
+        std::string replicaMatchesInstalledPathCount = "true";
+        const uint32_t installedPathCount = flow.installResult.installedPathCount;
+
+        auto addFail = [&sanityReasons, &sanityCheckStatus](const std::string& reason) {
+            sanityCheckStatus = "FAIL";
+            sanityReasons.push_back(reason);
+        };
+        auto addWarn = [&sanityReasons, &sanityCheckStatus](const std::string& reason) {
+            if (sanityCheckStatus != "FAIL")
+            {
+                sanityCheckStatus = "WARN";
+            }
+            sanityReasons.push_back(reason);
+        };
+
+        if (!enableMrRsvp)
+        {
+            if (installedPathCount != 0)
+            {
+                addFail("enableMrRsvp=false but installedPathCount is not 0");
+            }
+            if (flow.effectiveMode != HighPriorityEffectiveMode::DISABLED_OSPF_ONLY)
+            {
+                addFail("enableMrRsvp=false but effectiveMode is not DISABLED_OSPF_ONLY");
+            }
+            if (replicaTxPackets != originalTxPackets)
+            {
+                replicaMatchesInstalledPathCount = "false";
+                addFail("enableMrRsvp=false but replicaTxPackets != originalTxPackets");
+            }
+            if (duplicateRxPackets != 0)
+            {
+                addWarn("enableMrRsvp=false observed duplicateRxPackets > 0");
+            }
+        }
+        else
+        {
+            if (installedPathCount < 1)
+            {
+                addFail("enableMrRsvp=true but installedPathCount < 1");
+            }
+            if (installedPathCount > requestedPathCount)
+            {
+                addFail("installedPathCount > requestedPathCount");
+            }
+
+            const HighPriorityEffectiveMode expectedMode =
+                GetHighPriorityEffectiveModeForInstalledPathCount(installedPathCount);
+            if (flow.effectiveMode != expectedMode)
+            {
+                addFail("effectiveMode does not match installedPathCount");
+            }
+
+            if (originalTxPackets == 0)
+            {
+                replicaMatchesInstalledPathCount = "not_applicable";
+                addWarn("originalTxPackets is 0; replica check not_applicable");
+            }
+            else if (replicaTxPackets != originalTxPackets * installedPathCount)
+            {
+                replicaMatchesInstalledPathCount = "false";
+                addFail("replicaTxPackets != originalTxPackets * installedPathCount");
+            }
+
+            if (!allowTopologyFallbackMrPaths)
+            {
+                for (const auto& [pathId, source] : flow.pathSourceById)
+                {
+                    if (source == HighPriorityMrPathSource::PROVIDER_TOPOLOGY_FALLBACK ||
+                        source == HighPriorityMrPathSource::ISL_BFS_FALLBACK)
+                    {
+                        addFail("topology fallback path installed while allowTopologyFallbackMrPaths=false pathId=" +
+                                std::to_string(pathId));
+                    }
+                }
+            }
+        }
+
+        std::ostringstream reasonOss;
+        if (sanityReasons.empty())
+        {
+            reasonOss << "none";
+        }
+        else
+        {
+            for (size_t i = 0; i < sanityReasons.size(); ++i)
+            {
+                if (i != 0)
+                {
+                    reasonOss << "; ";
+                }
+                reasonOss << sanityReasons[i];
+            }
+        }
+
+        if (sanityCheckStatus != "PASS")
+        {
+            std::cerr << "[MR-RSVP-MODE-SANITY] flowId=" << flow.flowId
+                      << " status=" << sanityCheckStatus
+                      << " reason=" << reasonOss.str() << std::endl;
+        }
+
+        out << "businessId=" << flow.businessId << "\n";
+        out << "flowId=" << flow.flowId << "\n";
+        out << "srcNodeId=" << flow.srcNodeId << "\n";
+        out << "dstNodeId=" << flow.dstNodeId << "\n";
+        out << "requestedPathCount=" << flow.installResult.requestedPathCount << "\n";
+        out << "installedPathCount=" << installedPathCount << "\n";
+        out << "effectiveMode=" << ToString(flow.effectiveMode) << "\n";
+        out << "installedPathIds=" << JoinUint32Vector(flow.installResult.installedPathIds) << "\n";
+        out << "pathSources=" << JoinPathSourcesByPathId(flow.pathSourceById) << "\n";
+        out << "providerInternalSources="
+            << JoinProviderInternalSourcesByPathId(flow.providerInternalSourceById) << "\n";
+        out << "candidatePathSources=" << JoinCandidatePathSources(flow.pathCandidates) << "\n";
+        out << "candidateProviderInternalSources="
+            << JoinCandidateProviderInternalSources(flow.pathCandidates) << "\n";
+        out << "rejectedPathIds=" << JoinRejectedCandidatePathIds(flow.pathCandidates) << "\n";
+        out << "rejectedPathReasons=" << JoinRejectedCandidatePathReasons(flow.pathCandidates) << "\n";
+        out << "childSessionIds="
+            << JoinChildSessionIdsByPathId(flow.installResult.childSessionIdByPathId) << "\n";
+        out << "installSuccess=" << (flow.installResult.success ? "true" : "false") << "\n";
+        out << "reason=" << flow.installResult.reason << "\n";
+        out << "originalTxPackets=" << originalTxPackets << "\n";
+        out << "replicaTxPackets=" << replicaTxPackets << "\n";
+        out << "uniqueRxPackets=" << uniqueRxPackets << "\n";
+        out << "duplicateRxPackets=" << duplicateRxPackets << "\n";
+        out << "totalReplicaRxPackets=" << totalReplicaRxPackets << "\n";
+        out << "replicaMatchesInstalledPathCount=" << replicaMatchesInstalledPathCount << "\n";
+        out << "sanityCheckStatus=" << sanityCheckStatus << "\n";
+        out << "sanityCheckReason=" << reasonOss.str() << "\n";
+        out << "----\n";
+    }
+}
+
+void
+WriteHighPriorityOspfControlPlaneGraphDebug(
+    const std::filesystem::path& outputPath,
+    const std::vector<HighPriorityRsvpFlowContext>& flows)
+{
+    std::filesystem::create_directories(outputPath.parent_path());
+    std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        std::cerr << "无法写入OSPF控制平面图诊断文件: " << outputPath << std::endl;
+        return;
+    }
+
+    out << "[HighPriorityOspfControlPlaneGraphDebug]\n";
+    out << "flowCount=" << flows.size() << "\n";
+    out << "source=OspfApp::ExportOspfControlPlaneGraph Router-LSA type-1 links\n";
+    out << "physicalTopologyUsed=false\n";
+    out << "----\n";
+
+    for (const auto& flow : flows)
+    {
+        out << "[flow]\n";
+        out << "businessId=" << flow.businessId << "\n";
+        out << "flowId=" << flow.flowId << "\n";
+        out << "srcNodeId=" << flow.srcNodeId << "\n";
+        out << "dstNodeId=" << flow.dstNodeId << "\n";
+        if (!flow.provider)
+        {
+            out << "providerMissing=true\n";
+            out << "primaryPathMissing=true\n";
+            out << "reason=flow has no OspfRsvpRouteProvider\n";
+            out << "----\n";
+            continue;
+        }
+
+        std::vector<uint32_t> primaryPath;
+        auto installedPrimaryIt = flow.pathNodesById.find(1);
+        if (installedPrimaryIt != flow.pathNodesById.end())
+        {
+            primaryPath = installedPrimaryIt->second;
+        }
+        else
+        {
+            for (const auto& candidate : flow.pathCandidates)
+            {
+                if (candidate.pathId == 1)
+                {
+                    primaryPath = candidate.nodes;
+                    break;
+                }
+            }
+        }
+
+        if (primaryPath.empty())
+        {
+            out << "providerMissing=false\n";
+            out << "primaryPathMissing=true\n";
+            out << "reason=no installed or candidate pathId=1 primary path\n";
+            out << "----\n";
+            continue;
+        }
+
+        out << "providerMissing=false\n";
+        out << "primaryPathMissing=false\n";
+        out << flow.provider->BuildOspfControlPlaneGraphDebugReport(flow.srcNodeId,
+                                                                    flow.dstNodeId,
+                                                                    primaryPath);
+        out << "----\n";
+    }
+}
+
+std::string
+JoinNodePathForOspfDebug(const std::vector<uint32_t>& nodes)
+{
+    if (nodes.empty())
+    {
+        return "none";
+    }
+    std::ostringstream oss;
+    for (size_t i = 0; i < nodes.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << "->";
+        }
+        oss << nodes[i];
+    }
+    return oss.str();
+}
+
+std::string
+JoinEdgeListForOspfDebug(const std::vector<std::pair<uint32_t, uint32_t>>& edges)
+{
+    if (edges.empty())
+    {
+        return "none";
+    }
+    std::ostringstream oss;
+    for (size_t i = 0; i < edges.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << ",";
+        }
+        oss << edges[i].first << "->" << edges[i].second;
+    }
+    return oss.str();
+}
+
+bool
+ComputeShortestPathOnAggregatedOspfGraph(
+    const std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>>& adjacency,
+    uint32_t srcNodeId,
+    uint32_t dstNodeId,
+    const std::set<std::pair<uint32_t, uint32_t>>& blockedEdges,
+    std::vector<uint32_t>& path,
+    uint32_t& cost)
+{
+    path.clear();
+    cost = 0;
+    const uint32_t inf = std::numeric_limits<uint32_t>::max() / 4;
+    std::map<uint32_t, uint32_t> dist;
+    std::map<uint32_t, uint32_t> prev;
+    for (const auto& [nodeId, neighbors] : adjacency)
+    {
+        dist[nodeId] = inf;
+        for (const auto& [neighborId, metric] : neighbors)
+        {
+            (void)metric;
+            dist[neighborId] = inf;
+        }
+    }
+    if (dist.find(srcNodeId) == dist.end() || dist.find(dstNodeId) == dist.end())
+    {
+        return false;
+    }
+
+    dist[srcNodeId] = 0;
+    std::priority_queue<std::pair<uint32_t, uint32_t>,
+                        std::vector<std::pair<uint32_t, uint32_t>>,
+                        std::greater<std::pair<uint32_t, uint32_t>>>
+        pq;
+    pq.push({0, srcNodeId});
+    while (!pq.empty())
+    {
+        const auto [currentCost, nodeId] = pq.top();
+        pq.pop();
+        if (currentCost != dist[nodeId])
+        {
+            continue;
+        }
+        if (nodeId == dstNodeId)
+        {
+            break;
+        }
+        auto it = adjacency.find(nodeId);
+        if (it == adjacency.end())
+        {
+            continue;
+        }
+        for (const auto& [neighborId, metric] : it->second)
+        {
+            if (blockedEdges.count({nodeId, neighborId}) != 0)
+            {
+                continue;
+            }
+            const uint32_t nextCost = currentCost + metric;
+            if (nextCost < dist[neighborId])
+            {
+                dist[neighborId] = nextCost;
+                prev[neighborId] = nodeId;
+                pq.push({nextCost, neighborId});
+            }
+        }
+    }
+    if (dist[dstNodeId] == inf)
+    {
+        return false;
+    }
+
+    std::vector<uint32_t> reversed;
+    for (uint32_t current = dstNodeId;; current = prev[current])
+    {
+        reversed.push_back(current);
+        if (current == srcNodeId)
+        {
+            break;
+        }
+        if (prev.find(current) == prev.end())
+        {
+            return false;
+        }
+    }
+    std::reverse(reversed.begin(), reversed.end());
+    path = reversed;
+    cost = dist[dstNodeId];
+    return true;
+}
+
+std::vector<OspfRsvpRouteProvider::OspfAlternateGraphEdge>
+BuildAggregatedOspfAlternateGraphEdgesForProvider(const NodeContainer& satellites)
+{
+    std::vector<std::pair<uint32_t, Ptr<OspfApp>>> ospfApps;
+    std::map<uint32_t, uint32_t> routerIdToNodeId;
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> node = satellites.Get(i);
+        Ptr<OspfApp> app = FindOspfApp(node);
+        if (!node || !app)
+        {
+            continue;
+        }
+        ospfApps.push_back({node->GetId(), app});
+        routerIdToNodeId[app->GetRouterId().Get()] = node->GetId();
+    }
+
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> edgeMetricByNodePair;
+    for (const auto& [_, app] : ospfApps)
+    {
+        for (const auto& edge : app->ExportOspfControlPlaneGraph())
+        {
+            if (edge.metric == 0 || edge.fromRouterId == edge.toRouterId)
+            {
+                continue;
+            }
+            auto fromIt = routerIdToNodeId.find(edge.fromRouterId);
+            auto toIt = routerIdToNodeId.find(edge.toRouterId);
+            if (fromIt == routerIdToNodeId.end() || toIt == routerIdToNodeId.end() ||
+                fromIt->second == toIt->second)
+            {
+                continue;
+            }
+
+            const auto key = std::make_pair(fromIt->second, toIt->second);
+            auto metricIt = edgeMetricByNodePair.find(key);
+            if (metricIt == edgeMetricByNodePair.end())
+            {
+                edgeMetricByNodePair[key] = edge.metric;
+            }
+            else
+            {
+                metricIt->second = std::min(metricIt->second, edge.metric);
+            }
+        }
+    }
+
+    std::vector<OspfRsvpRouteProvider::OspfAlternateGraphEdge> result;
+    result.reserve(edgeMetricByNodePair.size());
+    for (const auto& [key, metric] : edgeMetricByNodePair)
+    {
+        OspfRsvpRouteProvider::OspfAlternateGraphEdge edge;
+        edge.fromNodeId = key.first;
+        edge.toNodeId = key.second;
+        edge.metric = metric;
+        result.push_back(edge);
+    }
+    return result;
+}
+
+void
+WriteHighPriorityAggregatedOspfControlPlaneGraphDebug(
+    const std::filesystem::path& outputPath,
+    const NodeContainer& satellites,
+    uint32_t satelliteCount,
+    const std::vector<HighPriorityRsvpFlowContext>& flows)
+{
+    std::filesystem::create_directories(outputPath.parent_path());
+    std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        std::cerr << "无法写入聚合OSPF控制平面图诊断文件: " << outputPath << std::endl;
+        return;
+    }
+
+    std::vector<std::pair<uint32_t, Ptr<OspfApp>>> ospfApps;
+    std::map<uint32_t, uint32_t> routerIdToNodeId;
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> node = satellites.Get(i);
+        Ptr<OspfApp> app = FindOspfApp(node);
+        if (!node || !app)
+        {
+            continue;
+        }
+        ospfApps.push_back({node->GetId(), app});
+        routerIdToNodeId[app->GetRouterId().Get()] = node->GetId();
+    }
+
+    struct EdgeAggregate
+    {
+        uint32_t metric{0};
+        std::set<uint32_t> observedBy;
+        bool metricMismatch{false};
+    };
+    std::map<std::pair<uint32_t, uint32_t>, EdgeAggregate> edgeMap;
+    uint32_t appsWithNonEmptyGraph = 0;
+    uint32_t duplicateEdgeObservations = 0;
+    for (const auto& [observerNodeId, app] : ospfApps)
+    {
+        const auto exportedEdges = app->ExportOspfControlPlaneGraph();
+        if (!exportedEdges.empty())
+        {
+            ++appsWithNonEmptyGraph;
+        }
+        for (const auto& edge : exportedEdges)
+        {
+            if (edge.metric == 0 || edge.fromRouterId == edge.toRouterId)
+            {
+                continue;
+            }
+            auto fromIt = routerIdToNodeId.find(edge.fromRouterId);
+            auto toIt = routerIdToNodeId.find(edge.toRouterId);
+            if (fromIt == routerIdToNodeId.end() || toIt == routerIdToNodeId.end() ||
+                fromIt->second == toIt->second)
+            {
+                continue;
+            }
+            auto key = std::make_pair(fromIt->second, toIt->second);
+            auto& aggregate = edgeMap[key];
+            if (aggregate.observedBy.empty())
+            {
+                aggregate.metric = edge.metric;
+            }
+            else
+            {
+                ++duplicateEdgeObservations;
+                if (aggregate.metric != edge.metric)
+                {
+                    aggregate.metricMismatch = true;
+                    aggregate.metric = std::min(aggregate.metric, edge.metric);
+                }
+            }
+            aggregate.observedBy.insert(observerNodeId);
+        }
+    }
+
+    std::vector<AggregatedOspfControlPlaneEdge> edges;
+    std::set<uint32_t> graphNodes;
+    uint32_t metricMismatchEdges = 0;
+    std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> adjacency;
+    for (const auto& [key, aggregate] : edgeMap)
+    {
+        AggregatedOspfControlPlaneEdge edge;
+        edge.fromNodeId = key.first;
+        edge.toNodeId = key.second;
+        edge.metric = aggregate.metric;
+        edge.observedCount = static_cast<uint32_t>(aggregate.observedBy.size());
+        edge.metricMismatch = aggregate.metricMismatch;
+        if (edge.metricMismatch)
+        {
+            ++metricMismatchEdges;
+        }
+        std::ostringstream observed;
+        bool first = true;
+        for (uint32_t nodeId : aggregate.observedBy)
+        {
+            if (!first)
+            {
+                observed << "|";
+            }
+            first = false;
+            observed << nodeId;
+        }
+        edge.observedByNodeIds = observed.str();
+        edges.push_back(edge);
+        graphNodes.insert(edge.fromNodeId);
+        graphNodes.insert(edge.toNodeId);
+        adjacency[edge.fromNodeId].push_back({edge.toNodeId, edge.metric});
+    }
+
+    out << "[AggregatedOspfControlPlaneGraphDebug]\n";
+    out << "source=all satellite OspfApp::ExportOspfControlPlaneGraph Router-LSA type-1 links\n";
+    out << "physicalTopologyUsed=false\n";
+    out << "satelliteCount=" << satelliteCount << "\n";
+    out << "ospfAppCount=" << ospfApps.size() << "\n";
+    out << "appsWithNonEmptyGraph=" << appsWithNonEmptyGraph << "\n";
+    out << "globalOspfGraphNodeCount=" << graphNodes.size() << "\n";
+    out << "globalOspfGraphDirectedEdgeCount=" << edges.size() << "\n";
+    out << "duplicateEdgeObservations=" << duplicateEdgeObservations << "\n";
+    out << "metricMismatchEdges=" << metricMismatchEdges << "\n";
+    out << "----\n";
+
+    for (const auto& flow : flows)
+    {
+        std::vector<uint32_t> primaryPath;
+        auto installedPrimaryIt = flow.pathNodesById.find(1);
+        if (installedPrimaryIt != flow.pathNodesById.end())
+        {
+            primaryPath = installedPrimaryIt->second;
+        }
+        else
+        {
+            for (const auto& candidate : flow.pathCandidates)
+            {
+                if (candidate.pathId == 1)
+                {
+                    primaryPath = candidate.nodes;
+                    break;
+                }
+            }
+        }
+
+        const bool hasPrimaryEgress = primaryPath.size() >= 2;
+        const uint32_t primaryEgressNodeId =
+            hasPrimaryEgress ? primaryPath[primaryPath.size() - 2] : std::numeric_limits<uint32_t>::max();
+
+        std::set<std::pair<uint32_t, uint32_t>> primaryIslEdges;
+        std::vector<std::pair<uint32_t, uint32_t>> missingPrimaryEdges;
+        bool primaryPathEdgesPresent = !primaryPath.empty();
+        for (size_t i = 0; i + 1 < primaryPath.size(); ++i)
+        {
+            const uint32_t from = primaryPath[i];
+            const uint32_t to = primaryPath[i + 1];
+            if (from >= satelliteCount || to >= satelliteCount)
+            {
+                continue;
+            }
+            const auto edge = std::make_pair(from, to);
+            primaryIslEdges.insert(edge);
+            if (edgeMap.find(edge) == edgeMap.end())
+            {
+                primaryPathEdgesPresent = false;
+                missingPrimaryEdges.push_back(edge);
+            }
+        }
+
+        std::vector<uint32_t> shortestPath;
+        uint32_t shortestCost = 0;
+        const bool canReachPrimaryEgress =
+            hasPrimaryEgress &&
+            ComputeShortestPathOnAggregatedOspfGraph(adjacency,
+                                                     flow.srcNodeId,
+                                                     primaryEgressNodeId,
+                                                     {},
+                                                     shortestPath,
+                                                     shortestCost);
+
+        std::vector<uint32_t> alternatePath;
+        uint32_t alternateCost = 0;
+        const bool foundAlternate =
+            hasPrimaryEgress &&
+            ComputeShortestPathOnAggregatedOspfGraph(adjacency,
+                                                     flow.srcNodeId,
+                                                     primaryEgressNodeId,
+                                                     primaryIslEdges,
+                                                     alternatePath,
+                                                     alternateCost);
+
+        bool relaxationTried = false;
+        std::vector<std::pair<uint32_t, uint32_t>> relaxedEdges;
+        std::vector<uint32_t> relaxedPath;
+        uint32_t relaxedCost = 0;
+        if (!foundAlternate && hasPrimaryEgress)
+        {
+            relaxationTried = true;
+            std::set<std::pair<uint32_t, uint32_t>> currentBlocked = primaryIslEdges;
+            std::vector<std::pair<uint32_t, uint32_t>> restoreOrder(primaryIslEdges.begin(),
+                                                                     primaryIslEdges.end());
+            std::sort(restoreOrder.begin(), restoreOrder.end());
+            for (const auto& edge : restoreOrder)
+            {
+                currentBlocked.erase(edge);
+                relaxedEdges.push_back(edge);
+                if (ComputeShortestPathOnAggregatedOspfGraph(adjacency,
+                                                             flow.srcNodeId,
+                                                             primaryEgressNodeId,
+                                                             currentBlocked,
+                                                             relaxedPath,
+                                                             relaxedCost))
+                {
+                    break;
+                }
+            }
+        }
+
+        out << "[flow]\n";
+        out << "businessId=" << flow.businessId << "\n";
+        out << "flowId=" << flow.flowId << "\n";
+        out << "srcNodeId=" << flow.srcNodeId << "\n";
+        out << "dstNodeId=" << flow.dstNodeId << "\n";
+        out << "primaryPath=" << JoinNodePathForOspfDebug(primaryPath) << "\n";
+        out << "primaryEgressNodeId="
+            << (hasPrimaryEgress ? std::to_string(primaryEgressNodeId) : "none") << "\n";
+        out << "containsSrcNode=" << (graphNodes.count(flow.srcNodeId) ? "true" : "false") << "\n";
+        out << "containsPrimaryEgressNode="
+            << (hasPrimaryEgress && graphNodes.count(primaryEgressNodeId) ? "true" : "false") << "\n";
+        out << "containsDstNode=" << (graphNodes.count(flow.dstNodeId) ? "true" : "false")
+            << "\n";
+        out << "primaryPathEdgesPresent=" << (primaryPathEdgesPresent ? "true" : "false")
+            << "\n";
+        out << "missingPrimaryPathEdges=" << JoinEdgeListForOspfDebug(missingPrimaryEdges)
+            << "\n";
+        out << "shortestPathToPrimaryEgress=" << JoinNodePathForOspfDebug(shortestPath) << "\n";
+        out << "shortestPathCost="
+            << (canReachPrimaryEgress ? std::to_string(shortestCost) : "unreachable") << "\n";
+        out << "afterRemovingPrimaryPathEdgesFoundAlternate="
+            << (foundAlternate ? "true" : "false") << "\n";
+        out << "alternatePathAfterRemovingPrimaryEdges="
+            << JoinNodePathForOspfDebug(alternatePath) << "\n";
+        out << "alternateCost=" << (foundAlternate ? std::to_string(alternateCost) : "unreachable")
+            << "\n";
+        out << "relaxationTried=" << (relaxationTried ? "true" : "false") << "\n";
+        out << "relaxedEdges=" << JoinEdgeListForOspfDebug(relaxedEdges) << "\n";
+        out << "alternatePathAfterRelaxation=" << JoinNodePathForOspfDebug(relaxedPath) << "\n";
+        out << "reason="
+            << (foundAlternate ? "aggregated OSPF graph alternate exists after removing primary ISL edges"
+                               : (relaxedPath.empty()
+                                      ? "no alternate found on aggregated OSPF graph by diagnostic"
+                                      : "alternate found only after relaxing primary ISL edge constraints"))
+            << "\n";
+        out << "----\n";
     }
 }
 
@@ -5576,6 +7144,7 @@ main(int argc, char* argv[])
     uint32_t ospfMetricChangeHysteresisAbsolute = 2;    // OSPF度量变化的绝对值滞后阈值，单位为OSPF度量的最小增量（通常为1），用于避免频繁的小幅度度量变化引起路由震荡
     bool keepOspfAliveDuringBusiness = true;            // 是否在业务阶段保持OSPF应用运行；true表示安装MR-RSVP的同时继续运行OSPF以提供动态度量支持，false表示安装MR-RSVP后停止OSPF以简化网络状态并避免潜在的路由不稳定
     bool enableMrRsvp = true;                          // 是否启用MR-RSVP协议来支持高优先级流量；true表示安装RsvpApp并为高优先级流量配置MR路径和QoS预留，false表示不安装RsvpApp并让高优先级流量继续使用OSPF路径但通过RsvpTaggedUdpClient/RsvpMrUdpReceiver进行发送和接收以实现与启用MR-RSVP时相同的应用层接口
+    bool allowTopologyFallbackMrPaths = false;         // 是否允许provider/本地拓扑fallback路径进入真实MR-RSVP数据面；默认false表示仅作为诊断候选路径输出
     double mrRsvpStartTime = 31.0;                  // MR-RSVP安装/启动时间，默认在OSPF预热结束点启动，使RSVP先于业务发包建立控制面
     double mrRsvpStopTime = -1.0;                   // MR-RSVP停止时间，负值表示业务结束时停止；如果需要在业务阶段内测试MR-RSVP的停止行为，可以设置为一个具体的时间点，例如90.0秒
     uint32_t mrRsvpPathCount = 3;                   // 请求的MR-RSVP路径数量；新业务模型下高优先级任务默认使用3条MR-RSVP路径，既满足10Mbit/1s的带宽需求又提供基本的冗余保障
@@ -5591,6 +7160,10 @@ main(int argc, char* argv[])
     double normalUdpReceiverDrainSeconds = 5.0; // 普通UDP接收端额外保留时间，避免业务停止边界在途包被误判为丢包
     double simulateEndOverrideSeconds = -1.0; // 命令行覆盖业务阶段持续时间，小于0表示使用配置文件中的simulate_end
     uint32_t totalBusinessCountOverride = 0; // 0表示使用配置文件中的numBusinesses
+    bool enableNormalSendJitter = false;
+    double normalSendJitterFraction = 0.05;
+    bool enableHighPrioritySendJitter = false;
+    double highPrioritySendJitterFraction = 0.05;
 
     // [SCHEDULED-LINK-FAILURE] 默认在业务阶段按统一概率进行周期断链/恢复。
     bool enableScheduledLinkFailure = true;
@@ -5626,6 +7199,9 @@ main(int argc, char* argv[])
     cmd.AddValue("enableMrRsvp",
                  "Enable MR-RSVP protocol for high priority traffic. true: install RsvpApp/MR paths/QoS; false: keep OSPF and only use RsvpTaggedUdpClient/RsvpMrUdpReceiver for high priority data",
                  enableMrRsvp);
+    cmd.AddValue("allowTopologyFallbackMrPaths",
+                 "Allow provider/local topology fallback paths to enter real MR-RSVP data plane. Default false keeps them as diagnostics only",
+                 allowTopologyFallbackMrPaths);
     cmd.AddValue("mrRsvpStartTime",
                  "MR-RSVP install/start time; must be later than OSPF warmup",
                  mrRsvpStartTime);
@@ -5642,6 +7218,12 @@ main(int argc, char* argv[])
     cmd.AddValue("normalTaskPeriodSeconds",
                  "常态化任务周期/发送窗口 normalTaskPeriodSeconds，单位秒；默认100s，每颗卫星每周期产生1条业务流",
                  g_normalTaskPeriodSeconds);
+    cmd.AddValue("enableNormalSendJitter",
+                 "Enable per-packet proportional send jitter for normal MyUdpClient traffic",
+                 enableNormalSendJitter);
+    cmd.AddValue("normalSendJitterFraction",
+                 "Normal traffic send jitter fraction; 0.05 means +/-5%",
+                 normalSendJitterFraction);
     cmd.AddValue("highPriorityTaskSliceSizeBytes",
                  "高优先级任务切片大小 highPriorityTaskSliceSizeBytes，单位Byte；默认1000Byte",
                  g_highPriorityTaskSliceSizeBytes);
@@ -5660,6 +7242,12 @@ main(int argc, char* argv[])
     cmd.AddValue("highPriorityTaskBandwidthKbps",
                  "高优先级任务发送/预留带宽别名，等同于 highPriorityRsvpBandwidthKbps，单位Kbps",
                  highPriorityRsvpBandwidthKbps);
+    cmd.AddValue("enableHighPrioritySendJitter",
+                 "Enable per-packet proportional send jitter for high priority RsvpTaggedUdpClient traffic",
+                 enableHighPrioritySendJitter);
+    cmd.AddValue("highPrioritySendJitterFraction",
+                 "High priority traffic send jitter fraction; 0.05 means +/-5%",
+                 highPrioritySendJitterFraction);
     cmd.AddValue("highPriorityRsvpReceiverDrainSeconds",
                  "高优先级MR-RSVP接收端额外保留时间 highPriorityRsvpReceiverDrainSeconds，单位秒，用于排空在途副本和设备层队列",
                  highPriorityRsvpReceiverDrainSeconds);
@@ -5778,6 +7366,14 @@ main(int argc, char* argv[])
     {
         NS_FATAL_ERROR("链路断开周期参数非法：failurePeriodSeconds 必须大于0");
     }
+    if (normalSendJitterFraction < 0.0)
+    {
+        NS_FATAL_ERROR("普通业务发送抖动参数非法：normalSendJitterFraction 必须大于等于0");
+    }
+    if (highPrioritySendJitterFraction < 0.0)
+    {
+        NS_FATAL_ERROR("高优先级业务发送抖动参数非法：highPrioritySendJitterFraction 必须大于等于0");
+    }
 
     // 新业务模型：普通业务走 MyUdpClient/MyUdpServer；高优先级业务默认走MR-RSVP，
     // 当 enableMrRsvp=false 时只保留 RsvpTaggedUdpClient/RsvpMrUdpReceiver 数据收发，OSPF仍保留。
@@ -5817,6 +7413,7 @@ main(int argc, char* argv[])
         {
         std::cerr << "Error: " << e.what () << std::endl;
         }
+    CleanupStaleMrRsvpOutputFiles(dirName);
 
     // 1. 参数设置
     ConstellationConfig DGM;
@@ -6150,6 +7747,8 @@ main(int argc, char* argv[])
                      << "\n";
         taskModelOut << "normalCycleCount=" << normalCycleCount << "\n";
         taskModelOut << "normalFlowCount=" << normalCreated << "\n";
+        taskModelOut << "enableNormalSendJitter=" << (enableNormalSendJitter ? "true" : "false") << "\n";
+        taskModelOut << "normalSendJitterFraction=" << normalSendJitterFraction << "\n";
         taskModelOut << "highPriorityPeriodSeconds=" << g_highPriorityTaskPeriodSeconds << "\n";
         taskModelOut << "highPriorityDeadlineSeconds=" << g_highPriorityTaskDeadlineSeconds << "\n";
         taskModelOut << "highPriorityPacketsPerTask=" << g_highPriorityTaskPacketCount << "\n";
@@ -6158,6 +7757,10 @@ main(int argc, char* argv[])
                      << "\n";
         taskModelOut << "highPriorityRsvpBandwidthKbps=" << highPriorityRsvpBandwidthKbps << "\n";
         taskModelOut << "highPrioritySendDurationSeconds=" << highPrioritySendDurationSeconds << "\n";
+        taskModelOut << "enableHighPrioritySendJitter="
+                     << (enableHighPrioritySendJitter ? "true" : "false") << "\n";
+        taskModelOut << "highPrioritySendJitterFraction=" << highPrioritySendJitterFraction << "\n";
+        taskModelOut << "highPriorityMaxPacketsStrict=true\n";
         taskModelOut << "highPriorityCycleCount=" << highPriorityCycleCount << "\n";
         taskModelOut << "highPriorityFlowCount=" << highCreated << "\n";
         taskModelOut << "businessStartSeconds=" << businessStartOffsetSeconds << "\n";
@@ -6179,6 +7782,11 @@ main(int argc, char* argv[])
               << "，高优先级任务期限s=" << g_highPriorityTaskDeadlineSeconds
               << "，高优先级任务发送/预留带宽Mbps=" << highPriorityRequiredBandwidthMbps
               << "，高优先级任务发送持续时间s=" << highPrioritySendDurationSeconds
+              << "，普通业务发送抖动=" << (enableNormalSendJitter ? "true" : "false")
+              << "，普通业务发送抖动比例=" << normalSendJitterFraction
+              << "，高优先级发送抖动=" << (enableHighPrioritySendJitter ? "true" : "false")
+              << "，高优先级发送抖动比例=" << highPrioritySendJitterFraction
+              << "，高优先级严格MaxPackets=true"
               << "，MR-RSVP预留带宽按 highPriorityRsvpBandwidthKbps 设置" << std::endl;
 
     MixedBusinessApps mixedApps = InstallMixedBusinessApplications(businessesExt,
@@ -6195,7 +7803,9 @@ main(int argc, char* argv[])
                                                                 normalUdpRateCapMbps,
                                                                 normalUdpReceiverDrainSeconds,
                                                                 g_normalTaskSliceSizeBytes,
-                                                                g_highPriorityTaskSliceSizeBytes);
+                                                                g_highPriorityTaskSliceSizeBytes,
+                                                                enableNormalSendJitter,
+                                                                normalSendJitterFraction);
     ApplicationContainer serverApps = mixedApps.normalServerApps;
     ApplicationContainer clientApps = mixedApps.normalClientApps;
 
@@ -6465,6 +8075,9 @@ main(int argc, char* argv[])
     Simulator::Stop(Seconds(ospfWarmupSeconds));
     Simulator::Run();
 
+    const auto aggregatedOspfGraphEdgesForProvider =
+        BuildAggregatedOspfAlternateGraphEdgesForProvider(satellites);
+
     // ===== 高优先级应用安装 =====
     if (enableMrRsvp)
     {
@@ -6474,7 +8087,11 @@ main(int argc, char* argv[])
                                               mrRsvpStartTime,
                                               mrRsvpStopTime,
                                               highPriorityRsvpReceiverDrainSeconds,
-                                              dirName / "high_priority_mr_rsvp_install_summary.txt");
+                                              enableHighPrioritySendJitter,
+                                              highPrioritySendJitterFraction,
+                                              dirName / "high_priority_mr_rsvp_install_summary.txt",
+                                              allowTopologyFallbackMrPaths,
+                                              aggregatedOspfGraphEdgesForProvider);
     }
     else
     {
@@ -6483,6 +8100,8 @@ main(int argc, char* argv[])
                                                      mrRsvpStartTime,
                                                      mrRsvpStopTime,
                                                      highPriorityRsvpReceiverDrainSeconds,
+                                                     enableHighPrioritySendJitter,
+                                                     highPrioritySendJitterFraction,
                                                      dirName / "high_priority_tagged_udp_only_install_summary.txt");
     }
     // ===== 高优先级应用安装结束 =====
@@ -6575,7 +8194,8 @@ main(int argc, char* argv[])
             allNodes,
             rsvpQosState,
             fullFibResult.satelliteFlowtables,
-            dirName / "high_priority_mr_rsvp_dataplane_refresh.txt");
+            dirName / "high_priority_mr_rsvp_dataplane_refresh.txt",
+            allowTopologyFallbackMrPaths);
     }
     // 交换机已移除，不再安装流表；noccMgr.SetRoutingProtocol 已跳过
     dumpNeighborDebugForNodes(baseNeighborDebugNodes, "after_warmup_before_probe");
@@ -6738,7 +8358,8 @@ main(int argc, char* argv[])
              &allNodes,
              &mixedApps,
              &rsvpQosState,
-             &gatewayAttachments](const std::string& state,
+             &gatewayAttachments,
+             allowTopologyFallbackMrPaths](const std::string& state,
                                   double eventTimeSeconds,
                                   uint32_t nodeId,
                                   uint32_t ifIndex) {
@@ -6801,6 +8422,7 @@ main(int argc, char* argv[])
                             &mixedApps,
                             &rsvpQosState,
                             &gatewayAttachments,
+                            allowTopologyFallbackMrPaths,
                             probeFn]() mutable {
                     if (epoch != linkEventRefreshRuntime->latestEpoch)
                     {
@@ -6942,7 +8564,8 @@ main(int argc, char* argv[])
                                 refreshedFibResult.satelliteFlowtables,
                                 std::filesystem::path(
                                     "results/single_DGM300-ospf-mr-rsvp/"
-                                    "high_priority_mr_rsvp_dataplane_refresh_dynamic.txt"));
+                                    "high_priority_mr_rsvp_dataplane_refresh_dynamic.txt"),
+                                allowTopologyFallbackMrPaths);
                         }
 
                         InstallFullSatelliteFib(
@@ -7098,6 +8721,21 @@ main(int argc, char* argv[])
                             twoClassStats.normalUdpFlows,
                             twoClassStats.highPriorityFlows);
     WriteTwoClassTrafficStats(dirName / "two_class_traffic_stats.txt", twoClassStats);
+    WriteHighPriorityMrPathDiffCsv(dirName / "mr_path_diff.csv",
+                                   mixedApps.highPriorityFlows,
+                                   satelliteCount);
+    WriteHighPriorityMrRsvpModeSummary(dirName / "mr_rsvp_mode_summary.txt",
+                                       enableMrRsvp,
+                                       mrRsvpPathCount,
+                                       allowTopologyFallbackMrPaths,
+                                       mixedApps.highPriorityFlows);
+    WriteHighPriorityOspfControlPlaneGraphDebug(dirName / "ospf_control_plane_graph_debug.txt",
+                                                mixedApps.highPriorityFlows);
+    WriteHighPriorityAggregatedOspfControlPlaneGraphDebug(
+        dirName / "ospf_aggregated_control_plane_graph_debug.txt",
+        satellites,
+        satelliteCount,
+        mixedApps.highPriorityFlows);
     if (enableMrRsvp)
     {
         WriteHighPriorityMrRsvpQosDiagnosis(dirName / "high_priority_mr_rsvp_qos_diagnosis.txt",

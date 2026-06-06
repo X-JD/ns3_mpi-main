@@ -2931,6 +2931,55 @@ OspfApp::ExportRouterNextHops () const
   return nextHops;
 }
 
+std::vector<OspfApp::OspfControlPlaneEdge>
+OspfApp::ExportOspfControlPlaneGraph () const
+{
+  std::vector<OspfControlPlaneEdge> edges;
+  for (const auto& [routerId, lsaEntry] : m_routerLsdb)
+    {
+      Ptr<RouterLsa> routerLsa = lsaEntry.second;
+      if (routerLsa == nullptr)
+        {
+          continue;
+        }
+      for (uint32_t i = 0; i < routerLsa->GetNLink (); ++i)
+        {
+          const auto link = routerLsa->GetLink (i);
+          if (link.m_type != 1 || link.m_metric == 0 || link.m_linkId == routerId)
+            {
+              continue;
+            }
+          if (m_routerLsdb.find (link.m_linkId) == m_routerLsdb.end ())
+            {
+              continue;
+            }
+
+          OspfControlPlaneEdge edge;
+          edge.fromRouterId = routerId;
+          edge.toRouterId = link.m_linkId;
+          edge.metric = link.m_metric;
+          edges.push_back (edge);
+        }
+    }
+
+  std::sort (edges.begin (),
+             edges.end (),
+             [] (const OspfControlPlaneEdge& a, const OspfControlPlaneEdge& b) {
+               return std::tie (a.fromRouterId, a.toRouterId, a.metric) <
+                      std::tie (b.fromRouterId, b.toRouterId, b.metric);
+             });
+  edges.erase (std::unique (edges.begin (),
+                            edges.end (),
+                            [] (const OspfControlPlaneEdge& a,
+                                const OspfControlPlaneEdge& b) {
+                              return a.fromRouterId == b.fromRouterId &&
+                                     a.toRouterId == b.toRouterId &&
+                                     a.metric == b.metric;
+                            }),
+               edges.end ());
+  return edges;
+}
+
 std::vector<OspfApp::ExportedResolvedFirstHop>
 OspfApp::ExportResolvedRouterFirstHops (const std::vector<Ipv4Address>& targetRouterIds) const
 {
