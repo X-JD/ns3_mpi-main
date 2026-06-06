@@ -326,31 +326,84 @@ main(int argc, char* argv[])
     TSN.ISL_Inner_Orbit = true;
     TSN.ISL_Inter_Orbit = true;
 
-    // DGM星座参数对齐 scratch/single_DGM300_ospf_business_mr_rsvp.cc：
-    // 不再手写 DGM150，而是从 scratch/config_DGM300.json 读取 DGM300 配置、信关站、NOCC、业务时长等。
+    // DGM星座参数：直接在 .cc 程序中配置，不再从 scratch/config_DGM300.json 读取。
+    // 这里按 DGM300 配置：20 个轨道，每轨 15 颗星，共 300 颗卫星。
     ConstellationConfig DGM;
+    DGM.domainName = "DGM";
+    DGM.tle = "DGM_300.txt";
+    DGM.commParams.minElevation = 25.0;
+    DGM.commParams.beamCount = 4;
+    DGM.commParams.islRate = 5000000000;     // 5Gbps
+    DGM.commParams.beamCapacity = 500000000; // 500Mbps
+    DGM.orbitNum = 20;                       // 轨道数
+    DGM.orbitSat = 15;                       // 每轨卫星数
+    DGM.phaseFactor = 71;                    // 轨道相位参数
+    DGM.interOrbitLinkCount = 3;             // 轨间邻接链路数量，保持 DGM300 默认口径
+    DGM.ISL_Inner_Orbit = true;
+    DGM.ISL_Inter_Orbit = true;
+
+    DGM.crossGateway.positions = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    DGM.crossGateway.bandwidths = {1000000000,
+                                   1000000000,
+                                   1000000000,
+                                   1000000000,
+                                   1000000000,
+                                   1000000000,
+                                   1000000000,
+                                   1000000000,
+                                   1000000000,
+                                   1000000000,
+                                   1000000000,
+                                   1000000000};
+
+    // 用户参数：对齐 multi_s.cc 的程序内配置方式。
     UserConfig user;
+    user.communication.uplink = 500000000;   // 500Mbps
+    user.communication.downlink = 500000000; // 500Mbps
+    user.communication.minElevation = 10.0;
+    user.communication.maxElevation = 90.0;
+    user.communication.interferenceGEO = 0.0;
+    user.distribution.rangeMin = 0;
+    user.distribution.rangeMax = 100;
+    user.distribution.minLongitude = -180.0;
+    user.distribution.maxLongitude = 180.0;
+    user.distribution.minLatitude = -60.0;
+    user.distribution.maxLatitude = 60.0;
+    user.LoadUserLocations("users_for_DGM.txt");
+
+    // 信关站参数：直接在程序中配置。
     GatewayConfig gateway;
-    std::vector<Coordinate3D> gatewayCoords;
-    Vector nocc_location;
+    gateway.uplink = 100000000;   // 100Mbps
+    gateway.downlink = 100000000; // 100Mbps
+    gateway.minElevation = 10.0;
+    gateway.maxElevation = 90.0;
+    std::vector<Coordinate3D> gatewayCoords = {
+        {109.5, 19.5, 100},   // 信关站1
+        {76.0, 39.5, 1289.5}, // 信关站2
+        {94.66, 40.41, 1543}, // 信关站3
+        {119.42, 30.88, 113}, // 信关站4
+        {130.32, 46.80, 83}   // 信关站5
+    };
+
+    // NOCC参数。
+    Vector nocc_location(121, 31, 2.1);
+
+    // 业务/仿真基础参数。当前文件后续会按周期任务模型重新生成 businessesExt，
+    // business 和 numBusinesses 主要保留给兼容 BusinessManagerHelper / 旧接口。
     BusinessConfig business;
-    uint32_t numBusinesses = 0;
+    business.type = 0;
+    business.ratio = 0.2;
+    business.qos.maxDelay = 100;
+    business.qos.maxJitter = 20;
+    business.qos.lossRate = 0.01;
+    uint32_t numBusinesses = 100;
 
-    LoadConfigFromFile("scratch/config_DGM300.json",
-                       DGM,
-                       user,
-                       gateway,
-                       gatewayCoords,
-                       nocc_location,
-                       business,
-                       numBusinesses,
-                       slot_duration,
-                       slot_time,
-                       simulate_end,
-                       algo_type,
-                       orbitNum,
-                       orbitSat);
-
+    slot_duration = 20000;
+    slot_time = 2;
+    simulate_end = 80.0;
+    algo_type = "Dijkstra";
+    orbitNum = DGM.orbitNum;
+    orbitSat = DGM.orbitSat;
     phaseFactor = DGM.phaseFactor;
     interOrbitLinkCount = static_cast<int>(DGM.interOrbitLinkCount);
 
@@ -438,7 +491,7 @@ main(int argc, char* argv[])
                   << totalBusinessCountOverride << std::endl;
     }
 
-    // multi_s 原有代码仍然会生成用户业务；若配置文件没有给出用户位置，则回退读取 users_for_DGM.txt。
+    // 用户位置已在上方通过 users_for_DGM.txt 载入；这里保留一次兜底检查。
     if (user.userPositions.empty())
     {
         user.LoadUserLocations("users_for_DGM.txt");
@@ -488,6 +541,14 @@ main(int argc, char* argv[])
     userMgr.SetUserDistribution(user.totalUser, uniform);
     userMgr.SetUserPosList(user.userPositions);
     userMgr.SetGate(static_cast<uint32_t>(gatewayPosList.size()), gatewayPosList);
+    if (gateway.uplink <= 0 || gateway.downlink <= 0 || user.communication.uplink <= 0)
+    {
+        NS_FATAL_ERROR("GSL/User link rate must be positive before constructing DataRate: "
+                       << "gateway.uplink=" << gateway.uplink
+                       << ", gateway.downlink=" << gateway.downlink
+                       << ", user.uplink=" << user.communication.uplink);
+    }
+
     userMgr.SetGatewayBps(DataRate(gateway.uplink), DataRate(gateway.downlink));
     userMgr.SetUserLinkRate(DataRate(user.communication.uplink));
     NodeContainer users = userMgr.GenerateUser();
@@ -547,8 +608,8 @@ main(int argc, char* argv[])
     isl.Add(isl_TSN);
     isl.Add(isl_DGM);
 
-    // DGM SGW 生成方式对齐 single_DGM300_ospf_business_mr_rsvp.cc：
-    // 使用 config_DGM300.json 中的 DGM.crossGateway，而不是 multi_s.cc 原来的 sgw_id.txt + matching_result_scenario.txt。
+    // DGM SGW 直接使用上方程序内配置的 DGM.crossGateway，
+    // 不再依赖 config_DGM300.json / sgw_id.txt / matching_result_scenario.txt。
     NetDeviceContainer sgw_DGM = satMgr_DGM.GenerateSGW(satellites_DGM, DGM.crossGateway);
     NetDeviceContainer sgw;
     sgw.Add(sgw_DGM);
@@ -568,6 +629,11 @@ main(int argc, char* argv[])
     std::vector<std::pair<Ipv4Address, Mac48Address>> ip2mac = userMgr.PopulateArpCaches(allNodes);
 
     // 5. 初始化NOCC控制器
+    if (slot_duration == 0 || slot_time == 0)
+    {
+        NS_FATAL_ERROR("slot_duration and slot_time must be non-zero before NoccManagerHelper::SetMembers");
+    }
+
     noccMgr.SetMembers(constellations, ip2mac, slot_duration, slot_time);
     noccMgr.SetMembers(DGM.orbitNum, DGM.orbitSat, DGM.phaseFactor, ip2mac, slot_duration, slot_time);
     noccMgr.SetNumbers(satellites.GetN(), users.GetN());
