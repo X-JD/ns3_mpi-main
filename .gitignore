@@ -13,3 +13,8 @@
 !.gitignore
 *.log
 *.temp
+# Python generated files and local virtual environments
+**/__pycache__/
+*.py[cod]
+*$py.class
+contrib/manager/Single-Domain/vemv1/
