@@ -270,6 +270,14 @@ MyRoutingProtocol::RouteInput(Ptr<const Packet> p,
         return true;
     }
 
+    // Non-local unicast data packets are already handled by the custom
+    // satelliteNetDevice/groundNetDevice switch handler registered on each
+    // physical port.  If IPv4 RouteInput also forwards them via ucb(), the same
+    // packet is forwarded once at L2 and once again at L3 at every hop, causing
+    // exponential duplication and queue overflow.  Local delivery and
+    // OSPF/multicast control packets have already been handled above.
+    return true;
+
     // Non-local unicast packet: try to forward via ucb.
     // The satelliteNetDevice::ReceiveFromDevice normally intercepts packets at
     // intermediate nodes before they reach this method.  This path is a fallback
