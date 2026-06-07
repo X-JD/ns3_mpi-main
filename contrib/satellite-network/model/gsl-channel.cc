@@ -69,27 +69,59 @@ GSLChannel::TransmitStart (
   Time txTime)
 {
   NS_LOG_FUNCTION (this << p << src);
+
+  if (!p || !src || !src->GetNode())
+  {
+    NS_LOG_WARN ("GSLChannel::TransmitStart drop: invalid packet/source");
+    return false;
+  }
+
   NS_LOG_LOGIC ("UID is " << p->GetUid () << ")");
 
   Mac48Address address48 = Mac48Address::ConvertFrom (dst_address);
   MacToNetDeviceI it = m_link.find (address48);
-  if (it != m_link.end ()) {
+  if (it != m_link.end () && it->second)
+  {
     Ptr<GSLNetDevice> dst = it->second;
+    if (!dst->GetNode())
+    {
+      NS_LOG_WARN ("GSLChannel::TransmitStart drop: destination device has no node");
+      return false;
+    }
     bool sameSystem = (src->GetNode()->GetSystemId() == dst->GetNode()->GetSystemId());
-    return TransmitTo(p, src, it->second, txTime, sameSystem);//
+    return TransmitTo(p, src, dst, txTime, sameSystem);
   }
 
-  NS_ABORT_MSG("MAC address could not be mapped to a network device.");
+  NS_LOG_WARN ("GSLChannel::TransmitStart drop: MAC address could not be mapped to a network device: "
+               << address48);
   return false;
 }
 
 bool
 GSLChannel::TransmitTo(Ptr<const Packet> p, Ptr<GSLNetDevice> srcNetDevice, Ptr<GSLNetDevice> destNetDevice, Time txTime, bool isSameSystem) {
 
-  // Mobility models for source and destination
-  Ptr<MobilityModel> senderMobility = srcNetDevice->GetNode()->GetObject<MobilityModel>();
+  if (!p || !srcNetDevice || !destNetDevice)
+  {
+    NS_LOG_WARN ("GSLChannel::TransmitTo drop: invalid packet/source/destination");
+    return false;
+  }
+
+  Ptr<Node> senderNode = srcNetDevice->GetNode();
   Ptr<Node> receiverNode = destNetDevice->GetNode();
+  if (!senderNode || !receiverNode)
+  {
+    NS_LOG_WARN ("GSLChannel::TransmitTo drop: source/destination node is null");
+    return false;
+  }
+
+  // Mobility models for source and destination
+  Ptr<MobilityModel> senderMobility = senderNode->GetObject<MobilityModel>();
   Ptr<MobilityModel> receiverMobility = receiverNode->GetObject<MobilityModel>();
+  if (!senderMobility || !receiverMobility)
+  {
+    NS_LOG_WARN ("GSLChannel::TransmitTo drop: source/destination mobility model is null");
+    return false;
+  }
 
   // Calculate delay
   Time delay = this->GetDelay(senderMobility, receiverMobility);

@@ -460,54 +460,70 @@ satelliteNetDevice::ReceiveFromDevice(Ptr<NetDevice> netdev,
 void
 satelliteNetDevice::OutputPacket(Ptr<const Packet> packet, int out_port, Ipv4Address gw)
 {
-    //    std::cout << "out_port:" << out_port << std::endl;
-    if (out_port >= 0 && out_port < MAX_PORTS)
+    if (!packet)
     {
-        sat::Port& p = m_ports[out_port];
-        NS_LOG_INFO("Sending packet " << packet->GetUid() << " over port " << out_port);
-
-        // // 检查并打印FlowID标签
-        // FlowIdTag flowIdTag;
-        // if (packet->PeekPacketTag(flowIdTag))
-        // {
-        //     std::cout << "OutputPacket: 发送数据包UID=" << packet->GetUid()
-        //               << " 的FlowID标签=" << flowIdTag.GetFlowId() << std::endl;
-        // }
-        // else
-        // {
-        //     std::cout << "OutputPacket: 发送数据包UID=" << packet->GetUid()
-        //               << " 没有FlowID标签" << std::endl;
-        // }
-        // Address src = p.netdev->GetAddress();
-        //        ns3::Ipv4Header header;
-        //        packet->PeekHeader(header);
-        //        ns3::Ipv4Address dstIp = header.GetDestination();
-        // std::cout << dstIp << std::endl;
-        Mac48Address nexthop = LookupNextHopMac(gw);
-        // std::cout << dest << std::endl;
-        //        Ptr<Ipv4> ipv4 = m_node->GetObject<Ipv4>();  // 获取节点的 Ipv4 协议栈
-        //
-        //        // 获取设备的 IP 地址（通过接口索引）
-        //        uint32_t ifaceIndex = ipv4->GetInterfaceForDevice(p.netdev);  //
-        //        获取设备的接口索引 Ipv4InterfaceAddress ifaceAddr = ipv4->GetAddress(ifaceIndex,
-        //        0); Ipv4Address ipAddress = ifaceAddr.GetLocal();
-        // std::cout << "Device's IP: " << ipAddress << std::endl;
-
-        if (p.netdev->Send(packet->Copy(), nexthop, 0x0800))
-        {
-            // p.netdev->set_sent(1);
-            p.tx_packets++;
-            // std::cout << "Sending packet " << packet->GetUid() << " over port " << out_port <<
-            // std::endl;
-        }
-        else
-        {
-            p.tx_dropped++;
-        }
+        NS_LOG_WARN("satelliteNetDevice::OutputPacket drop: null packet");
         return;
     }
 
-    NS_LOG_DEBUG("can't forward to bad port " << out_port);
+    if (out_port < 0 || static_cast<size_t>(out_port) >= m_ports.size())
+    {
+        NS_LOG_DEBUG("can't forward to bad port " << out_port
+                                                  << ", portCount=" << m_ports.size());
+        return;
+    }
+
+    sat::Port& p = m_ports[static_cast<size_t>(out_port)];
+    NS_LOG_INFO("Sending packet " << packet->GetUid() << " over port " << out_port);
+
+    if (!p.netdev)
+    {
+        p.tx_dropped++;
+        NS_LOG_WARN("satelliteNetDevice::OutputPacket drop: null output NetDevice on port "
+                    << out_port);
+        return;
+    }
+
+    Ptr<Node> devNode = p.netdev->GetNode();
+    Ptr<Ipv4> devIpv4 = devNode ? devNode->GetObject<Ipv4>() : nullptr;
+    if (devIpv4)
+    {
+        const int32_t ifIndex = devIpv4->GetInterfaceForDevice(p.netdev);
+        if (ifIndex >= 0 && !devIpv4->IsUp(static_cast<uint32_t>(ifIndex)))
+        {
+            p.tx_dropped++;
+            NS_LOG_WARN("satelliteNetDevice::OutputPacket drop: output interface is down, node="
+                        << devNode->GetId() << " ifIndex=" << ifIndex
+                        << " port=" << out_port);
+            return;
+        }
+    }
+
+    if (!p.netdev->GetChannel())
+    {
+        p.tx_dropped++;
+        NS_LOG_WARN("satelliteNetDevice::OutputPacket drop: output NetDevice has no channel, port="
+                    << out_port);
+        return;
+    }
+
+    Mac48Address nexthop = LookupNextHopMac(gw);
+    if (nexthop == Mac48Address())
+    {
+        p.tx_dropped++;
+        NS_LOG_WARN("satelliteNetDevice::OutputPacket drop: next-hop MAC unresolved for gw="
+                    << gw << " port=" << out_port);
+        return;
+    }
+
+    if (p.netdev->Send(packet->Copy(), nexthop, 0x0800))
+    {
+        p.tx_packets++;
+    }
+    else
+    {
+        p.tx_dropped++;
+    }
 }
 
 Mac48Address

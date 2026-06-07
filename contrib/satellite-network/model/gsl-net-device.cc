@@ -262,56 +262,74 @@ bool
 GSLNetDevice::TransmitStart(Ptr<Packet> p, const Address dest)
 {
     NS_LOG_FUNCTION(this << p);
-    NS_LOG_INFO("UID is " << p->GetUid() << ")");
 
-    //
-    // This function is called to start the process of transmitting a packet.
-    // We need to tell the channel that we've started wiggling the wire and
-    // schedule an event that will be executed when the transmission is complete.
-    //
-    NS_ASSERT_MSG(m_txMachineState == READY, "Must be READY to transmit");
+    if (!p)
+    {
+        NS_LOG_WARN("GSLNetDevice::TransmitStart drop: null packet");
+        return false;
+    }
+
+    if (!m_channel)
+    {
+        NS_LOG_WARN("GSLNetDevice::TransmitStart drop: null channel");
+        m_phyTxDropTrace(p);
+        return false;
+    }
+
+    Mac48Address address48 = Mac48Address::ConvertFrom(dest);
+    auto it = m_channel->m_link.find(address48);
+    if (it == m_channel->m_link.end() || !(it->second))
+    {
+        NS_LOG_WARN("GSLNetDevice::TransmitStart drop: destination MAC not reachable: "
+                    << address48);
+        m_phyTxDropTrace(p);
+        return false;
+    }
+
+    Ptr<GSLNetDevice> dst = it->second;
+    Ptr<Node> dstNode = dst->GetNode();
+    if (!dstNode)
+    {
+        NS_LOG_WARN("GSLNetDevice::TransmitStart drop: destination device has no node");
+        m_phyTxDropTrace(p);
+        return false;
+    }
+
+    DataRate rate = dst->IsSatellite() ? m_bps : dst->GetDataRate();
+    if (rate.GetBitRate() == 0)
+    {
+        NS_LOG_WARN("GSLNetDevice::TransmitStart drop: zero data rate toward " << address48);
+        m_phyTxDropTrace(p);
+        return false;
+    }
+
+    if (m_txMachineState != READY)
+    {
+        NS_LOG_WARN("GSLNetDevice::TransmitStart drop: transmitter is busy");
+        m_phyTxDropTrace(p);
+        return false;
+    }
+
     m_txMachineState = BUSY;
     m_currentPkt = p;
     m_phyTxBeginTrace(m_currentPkt);
 
-    Mac48Address address48 = Mac48Address::ConvertFrom(dest);
-    auto it = m_channel->m_link.find(address48);
-    DataRate rate;
-    if (it != m_channel->m_link.end())
-    {
-        Ptr<GSLNetDevice> dst = it->second;
-        if (dst->IsSatellite())
-        {
-            rate = m_bps;
-        }
-        else
-        {
-            rate = dst->GetDataRate();
-        }
-    }
-
     Time txTime = rate.CalculateBytesTxTime(p->GetSize());
-    NS_LOG_INFO("txTime: " << txTime.GetSeconds() << "sec");
-    NS_LOG_INFO("m_tInterframeGap: " << m_tInterframeGap.GetSeconds() << "sec");//tinterframegap是两个包之间的间隔时间
     Time txCompleteTime = txTime + m_tInterframeGap;
-    //    if(p->GetUid() == 240000 || p->GetUid() == 250000)
-    //    {
-    //        std::cout << "UID: " << p->GetUid() << std::endl;
-    //        std::cout << Simulator::Now() << std::endl;
-    //        std::cout << rate << std::endl;
-    //        std::cout << "txCompleteTime: " << txCompleteTime << std::endl;
-    //    }
-    NS_LOG_INFO("Schedule TransmitCompleteEvent in " << txCompleteTime.GetSeconds() << "sec");
-    Simulator::Schedule(txCompleteTime, &GSLNetDevice::TransmitComplete, this, dest);
 
     bool result = m_channel->TransmitStart(p, this, dest, txTime);
     if (!result)
     {
         m_phyTxDropTrace(p);
+        m_currentPkt = nullptr;
+        m_txMachineState = READY;
+        return false;
     }
 
+    Simulator::Schedule(txCompleteTime, &GSLNetDevice::TransmitComplete, this, dest);
+
     NS_LOG_FUNCTION(this << " done");
-    return result;
+    return true;
 }
 
 void
