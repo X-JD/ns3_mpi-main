@@ -3847,10 +3847,13 @@ InstallExplicitHighPriorityMrDataPlanePath(HighPriorityRsvpFlowContext& flow,
             return false;
         }
 
-        // Resolve outInterface by matching nextNodeId through physical topology,
-        // then mapping to the satellite device's internal port index.
-        // Prefer PointToPoint channels (ISL) over shared channels (GSL).
-        uint32_t outInterface = RsvpApp::RSVP_INVALID_INTERFACE;
+        // Resolve the outgoing physical NetDevice by matching nextNodeId through physical topology.
+        // Important:
+        //   - flowtableOutPort is satelliteNetDevice internal port index, used only by SetFlowTable entries.
+        //   - qosOutInterface is IPv4 interface index, used only by RsvpQosState/RsvpSessionQueueDisc.
+        // The two index spaces are not guaranteed to be the same.
+        uint32_t flowtableOutPort = RsvpApp::RSVP_INVALID_INTERFACE;
+        uint32_t qosOutInterface = RsvpApp::RSVP_INVALID_INTERFACE;
         Ptr<NetDevice> matchedDev;
 
         auto findPeerDev = [&](bool p2pOnly) -> bool {
@@ -3880,30 +3883,53 @@ InstallExplicitHighPriorityMrDataPlanePath(HighPriorityRsvpFlowContext& flow,
 
         if (findPeerDev(true) || findPeerDev(false))
         {
-            // Map the matched NetDevice to the satellite device's flowtable port index.
+            Ptr<Ipv4> ipv4 = currentNode ? currentNode->GetObject<Ipv4>() : nullptr;
+            const int32_t qosIfSigned = ipv4 ? ipv4->GetInterfaceForDevice(matchedDev) : -1;
+            if (qosIfSigned >= 0)
+            {
+                qosOutInterface = static_cast<uint32_t>(qosIfSigned);
+            }
+
             for (uint32_t devIdx2 = 0; devIdx2 < currentNode->GetNDevices(); ++devIdx2)
             {
                 Ptr<satelliteNetDevice> satDev =
                     DynamicCast<satelliteNetDevice>(currentNode->GetDevice(devIdx2));
                 if (satDev)
                 {
-                    outInterface = satDev->LookupPortIndexForNetDevice(matchedDev);
+                    const int32_t portSigned = satDev->LookupPortIndexForNetDevice(matchedDev);
+                    if (portSigned >= 0)
+                    {
+                        flowtableOutPort = static_cast<uint32_t>(portSigned);
+                    }
                     break;
                 }
             }
         }
 
-        if (outInterface == RsvpApp::RSVP_INVALID_INTERFACE)
+        if (qosOutInterface == RsvpApp::RSVP_INVALID_INTERFACE)
         {
-            outInterface = FindOutgoingInterfaceForNextHopLocal(currentNode, nextHopAddress);
+            qosOutInterface = FindOutgoingInterfaceForNextHopLocal(currentNode, nextHopAddress);
         }
-        if (!currentNode || outInterface == RsvpApp::RSVP_INVALID_INTERFACE)
+
+        if (!currentNode || qosOutInterface == RsvpApp::RSVP_INVALID_INTERFACE)
         {
             if (detailOut && detailOut->is_open())
             {
                 *detailOut << "pathId=" << pathId
                            << " hop=" << currentNodeId << "->" << nextNodeId
-                           << " skipped reason=out_interface_unresolved nextHop="
+                           << " skipped reason=qos_out_interface_unresolved nextHop="
+                           << nextHopAddress << "\n";
+            }
+            return false;
+        }
+
+        if (flowtableOutPort == RsvpApp::RSVP_INVALID_INTERFACE)
+        {
+            if (detailOut && detailOut->is_open())
+            {
+                *detailOut << "pathId=" << pathId
+                           << " hop=" << currentNodeId << "->" << nextNodeId
+                           << " skipped reason=flowtable_out_port_unresolved nextHop="
                            << nextHopAddress << "\n";
             }
             return false;
@@ -3917,7 +3943,7 @@ InstallExplicitHighPriorityMrDataPlanePath(HighPriorityRsvpFlowContext& flow,
         if (qosState)
         {
             qosState->AddOrUpdateReservation(currentNode->GetId(),
-                                             outInterface,
+                                             qosOutInterface,
                                              childSessionId,
                                              DataRate(static_cast<uint64_t>(flow.reservedBandwidthKbps) * 1000ull),
                                              flow.srcAddress,
@@ -3933,7 +3959,7 @@ InstallExplicitHighPriorityMrDataPlanePath(HighPriorityRsvpFlowContext& flow,
         {
             std::ostringstream entry;
             entry << flow.dstAddress << "," << nextHopAddress << ",20,forward,"
-                  << static_cast<int>(outInterface) << "," << nextNodeId << ","
+                  << static_cast<int>(flowtableOutPort) << "," << nextNodeId << ","
                   << dataPlaneFlowId;
             satelliteFlowtables[currentNodeId].push_back(entry.str());
         }
@@ -3953,7 +3979,8 @@ InstallExplicitHighPriorityMrDataPlanePath(HighPriorityRsvpFlowContext& flow,
                        << " dataPlaneFlowId=" << dataPlaneFlowId
                        << " childSessionId=" << childSessionId
                        << " hop=" << currentNodeId << "->" << nextNodeId
-                       << " outInterface=" << outInterface
+                       << " qosOutInterface=" << qosOutInterface
+                       << " flowtableOutPort=" << flowtableOutPort
                        << " nextHop=" << nextHopAddress
                        << " flowtableInstalled=" << (currentNodeId < satelliteFlowtables.size() ? "true" : "false")
                        << "\n";
