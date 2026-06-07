@@ -540,65 +540,21 @@ OspfApp::RecomputeL2SummaryLsa ()
     return std::make_pair (false, 0u);
   };
 
-  // 重新广播远程类型3摘要，带有ABR到ABR的传输成本
-  // 分割环路策略：
-  //   - 只考虑有已知入口区域的摘要
-  //   - 只有当此ABR至少有一个连接的区域与入口侧不同的时候才重新广播（即有另一侧可以导出）
-  for (auto &[summaryRouterId, summaryLsa] : m_l2SummaryLsdb)
-    {
-      // 如果是当前路由器的摘要LSA则跳过
-      if (summaryRouterId == m_routerId.Get ())
-        {
-          continue;
-        }
-      const auto [hasIngressArea, ingressArea] = resolveL2IngressArea (summaryRouterId);
-      if (!hasIngressArea)
-        {
-          continue;
-        }
-      m_l2SummaryIngressArea[summaryRouterId] = ingressArea;
+    // Do not re-originate remote L2 Summary LSAs.
+    //
+    // In multi-area topologies where one transit area connects multiple ABRs,
+    // re-advertising summaries that were already learned from other ABRs can
+    // create a control-plane reflection loop:
+    //
+    //   receive L2 summary -> recompute local L2 summary -> flood -> receive again
+    //
+    // Therefore this router only originates L2 summaries derived from its local
+    // and L1 summary information. Remote L2 summaries are still accepted by
+    // ProcessL2SummaryLsa() and used by UpdateRouting(), but they are not used
+    // as input for another self-originated L2 summary.
+    (void)attachedAreas;
+    (void)resolveL2IngressArea;
 
-      // 检查是否有出口侧（其他区域）
-      bool hasExportSide = false;
-      // 遍历所有已连接的区域
-      for (uint32_t areaId : attachedAreas)
-        {
-          // 如果发现不同区域，则设置有出口标志
-          if (areaId != ingressArea)
-            {
-              hasExportSide = true;
-              break;
-            }
-        }
-      // 如果没有出口侧则跳过
-      if (!hasExportSide)
-        {
-          continue;
-        }
-      // 查找下一跳信息
-      auto nhIt = m_l1NextHop.find (summaryRouterId);
-      // 如果找不到下一跳信息则跳过
-      if (nhIt == m_l1NextHop.end ())
-        {
-          continue;
-        }
-      // 获取基础度量值
-      const uint32_t baseMetric = nhIt->second.metric;
-      // 遍历摘要LSA中的所有路由
-      for (auto route : summaryLsa.second->GetRoutes ())
-        {
-          uint32_t sourceArea = route.m_sourceArea;
-          if (sourceArea == 0)
-            {
-              sourceArea = ingressArea;
-            }
-          const auto aggregatedPrefix =
-              applyAutoAreaAggregation (sourceArea, route.m_address, route.m_mask);
-          // 更新最佳度量值
-          updateBestMetric (aggregatedPrefix.first, aggregatedPrefix.second,
-                            baseMetric + route.m_metric, sourceArea);
-        }
-    }
 
   // Drop specific prefixes when a covering summary prefix already exists.
   std::set<SummaryKey> coveredSpecificPrefixes;
