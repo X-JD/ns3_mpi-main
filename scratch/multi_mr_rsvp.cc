@@ -8201,17 +8201,44 @@ main(int argc, char* argv[])
         ospfApps.Add(ospfHelper.Install(satellites.Get(i), participatingIfs[i]));
     }
     OspfApp::UpdateAllNodesMetrices(ospfApps, satellites, &metrics);
-      // DIAG: force all TSN + DGM satellites into a single OSPF area.
-      // Purpose: verify whether the hang is caused by multi-area ABR/L2 Summary LSA expansion.
-      for (uint32_t i = 0; i < satellites.GetN(); ++i)
-      {
-          Ptr<OspfApp> app = FindOspfApp(satellites.Get(i));
-          if (!app)
-          {
-              continue;
-          }
-          app->SetArea(1);
-      }
+    // OSPF area plan for TSN + DGM multi-constellation scenario:
+    //   - DGM uses one area per orbital plane: areaId = 1..DGM.orbitNum.
+    //   - The whole TSN constellation uses one separate area: areaId = DGM.orbitNum + 1.
+    //   - TSN-DGM crosslinks remain inter-area links; their endpoints act as ABRs.
+    const uint32_t dgmOrbitSatForArea =
+        std::max<uint32_t>(1u, static_cast<uint32_t>(DGM.orbitSat));
+    const uint32_t dgmOrbitNumForArea =
+        std::max<uint32_t>(1u, static_cast<uint32_t>(DGM.orbitNum));
+    const uint32_t tsnAreaId = dgmOrbitNumForArea + 1u;
+    std::map<uint32_t, uint32_t> ospfAreaNodeCounts;
+
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<OspfApp> app = FindOspfApp(satellites.Get(i));
+        if (!app)
+        {
+            continue;
+        }
+
+        uint32_t areaId = tsnAreaId;
+        if (i >= satellites_TSN.GetN())
+        {
+            const uint32_t dgmLocalIndex = i - satellites_TSN.GetN();
+            const uint32_t dgmOrbitIndex = dgmLocalIndex / dgmOrbitSatForArea;
+            areaId = std::min<uint32_t>(dgmOrbitIndex + 1u, dgmOrbitNumForArea);
+        }
+
+        app->SetArea(areaId);
+        ospfAreaNodeCounts[areaId]++;
+    }
+
+    std::cout << "[OSPF-AREA-PLAN] DGM orbit areas=1.." << dgmOrbitNumForArea
+              << " TSN area=" << tsnAreaId << std::endl;
+    for (const auto& [areaId, nodeCount] : ospfAreaNodeCounts)
+    {
+        std::cout << "[OSPF-AREA-PLAN] areaId=" << areaId
+                  << " nodeCount=" << nodeCount << std::endl;
+    }
 
     ospfHelper.ConfigureInterfaceAreasFromPartitions(satellites);
     const double ospfStopSeconds =
