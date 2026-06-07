@@ -70,12 +70,12 @@ int interOrbitLinkCount = 3;
 namespace
 {
 
-// 周期任务业务模型默认参数；均可通过命令行覆盖，不再写死为 static constexpr。
-// 常态化任务默认：每颗卫星每100s产生1个任务，50000Byte * 20000 = 1GByte，100s内发完。
+// 周期任务业务模型默认参数；均可通过命令行覆盖。
+// 常态化任务默认：每颗DGM卫星每100s产生1个任务，64000Byte * 20 = 1280000Byte，约10.24Mbit，100s内发完。
 static uint32_t g_normalTaskSliceSizeBytes = 64000;
 static uint32_t g_normalTaskPacketCount = 20;
 static double g_normalTaskPeriodSeconds = 100.0;
-// 高优先级任务默认：每3600s选择1颗卫星产生1个任务，50000Byte * 25 = 10Mbit，按10Mbps发送，10s内到达视为合格。
+// 高优先级任务默认：每3600s选择1颗DGM卫星产生1个任务，64000Byte * 20 = 1280000Byte，约10.24Mbit，按 highPriorityRsvpBandwidthKbps 发送，10s内到达视为合格。
 static uint32_t g_highPriorityTaskSliceSizeBytes = 64000;
 static uint32_t g_highPriorityTaskPacketCount = 20;
 static double g_highPriorityTaskPeriodSeconds = 3600.0;
@@ -2956,22 +2956,129 @@ BuildFullSatelliteFibFromBridgeTable(
     return result;
 }
 
+
+NetDeviceContainer
+CollectSatelliteSwitchDevicesInSatelliteOrder(const NodeContainer& satellites)
+{
+    NetDeviceContainer switches;
+    uint32_t existingSwitchCount = 0;
+    uint32_t createdSwitchCount = 0;
+    uint32_t registeredPortCount = 0;
+    uint32_t skippedPortCount = 0;
+
+    for (uint32_t i = 0; i < satellites.GetN(); ++i)
+    {
+        Ptr<Node> sat = satellites.Get(i);
+        if (!sat)
+        {
+            continue;
+        }
+
+        Ptr<satelliteNetDevice> switchDev;
+        for (uint32_t d = 0; d < sat->GetNDevices(); ++d)
+        {
+            Ptr<satelliteNetDevice> candidate =
+                DynamicCast<satelliteNetDevice>(sat->GetDevice(d));
+            if (candidate)
+            {
+                switchDev = candidate;
+                break;
+            }
+        }
+
+        if (switchDev)
+        {
+            ++existingSwitchCount;
+        }
+        else
+        {
+            switchDev = CreateObject<satelliteNetDevice>();
+            switchDev->SetAddress(Mac48Address::Allocate());
+            sat->AddDevice(switchDev);
+            ++createdSwitchCount;
+
+        }
+
+        // 把该卫星节点上的真实链路设备注册为 satelliteNetDevice 的交换端口。
+        // 这些端口包括 TSN-TSN ISL、DGM-DGM ISL、TSN-DGM 跨星座 P2P 链路以及可能存在的 GSL 设备。
+        for (uint32_t d = 0; d < sat->GetNDevices(); ++d)
+        {
+            Ptr<NetDevice> portDev = sat->GetDevice(d);
+            if (!portDev || portDev == switchDev)
+            {
+                continue;
+            }
+            if (DynamicCast<satelliteNetDevice>(portDev))
+            {
+                continue;
+            }
+            if (!portDev->GetChannel())
+            {
+                ++skippedPortCount;
+                continue;
+            }
+
+            const int32_t existingPort = switchDev->LookupPortIndexForNetDevice(portDev);
+            if (existingPort >= 0)
+            {
+                continue;
+            }
+
+            switchDev->AddSwitchPort(portDev);
+            ++registeredPortCount;
+        }
+
+        switches.Add(switchDev);
+    }
+
+    std::cout << "[FLOWTABLE] collected/ensured satelliteNetDevice switches="
+              << switches.GetN()
+              << " satellites=" << satellites.GetN()
+              << " existingSwitchCount=" << existingSwitchCount
+              << " createdSwitchCount=" << createdSwitchCount
+              << " registeredPortCount=" << registeredPortCount
+              << " skippedPortCount=" << skippedPortCount
+              << std::endl;
+
+    return switches;
+}
+
 void
 InstallFullSatelliteFib(const NetDeviceContainer& switches,
                         uint32_t satelliteCount,
                         const std::vector<std::vector<std::string>>& satelliteFlowtables)
 {
-    const uint32_t installCount =
-        std::min<uint32_t>(satelliteCount, static_cast<uint32_t>(satelliteFlowtables.size()));
-    for (uint32_t i = 0; i < installCount && i < switches.GetN(); ++i)
+    uint32_t installedCount = 0;
+    uint32_t skippedCount = 0;
+
+    for (uint32_t i = 0; i < switches.GetN(); ++i)
     {
         Ptr<satelliteNetDevice> switchDev = DynamicCast<satelliteNetDevice>(switches.Get(i));
-        if (!switchDev)
+        Ptr<Node> node = switchDev ? switchDev->GetNode() : nullptr;
+        if (!switchDev || !node)
         {
+            ++skippedCount;
             continue;
         }
-        switchDev->SetFlowTable(satelliteFlowtables[i]);
+
+        const uint32_t nodeId = node->GetId();
+        if (nodeId >= satelliteCount || nodeId >= satelliteFlowtables.size())
+        {
+            ++skippedCount;
+            continue;
+        }
+
+        switchDev->SetFlowTable(satelliteFlowtables[nodeId]);
+        ++installedCount;
     }
+
+    std::cout << "[FLOWTABLE] SetFlowTable applied: installedSatellites="
+              << installedCount
+              << " skipped=" << skippedCount
+              << " switches=" << switches.GetN()
+              << " satelliteCount=" << satelliteCount
+              << " flowtableVectorSize=" << satelliteFlowtables.size()
+              << std::endl;
 }
 
 SatelliteFlowTableDumpStats
@@ -7262,10 +7369,10 @@ main(int argc, char* argv[])
                  mrRsvpStopTime);
     cmd.AddValue("mrRsvpPathCount", "Requested MR-RSVP path count", mrRsvpPathCount);
     cmd.AddValue("normalTaskSliceSizeBytes",
-                 "常态化任务切片大小 normalTaskSliceSizeBytes，单位Byte；默认1000Byte",
+                 "常态化任务切片大小 normalTaskSliceSizeBytes，单位Byte；默认64000Byte",
                  g_normalTaskSliceSizeBytes);
     cmd.AddValue("normalTaskPacketCount",
-                 "常态化任务每条业务流发送的切片/数据包数量；默认1000000包，对应1GByte/1000Byte",
+                 "常态化任务每条业务流发送的切片/数据包数量；默认20包，对应64000Byte*20≈10.24Mbit",
                  g_normalTaskPacketCount);
     cmd.AddValue("normalTaskPeriodSeconds",
                  "常态化任务周期/发送窗口 normalTaskPeriodSeconds，单位秒；默认100s，每颗卫星每周期产生1条业务流",
@@ -7277,10 +7384,10 @@ main(int argc, char* argv[])
                  "Normal traffic send jitter fraction; 0.05 means +/-5%",
                  normalSendJitterFraction);
     cmd.AddValue("highPriorityTaskSliceSizeBytes",
-                 "高优先级任务切片大小 highPriorityTaskSliceSizeBytes，单位Byte；默认1000Byte",
+                 "高优先级任务切片大小 highPriorityTaskSliceSizeBytes，单位Byte；默认64000Byte",
                  g_highPriorityTaskSliceSizeBytes);
     cmd.AddValue("highPriorityTaskPacketCount",
-                 "高优先级任务每条业务流发送的切片/数据包数量；默认1250包，对应10Mbit/1000Byte",
+                 "高优先级任务每条业务流发送的切片/数据包数量；默认20包，对应64000Byte*20≈10.24Mbit",
                  g_highPriorityTaskPacketCount);
     cmd.AddValue("highPriorityTaskPeriodSeconds",
                  "高优先级任务产生周期 highPriorityTaskPeriodSeconds，单位秒；默认3600s，每周期仅1颗卫星产生1条业务流",
@@ -7869,9 +7976,11 @@ main(int argc, char* argv[])
 
     // 新业务模型：
     // 1) 常态化任务：默认每颗 DGM 卫星每100秒产生1个任务。每个任务为一个业务流，
-    //    默认总数据量为1000Byte * 1000000 = 1GByte，100秒内发完；相关参数均可由命令行覆盖。
+    //    默认总数据量为 g_normalTaskSliceSizeBytes * g_normalTaskPacketCount，
+    //    当前默认 64000Byte * 20 = 1280000Byte，约10.24Mbit，100秒内发完；相关参数均可由命令行覆盖。
     // 2) 高优先级任务：默认每3600秒只从 DGM 卫星中选择1颗产生1个任务。每个任务为一个业务流，
-    //    默认总数据量为1000Byte * 1250 = 10Mbit，按 highPriorityRsvpBandwidthKbps 默认10Mbps发送，
+    //    默认总数据量为 g_highPriorityTaskSliceSizeBytes * g_highPriorityTaskPacketCount，
+    //    当前默认 64000Byte * 20 = 1280000Byte，约10.24Mbit，按 highPriorityRsvpBandwidthKbps 发送，
     //    10秒内到达地面站视为合格；相关参数均可由命令行覆盖。
     for (uint32_t cycle = 0; cycle < normalCycleCount; ++cycle)
     {
@@ -8491,8 +8600,9 @@ main(int argc, char* argv[])
         return 1;
     }
 
-    // 交换机已移除，不再初始化卫星交换设备
-    NetDeviceContainer switches;
+    // 收集每颗卫星节点上的真实 satelliteNetDevice；
+    // full-FIB 与 MR-RSVP 显式数据面流表都通过 SetFlowTable 下发到这些设备。
+    NetDeviceContainer switches = CollectSatelliteSwitchDevicesInSatelliteOrder(satellites);
     const auto gatewayAttachments = BuildGatewayAttachmentInfo(gateways, GatewayToSatelliteMap);
     auto fullFibResult = BuildFullSatelliteFibFromBridgeTable(
         satellites, gateways, bridgeTable, GatewayToSatelliteMap, gatewayAttachments);
@@ -8507,7 +8617,7 @@ main(int argc, char* argv[])
             dirName / "multi_high_priority_mr_rsvp_dataplane_refresh.txt",
             allowTopologyFallbackMrPaths);
     }
-    // 交换机已移除，不再安装流表；noccMgr.SetRoutingProtocol 已跳过
+    InstallFullSatelliteFib(switches, satellites.GetN(), fullFibResult.satelliteFlowtables);
     dumpNeighborDebugForNodes(baseNeighborDebugNodes, "after_warmup_before_probe");
     InstallDirectedIslTrafficMonitor(satellites,
                                      graph_init,
@@ -8597,7 +8707,7 @@ main(int argc, char* argv[])
               << " reachablePairs=" << fullFibResult.reachableSatellitePairs
               << " unresolvedPairs=" << fullFibResult.unresolvedSatellitePairs
               << " gatewaySkipped=" << fullFibResult.gatewayProjectionSkipped << std::endl;
-    std::cout << "卫星流表快照已移除（无交换机设备）" << std::endl;
+    std::cout << "卫星流表快照输出已移除；当前已使用 satelliteNetDevice 下发全星座流表" << std::endl;
 
     const std::filesystem::path dynamicFlowtableRefreshLogPath =
         dirName / "multi_ospf_link_event_flowtable_refresh.txt";
