@@ -71,11 +71,13 @@ namespace
 {
 
 // 周期任务业务模型默认参数；均可通过命令行覆盖。
-// 常态化任务默认：每颗DGM卫星每100s产生1个任务，64000Byte * 20 = 1280000Byte，约10.24Mbit，100s内发完。
-static uint32_t g_normalTaskSliceSizeBytes = 64000;
+// 常态化任务默认：每颗DGM卫星每100s产生1个任务，6250Byte * 20 = 125000Byte，
+// 即 1Mbit / 100s = 10kbps；应用包间隔为 normalTaskPeriodSeconds / normalTaskPacketCount。
+static uint32_t g_normalTaskSliceSizeBytes = 6250;
 static uint32_t g_normalTaskPacketCount = 20;
 static double g_normalTaskPeriodSeconds = 100.0;
-// 高优先级任务默认：每3600s选择1颗DGM卫星产生1个任务，64000Byte * 20 = 1280000Byte，约10.24Mbit，按 highPriorityRsvpBandwidthKbps 发送，10s内到达视为合格。
+// 高优先级任务默认：每3600s选择1颗DGM卫星产生1个任务，64000Byte * 20 = 1280000Byte，
+// 约10.24Mbit，按 highPriorityRsvpBandwidthKbps 作为RSVP预留带宽和应用实际发送速率发送。
 static uint32_t g_highPriorityTaskSliceSizeBytes = 64000;
 static uint32_t g_highPriorityTaskPacketCount = 20;
 static double g_highPriorityTaskPeriodSeconds = 3600.0;
@@ -140,6 +142,8 @@ CleanupStaleMrRsvpOutputFiles(const std::filesystem::path& resultsDir)
         "high_priority_qdisc_queue_trace_summary.txt",
         "mr_rsvp_summary.txt",
         "mr_rsvp_mode_summary.txt",
+        "fifo_mode_summary.txt",
+        "multi_fifo_mode_summary.txt",
         "mr_path_diff.csv",
         "ospf_control_plane_graph_debug.txt",
         "ospf_aggregated_control_plane_graph_debug.txt",
@@ -152,7 +156,7 @@ CleanupStaleMrRsvpOutputFiles(const std::filesystem::path& resultsDir)
         std::filesystem::remove(filePath, ec);
         if (ec)
         {
-            std::cerr << "[OUTPUT-CLEANUP-WARN] failed to remove stale file "
+            std::cerr << "[输出清理警告] 无法删除旧输出文件 "
                       << filePath << ": " << ec.message() << std::endl;
         }
     }
@@ -319,8 +323,8 @@ WriteHighPriorityForwardTrace(
     std::ofstream summary(summaryPath, std::ios::out | std::ios::trunc);
     if (summary.is_open())
     {
-        summary << "[HighPriorityForwardTraceSummary]\n";
-        summary << "recordCount=" << records.size() << "\n";
+        summary << "[高优先级转发跟踪汇总]\n";
+        summary << "记录数量 recordCount=" << records.size() << "\n";
         for (const auto& [action, count] : actionCounts)
         {
             summary << "action[" << action << "]=" << count << "\n";
@@ -374,8 +378,8 @@ WriteHighPriorityQdiscQueueTrace(
     std::ofstream summary(summaryPath, std::ios::out | std::ios::trunc);
     if (summary.is_open())
     {
-        summary << "[HighPriorityQdiscQueueTraceSummary]\n";
-        summary << "trackedHopCount=" << hopStatsMap.size() << "\n";
+        summary << "[高优先级队列规则跟踪汇总]\n";
+        summary << "跟踪跳数 trackedHopCount=" << hopStatsMap.size() << "\n";
         summary << "sessionEnqueuedPackets=" << totalSessionEnqueuedPackets << "\n";
         summary << "sessionDequeuedPackets=" << totalSessionDequeuedPackets << "\n";
         summary << "bestEffortEnqueuedPackets=" << totalBestEffortEnqueuedPackets << "\n";
@@ -650,6 +654,52 @@ MergeUniqueNetDevices(const NetDeviceContainer& a, const NetDeviceContainer& b)
     }
 
     return merged;
+}
+
+struct FifoQueueDiscInstallSummary
+{
+    bool explicitFifoQueueDiscInstalled{false};
+    uint32_t candidateDeviceCount{0};
+    uint32_t fifoQueueDiscCount{0};
+    uint32_t replacedRootQueueDiscCount{0};
+    std::string queueDiscType{"ns3::FifoQueueDisc"};
+};
+
+FifoQueueDiscInstallSummary
+InstallFifoQueueDiscs(NetDeviceContainer& devices)
+{
+    FifoQueueDiscInstallSummary summary;
+    summary.candidateDeviceCount = devices.GetN();
+
+    for (uint32_t i = 0; i < devices.GetN(); ++i)
+    {
+        Ptr<NetDevice> device = devices.Get(i);
+        Ptr<Node> node = device ? device->GetNode() : nullptr;
+        if (!device || !node)
+        {
+            continue;
+        }
+
+        TrafficControlHelper tch;
+        Ptr<TrafficControlLayer> tc = node->GetObject<TrafficControlLayer>();
+        if (tc && tc->GetRootQueueDiscOnDevice(device))
+        {
+            tch.Uninstall(device);
+            summary.replacedRootQueueDiscCount++;
+        }
+
+        tch.SetRootQueueDisc("ns3::FifoQueueDisc",
+                             "MaxSize",
+                             QueueSizeValue(QueueSize("10000p")));
+        QueueDiscContainer qdiscs = tch.Install(device);
+        if (qdiscs.GetN() > 0 && qdiscs.Get(0))
+        {
+            summary.fifoQueueDiscCount++;
+        }
+    }
+
+    summary.explicitFifoQueueDiscInstalled = summary.fifoQueueDiscCount > 0;
+    return summary;
 }
 
 uint32_t
@@ -1024,7 +1074,7 @@ SetLinkDown (Ptr<OspfApp> app, Ptr<NetDevice> nd)
         }
     }
 
-    std::cout << "[LINK-FAILURE] DOWN  time="
+    std::cout << "[链路故障] 断开  time="
               << Simulator::Now ().GetSeconds ()
               << "s node=" << nd->GetNode ()->GetId ()
               << " devIf=" << nd->GetIfIndex ()
@@ -1059,7 +1109,7 @@ SetLinkUp (Ptr<NetDevice> nd)
         }
     }
 
-    std::cout << "[LINK-FAILURE] UP    time="
+    std::cout << "[链路故障] 恢复  time="
               << Simulator::Now ().GetSeconds ()
               << "s node=" << nd->GetNode ()->GetId ()
               << " devIf=" << nd->GetIfIndex ()
@@ -1227,15 +1277,15 @@ RunPeriodicIslFailureCycle(const std::shared_ptr<PeriodicIslFailureRuntime>& run
         }
     }
 
-    std::cout << "[LINK-FAILURE] periodic cycle="
+    std::cout << "[链路故障] 周期 cycle="
               << runtime->cycleIndex
               << " time=" << nowSeconds
-              << " recoveredLinks=" << recoveredCount
-              << " newlyBrokenLinks=" << newlyBrokenCount
-              << " stayedDownLinks=" << stayedDownCount
-              << " totalDownLinks=" << currFailedIndices.size()
-              << " totalLinks=" << runtime->uniqueIslPairs.size()
-              << " probability=" << runtime->failureProbability
+              << " 恢复链路数 recoveredLinks=" << recoveredCount
+              << " 新断开链路数 newlyBrokenLinks=" << newlyBrokenCount
+              << " 保持断开链路数 stayedDownLinks=" << stayedDownCount
+              << " 断开链路总数 totalDownLinks=" << currFailedIndices.size()
+              << " 链路总数 totalLinks=" << runtime->uniqueIslPairs.size()
+              << " 概率 probability=" << runtime->failureProbability
               << std::endl;
 
     runtime->prevFailedIndices = std::move(currFailedIndices);
@@ -1270,9 +1320,9 @@ FinalizePeriodicIslFailures(const std::shared_ptr<PeriodicIslFailureRuntime>& ru
     }
     runtime->prevFailedIndices.clear();
 
-    std::cout << "[LINK-FAILURE] periodic finalize at time="
+    std::cout << "[链路故障] 周期结束恢复，time="
               << Simulator::Now().GetSeconds()
-              << " recoveredLinks=" << recoveredCount
+              << " 恢复链路数 recoveredLinks=" << recoveredCount
               << std::endl;
 }
 
@@ -1285,19 +1335,19 @@ SchedulePeriodicIslLinkFailureAndRecovery(const NetDeviceContainer& islDevices,
 {
     if (failureProbability < 0.0 || failureProbability > 1.0)
     {
-        std::cerr << "[LINK-FAILURE] invalid failureProbability=" << failureProbability
-                  << " (must be within [0, 1])" << std::endl;
+        std::cerr << "[链路故障] 非法 failureProbability=" << failureProbability
+                  << " （必须在[0,1]范围内）" << std::endl;
         return;
     }
     if (cyclePeriodSeconds <= 0.0)
     {
-        std::cerr << "[LINK-FAILURE] invalid cyclePeriodSeconds=" << cyclePeriodSeconds
-                  << " (must be > 0)" << std::endl;
+        std::cerr << "[链路故障] 非法 周期秒数 cyclePeriodSeconds=" << cyclePeriodSeconds
+                  << " （必须大于0）" << std::endl;
         return;
     }
     if (stopSeconds <= startSeconds)
     {
-        std::cerr << "[LINK-FAILURE] invalid window: stopSeconds <= startSeconds ("
+        std::cerr << "[链路故障] 非法时间窗口：stopSeconds <= startSeconds ("
                   << stopSeconds << " <= " << startSeconds << ")" << std::endl;
         return;
     }
@@ -1312,18 +1362,18 @@ SchedulePeriodicIslLinkFailureAndRecovery(const NetDeviceContainer& islDevices,
     runtime->stopSeconds = stopSeconds;
     runtime->cycleIndex = 0;
 
-    std::cout << "[LINK-FAILURE] periodic scheduling armed: "
-              << "totalResolvedLinks=" << runtime->uniqueIslPairs.size()
-              << " unresolvedPeerCount=" << unresolvedPeerCount
-              << " probability=" << failureProbability
-              << " cyclePeriodSeconds=" << cyclePeriodSeconds
-              << " startSeconds=" << startSeconds
-              << " stopSeconds=" << stopSeconds
+    std::cout << "[链路故障] 周期链路故障调度已启用："
+              << "已解析链路数 totalResolvedLinks=" << runtime->uniqueIslPairs.size()
+              << " 未解析对端数量 unresolvedPeerCount=" << unresolvedPeerCount
+              << " 概率 probability=" << failureProbability
+              << " 周期秒数 cyclePeriodSeconds=" << cyclePeriodSeconds
+              << " 开始时间 startSeconds=" << startSeconds
+              << " 停止时间 stopSeconds=" << stopSeconds
               << std::endl;
 
     if (runtime->uniqueIslPairs.empty())
     {
-        std::cout << "[LINK-FAILURE] no resolved ISL pairs, skip periodic scheduling." << std::endl;
+        std::cout << "[链路故障] 没有解析到ISL链路对，跳过周期性链路故障调度。" << std::endl;
         return;
     }
 
@@ -1826,8 +1876,8 @@ BackfillNeighborPortMapsFromPhysicalProbe(
         }
     }
 
-    std::cout << "[TSN-DGM-CROSSLINK] neighborPortMaps backfilled from physical probe: "
-              << inserted << " missing entries inserted" << std::endl;
+    std::cout << "[TSN-DGM跨星座链路] 已根据物理链路探测结果回填 neighborPortMaps："
+              << inserted << " 个缺失条目已插入" << std::endl;
 }
 
 Ptr<NetDevice>
@@ -1872,25 +1922,25 @@ BuildSatelliteMetricsFromDelayAndResidualBandwidth(const NodeContainer& satellit
             dump.open(dumpPath, std::ios::out | std::ios::trunc);
             if (!dump.is_open())
             {
-                std::cerr << "Failed to open OSPF dynamic metric dump file: " << dumpPath << std::endl;
+                std::cerr << "无法打开OSPF动态度量转储文件：" << dumpPath << std::endl;
             }
             else
             {
-                dump << "[OspfDynamicMetricInitialDump]\n"
+                dump << "[OSPF动态度量初始转储]\n"
                      << "timeSeconds=0\n"
                      << "delayWeight=" << params.delayWeight << "\n"
                      << "bandwidthWeight=" << params.bandwidthWeight << "\n"
                      << "minMetric=" << params.minMetric << "\n"
                      << "maxMetric=" << params.maxMetric << "\n"
                      << "nonSatMetric=" << params.nonSatMetric << "\n"
-                     << "expectedDirectedGraphEdges=" << effectiveDirectedIsls.size() << "\n"
+                     << "期望有向图边数 expectedDirectedGraphEdges=" << effectiveDirectedIsls.size() << "\n"
                      << "----\n";
                 dump << std::fixed << std::setprecision(6);
             }
         }
         catch (const std::exception& e)
         {
-            std::cerr << "Failed to prepare OSPF dynamic metric dump file " << dumpPath << ": "
+            std::cerr << "无法准备OSPF动态度量转储文件 " << dumpPath << ": "
                       << e.what() << std::endl;
         }
     }
@@ -1906,7 +1956,7 @@ BuildSatelliteMetricsFromDelayAndResidualBandwidth(const NodeContainer& satellit
         const uint32_t satId = sat->GetId();
         if (satId >= metrics.size())
         {
-            NS_FATAL_ERROR("Satellite nodeId out of metrics range: nodeId="
+            NS_FATAL_ERROR("卫星nodeId超出度量数组范围：nodeId="
                            << satId << " metrics.size=" << metrics.size());
         }
 
@@ -1960,13 +2010,13 @@ BuildSatelliteMetricsFromDelayAndResidualBandwidth(const NodeContainer& satellit
     if (dump.is_open())
     {
         dump << "----\n"
-             << "emittedMetricEdges=" << emittedMetricEdges << "\n";
+             << "已输出度量边数 emittedMetricEdges=" << emittedMetricEdges << "\n";
     }
     if (emittedMetricEdges != effectiveDirectedIsls.size())
     {
-        std::cerr << "[OspfDynamicMetricInitialDump] warning: emittedMetricEdges="
+        std::cerr << "[OSPF动态度量初始转储] 警告：已输出度量边数 emittedMetricEdges="
                   << emittedMetricEdges
-                  << " expectedDirectedGraphEdges=" << effectiveDirectedIsls.size() << std::endl;
+                  << " 期望有向图边数 expectedDirectedGraphEdges=" << effectiveDirectedIsls.size() << std::endl;
     }
 
     return metrics;
@@ -2099,24 +2149,24 @@ InstallDirectedIslTrafficMonitor(
         }
     }
 
-    std::cout << "[DirectedIslTrafficMonitor] expectedDirectedGraphEdges="
+    std::cout << "[有向ISL流量监控] 期望有向图边数 expectedDirectedGraphEdges="
               << g_expectedDirectedGraphEdges << std::endl;
-    std::cout << "[DirectedIslTrafficMonitor] monitoredDirectedIslCount="
+    std::cout << "[有向ISL流量监控] 已监控有向ISL数量 monitoredDirectedIslCount="
               << g_directedIslStates.size() << std::endl;
-    std::cout << "[DirectedIslTrafficMonitor] selfLoopSkipped=" << selfLoopSkipped << std::endl;
-    std::cout << "[DirectedIslTrafficMonitor] notInGraphSkipped=" << notInGraphSkipped
+    std::cout << "[有向ISL流量监控] 跳过自环数量 selfLoopSkipped=" << selfLoopSkipped << std::endl;
+    std::cout << "[有向ISL流量监控] 跳过不在图中数量 notInGraphSkipped=" << notInGraphSkipped
               << std::endl;
-    std::cout << "[DirectedIslTrafficMonitor] duplicateSkipped=" << duplicateSkipped
+    std::cout << "[有向ISL流量监控] 跳过重复数量 duplicateSkipped=" << duplicateSkipped
               << std::endl;
-    std::cout << "[DirectedIslTrafficMonitor] missingDeviceSkipped=" << missingDeviceSkipped
+    std::cout << "[有向ISL流量监控] 跳过缺失设备数量 missingDeviceSkipped=" << missingDeviceSkipped
               << std::endl;
-    std::cout << "[DirectedIslTrafficMonitor] traceFailed=" << traceFailed << std::endl;
+    std::cout << "[有向ISL流量监控] 跟踪挂接失败数量 traceFailed=" << traceFailed << std::endl;
 
     if (g_directedIslStates.size() != g_expectedDirectedGraphEdges)
     {
-        std::cerr << "[DirectedIslTrafficMonitor] warning: monitoredDirectedIslCount="
+        std::cerr << "[有向ISL流量监控] 警告：已监控有向ISL数量 monitoredDirectedIslCount="
                   << g_directedIslStates.size()
-                  << " expectedDirectedGraphEdges=" << g_expectedDirectedGraphEdges << std::endl;
+                  << " 期望有向图边数 expectedDirectedGraphEdges=" << g_expectedDirectedGraphEdges << std::endl;
     }
 
     try
@@ -2130,19 +2180,19 @@ InstallDirectedIslTrafficMonitor(
         std::ofstream out(indexDumpPath, std::ios::out | std::ios::trunc);
         if (!out.is_open())
         {
-            std::cerr << "[DirectedIslTrafficMonitor] failed to open index dump file: "
+            std::cerr << "[有向ISL流量监控] 无法打开索引转储文件："
                       << indexDumpPath << std::endl;
             return;
         }
 
-        out << "[DirectedIslTrafficMonitorIndex]\n"
-            << "expectedDirectedGraphEdges=" << g_expectedDirectedGraphEdges << "\n"
-            << "monitoredDirectedIslCount=" << g_directedIslStates.size() << "\n"
-            << "selfLoopSkipped=" << selfLoopSkipped << "\n"
-            << "notInGraphSkipped=" << notInGraphSkipped << "\n"
-            << "duplicateSkipped=" << duplicateSkipped << "\n"
-            << "missingDeviceSkipped=" << missingDeviceSkipped << "\n"
-            << "traceFailed=" << traceFailed << "\n"
+        out << "[有向ISL流量监控索引]\n"
+            << "期望有向图边数 expectedDirectedGraphEdges=" << g_expectedDirectedGraphEdges << "\n"
+            << "已监控有向ISL数量 monitoredDirectedIslCount=" << g_directedIslStates.size() << "\n"
+            << "跳过自环数量 selfLoopSkipped=" << selfLoopSkipped << "\n"
+            << "跳过不在图中数量 notInGraphSkipped=" << notInGraphSkipped << "\n"
+            << "跳过重复数量 duplicateSkipped=" << duplicateSkipped << "\n"
+            << "跳过缺失设备数量 missingDeviceSkipped=" << missingDeviceSkipped << "\n"
+            << "跟踪挂接失败数量 traceFailed=" << traceFailed << "\n"
             << "----\n";
         for (const auto& line : indexLines)
         {
@@ -2151,7 +2201,7 @@ InstallDirectedIslTrafficMonitor(
     }
     catch (const std::exception& e)
     {
-        std::cerr << "[DirectedIslTrafficMonitor] failed to write index dump " << indexDumpPath
+        std::cerr << "[有向ISL流量监控] 无法写入索引转储文件 " << indexDumpPath
                   << ": " << e.what() << std::endl;
     }
 }
@@ -2164,7 +2214,7 @@ DumpAndResetDirectedIslMetricSamples(const std::filesystem::path& outputPath,
 {
     if (windowSeconds <= 0.0)
     {
-        std::cerr << "[DirectedIslTrafficMonitor] invalid windowSeconds=" << windowSeconds
+        std::cerr << "[有向ISL流量监控] 非法 windowSeconds=" << windowSeconds
                   << std::endl;
         return;
     }
@@ -2179,7 +2229,7 @@ DumpAndResetDirectedIslMetricSamples(const std::filesystem::path& outputPath,
     }
     catch (const std::exception& e)
     {
-        std::cerr << "[DirectedIslTrafficMonitor] failed to prepare output directory for "
+        std::cerr << "[有向ISL流量监控] 无法准备输出目录："
                   << outputPath << ": " << e.what() << std::endl;
     }
 
@@ -2187,17 +2237,17 @@ DumpAndResetDirectedIslMetricSamples(const std::filesystem::path& outputPath,
                       std::ios::out | (append ? std::ios::app : std::ios::trunc));
     if (!out.is_open())
     {
-        std::cerr << "[DirectedIslTrafficMonitor] failed to open sample output file: "
+        std::cerr << "[有向ISL流量监控] 无法打开采样输出文件："
                   << outputPath << std::endl;
         return;
     }
 
     out << std::fixed << std::setprecision(6);
-    out << "[OspfDynamicMetricWindow]\n"
+    out << "[OSPF动态度量采样窗口]\n"
         << "timeSeconds=" << Simulator::Now().GetSeconds() << "\n"
         << "windowSeconds=" << windowSeconds << "\n"
-        << "expectedDirectedGraphEdges=" << g_expectedDirectedGraphEdges << "\n"
-        << "monitoredDirectedIslCount=" << g_directedIslStates.size() << "\n"
+        << "期望有向图边数 expectedDirectedGraphEdges=" << g_expectedDirectedGraphEdges << "\n"
+        << "已监控有向ISL数量 monitoredDirectedIslCount=" << g_directedIslStates.size() << "\n"
         << "----\n";
 
     for (auto& [key, state] : g_directedIslStates)
@@ -2279,7 +2329,7 @@ BuildSatelliteMetricsFromCurrentResidualBandwidthPreview(
         dump.open(dumpPath, std::ios::out | std::ios::app);
         if (!dump.is_open())
         {
-            std::cerr << "[OspfDynamicMetricPreview] failed to open dump file: " << dumpPath
+            std::cerr << "[OSPF动态度量预览] 无法打开转储文件：" << dumpPath
                       << std::endl;
         }
         else
@@ -2289,7 +2339,7 @@ BuildSatelliteMetricsFromCurrentResidualBandwidthPreview(
     }
     catch (const std::exception& e)
     {
-        std::cerr << "[OspfDynamicMetricPreview] failed to prepare dump file " << dumpPath
+        std::cerr << "[OSPF动态度量预览] 无法准备转储文件 " << dumpPath
                   << ": " << e.what() << std::endl;
     }
 
@@ -2305,7 +2355,7 @@ BuildSatelliteMetricsFromCurrentResidualBandwidthPreview(
         const uint32_t satId = sat->GetId();
         if (satId >= metrics.size())
         {
-            NS_FATAL_ERROR("Satellite nodeId out of metrics range: nodeId="
+            NS_FATAL_ERROR("卫星nodeId超出度量数组范围：nodeId="
                            << satId << " metrics.size=" << metrics.size());
         }
 
@@ -2438,10 +2488,10 @@ BuildSatelliteMetricsFromCurrentResidualBandwidthPreview(
 
     if (dump.is_open())
     {
-        dump << "[OspfDynamicMetricPreview]\n"
+        dump << "[OSPF动态度量预览]\n"
              << "timeSeconds=" << Simulator::Now().GetSeconds() << "\n"
-             << "expectedDirectedGraphEdges=" << effectiveDirectedIsls.size() << "\n"
-             << "emittedMetricEdges=" << emittedMetricEdges << "\n"
+             << "期望有向图边数 expectedDirectedGraphEdges=" << effectiveDirectedIsls.size() << "\n"
+             << "已输出度量边数 emittedMetricEdges=" << emittedMetricEdges << "\n"
              << "missingRuntimeState=" << missingRuntimeState << "\n"
              << "metricChangeHysteresisRatio=" << params.metricChangeHysteresisRatio << "\n"
              << "metricChangeHysteresisAbsolute=" << params.metricChangeHysteresisAbsolute << "\n"
@@ -2466,9 +2516,9 @@ BuildSatelliteMetricsFromCurrentResidualBandwidthPreview(
 
     if (emittedMetricEdges != effectiveDirectedIsls.size())
     {
-        std::cerr << "[OspfDynamicMetricPreview] warning: emittedMetricEdges="
+        std::cerr << "[OSPF动态度量预览] 警告：已输出度量边数 emittedMetricEdges="
                   << emittedMetricEdges
-                  << " expectedDirectedGraphEdges=" << effectiveDirectedIsls.size() << std::endl;
+                  << " 期望有向图边数 expectedDirectedGraphEdges=" << effectiveDirectedIsls.size() << std::endl;
     }
 
     return metrics;
@@ -2498,13 +2548,13 @@ ScheduleDirectedIslMetricSamplingAndPreview(
             std::ofstream clearPreview(previewOutputPath, std::ios::out | std::ios::trunc);
             if (!clearPreview.is_open())
             {
-                std::cerr << "[OspfDynamicMetricPreview] failed to clear dump file: "
+                std::cerr << "[OSPF动态度量预览] 无法清空转储文件："
                           << previewOutputPath << std::endl;
             }
         }
         catch (const std::exception& e)
         {
-            std::cerr << "[OspfDynamicMetricPreview] failed to clear dump file "
+            std::cerr << "[OSPF动态度量预览] 无法清空转储文件 "
                       << previewOutputPath << ": " << e.what() << std::endl;
         }
     }
@@ -2712,7 +2762,7 @@ WriteBoundaryEmptySatelliteExplanation(
         return;
     }
 
-    ofs << "[BoundaryEmptySatelliteExplanation]\n";
+    ofs << "[边界空流表卫星说明]\n";
     ofs << "installationRule=UpdateFlowTableFromExplicitRoutes installs entries only for path[i], "
            "i in [0, path.size()-2]; path.back() receives no forwarding entry.\n";
     ofs << "----\n";
@@ -3031,13 +3081,13 @@ CollectSatelliteSwitchDevicesInSatelliteOrder(const NodeContainer& satellites)
         switches.Add(switchDev);
     }
 
-    std::cout << "[FLOWTABLE] collected/ensured satelliteNetDevice switches="
+    std::cout << "[流表] 已收集/确保存在 satelliteNetDevice 交换设备数量="
               << switches.GetN()
-              << " satellites=" << satellites.GetN()
-              << " existingSwitchCount=" << existingSwitchCount
-              << " createdSwitchCount=" << createdSwitchCount
-              << " registeredPortCount=" << registeredPortCount
-              << " skippedPortCount=" << skippedPortCount
+              << " 卫星数量 satellites=" << satellites.GetN()
+              << " 已有交换设备数 existingSwitchCount=" << existingSwitchCount
+              << " 新建交换设备数 createdSwitchCount=" << createdSwitchCount
+              << " 注册端口数 registeredPortCount=" << registeredPortCount
+              << " 跳过端口数 skippedPortCount=" << skippedPortCount
               << std::endl;
 
     return switches;
@@ -3072,12 +3122,12 @@ InstallFullSatelliteFib(const NetDeviceContainer& switches,
         ++installedCount;
     }
 
-    std::cout << "[FLOWTABLE] SetFlowTable applied: installedSatellites="
+    std::cout << "[流表] 流表已下发：installedSatellites="
               << installedCount
-              << " skipped=" << skippedCount
-              << " switches=" << switches.GetN()
-              << " satelliteCount=" << satelliteCount
-              << " flowtableVectorSize=" << satelliteFlowtables.size()
+              << " 跳过数量 skipped=" << skippedCount
+              << " 交换设备数 switches=" << switches.GetN()
+              << " 卫星数量 satelliteCount=" << satelliteCount
+              << " 流表向量大小 flowtableVectorSize=" << satelliteFlowtables.size()
               << std::endl;
 }
 
@@ -3102,7 +3152,7 @@ DumpSatelliteFlowTablesWithIndex(const NodeContainer& satellites,
 
         if (indexOut.is_open())
         {
-            indexOut << "[SatelliteFlowTableIndex]\n";
+            indexOut << "[卫星流表索引]\n";
             indexOut << "timeSeconds=" << timeSeconds << '\n';
             indexOut << "totalSatellites=" << stats.totalSatellites << '\n';
             indexOut << "satellitesOnAnyBusinessPath=" << stats.satellitesOnAnyBusinessPath
@@ -3182,7 +3232,7 @@ DumpSatelliteFlowTablesWithIndex(const NodeContainer& satellites,
                 ofs << "entryCount: " << entryCount << "\n";
                 if (flowtableText.find_first_not_of(" \t\r\n") == std::string::npos)
                 {
-                    ofs << "Flowtable empty\n";
+                    ofs << "流表为空\n";
                 }
                 else
                 {
@@ -3193,7 +3243,7 @@ DumpSatelliteFlowTablesWithIndex(const NodeContainer& satellites,
                     }
                     if (entryCount == 0)
                     {
-                        ofs << "Flowtable contains no entries\n";
+                        ofs << "流表不包含任何条目\n";
                     }
                 }
                 ofs << "=== end device ===\n";
@@ -3202,7 +3252,7 @@ DumpSatelliteFlowTablesWithIndex(const NodeContainer& satellites,
             std::string reason;
             if (!hasFlowtableDevice)
             {
-                ofs << "No flowtable-capable device on this node\n";
+                ofs << "该节点没有支持流表的设备\n";
                 ++stats.noFlowtableDeviceSatellites;
                 ++stats.emptyFlowtableSatellites;
                 reason = "has_no_flowtable_capable_device";
@@ -3339,6 +3389,27 @@ GetHighPriorityEffectiveModeForInstalledPathCount(uint32_t installedPathCount)
     return HighPriorityEffectiveMode::FAILED;
 }
 
+bool
+IsStrictThreePathRequested(uint32_t requestedPathCount)
+{
+    return requestedPathCount == 3;
+}
+
+bool
+IsStrictThreePathSatisfied(uint32_t requestedPathCount, uint32_t installedPathCount)
+{
+    return IsStrictThreePathRequested(requestedPathCount) && installedPathCount == requestedPathCount;
+}
+
+bool
+ShouldCountAsThreePathProtection(HighPriorityEffectiveMode effectiveMode,
+                                 uint32_t requestedPathCount,
+                                 uint32_t installedPathCount)
+{
+    return effectiveMode == HighPriorityEffectiveMode::THREE_PATH_MR_RSVP &&
+           IsStrictThreePathSatisfied(requestedPathCount, installedPathCount);
+}
+
 std::string
 GetHighPriorityEffectiveModeReason(HighPriorityEffectiveMode mode)
 {
@@ -3398,6 +3469,10 @@ struct HighPriorityRsvpFlowContext
     std::set<uint32_t> qosNodeIds;
     MrPathInstallResult installResult;
     HighPriorityEffectiveMode effectiveMode{HighPriorityEffectiveMode::FAILED};
+    bool initialInstallEvaluated{false};
+    bool initialInstallSuccess{false};
+    uint32_t initialInstalledPathCount{0};
+    HighPriorityEffectiveMode initialEffectiveMode{HighPriorityEffectiveMode::FAILED};
     std::map<uint32_t, std::vector<uint32_t>> pathNodesById;
     std::map<uint32_t, HighPriorityMrPathSource> pathSourceById;
     std::map<uint32_t, OspfRsvpPathSource> providerInternalSourceById;
@@ -3421,9 +3496,17 @@ ApplyHighPriorityEffectiveModeFromInstalledPathCount(HighPriorityRsvpFlowContext
 {
     flow.effectiveMode =
         GetHighPriorityEffectiveModeForInstalledPathCount(flow.installResult.installedPathCount);
-    flow.installResult.success =
-        flow.effectiveMode != HighPriorityEffectiveMode::FAILED;
     flow.installResult.reason = GetHighPriorityEffectiveModeReason(flow.effectiveMode);
+    flow.installResult.success = flow.effectiveMode != HighPriorityEffectiveMode::FAILED;
+
+    if (IsStrictThreePathRequested(flow.installResult.requestedPathCount) &&
+        !IsStrictThreePathSatisfied(flow.installResult.requestedPathCount,
+                                    flow.installResult.installedPathCount))
+    {
+        flow.installResult.success = false;
+        flow.installResult.reason +=
+            "；严格3路MR-RSVP未满足，结果不得计入3路保护实验";
+    }
 }
 
 HighPriorityMrPathSource
@@ -3629,10 +3712,10 @@ BackfillHighPriorityPath1ReservationsFromOspfCandidatePaths(
         }
     }
 
-    std::cout << "[MR-RSVP-QOS-BACKFILL] Updated path1 reservations from OSPF candidate paths:"
-              << " flows=" << flowUpdatedCount
-              << " hopReservations=" << hopUpdatedCount
-              << " skipped=" << hopSkippedCount << std::endl;
+    std::cout << "[MR-RSVP-QoS回填] 已根据OSPF候选路径回填path1预留："
+              << " 业务流数量 flows=" << flowUpdatedCount
+              << " 逐跳预留数量 hopReservations=" << hopUpdatedCount
+              << " 跳过数量 skipped=" << hopSkippedCount << std::endl;
 }
 
 Ptr<Node>
@@ -4203,7 +4286,7 @@ ComputeMrAlternatePathIsl(const NodeContainer& allNodes,
 
     if (egressSats.empty())
     {
-        std::cout << "[MR-ALT-ISL] " << pathLabel << " no egress satellites for dst=" << dstNodeId << "\n";
+        std::cout << "[MR备用ISL路径] " << pathLabel << " 没有找到可到达目的节点的出站卫星，dst=" << dstNodeId << "\n";
         return {};
     }
 
@@ -4248,8 +4331,8 @@ ComputeMrAlternatePathIsl(const NodeContainer& allNodes,
         bool usedEgress = usedEgressSatIds.count(bestEs) > 0;
         uint32_t islHops = static_cast<uint32_t>(bestPath.size() - 1);
         bestPath.push_back(dstNodeId); // append GSL hop
-        std::cout << "[MR-ALT-ISL] " << pathLabel
-                  << " found (fully disjoint): egressSat=" << bestEs
+        std::cout << "[MR备用ISL路径] " << pathLabel
+                  << " 已找到（完全边不相交）：egressSat=" << bestEs
                   << " islHops=" << islHops
                   << " usedEgress=" << (usedEgress ? "true" : "false")
                   << " relaxedEdges=0"
@@ -4276,8 +4359,8 @@ ComputeMrAlternatePathIsl(const NodeContainer& allNodes,
             bool usedEgress = usedEgressSatIds.count(bestEs) > 0;
             uint32_t islHops = static_cast<uint32_t>(bestPath.size() - 1);
             bestPath.push_back(dstNodeId);
-            std::cout << "[MR-ALT-ISL] " << pathLabel
-                      << " found (relaxed): egressSat=" << bestEs
+            std::cout << "[MR备用ISL路径] " << pathLabel
+                      << " 已找到（放松约束后）：egressSat=" << bestEs
                       << " islHops=" << islHops
                       << " usedEgress=" << (usedEgress ? "true" : "false")
                       << " relaxedEdges=" << (relaxIdx + 1)
@@ -4292,7 +4375,7 @@ ComputeMrAlternatePathIsl(const NodeContainer& allNodes,
         }
     }
 
-    std::cout << "[MR-ALT-ISL] " << pathLabel << " no alternate ISL path found after full relaxation\n";
+    std::cout << "[MR备用ISL路径] " << pathLabel << " 完全放松约束后仍未找到备用ISL路径\n";
     return {};
 }
 
@@ -4311,12 +4394,12 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
     std::ofstream detail(detailPath, std::ios::out | std::ios::trunc);
     if (detail.is_open())
     {
-        detail << "[HighPriorityMrDataPlaneRefresh]\n";
-        detail << "allowTopologyFallbackMrPaths="
+        detail << "[高优先级MR数据面刷新]\n";
+        detail << "是否允许拓扑fallback路径 allowTopologyFallbackMrPaths="
                << (allowTopologyFallbackMrPaths ? "true" : "false") << "\n";
-        detail << "说明：pathId=1 使用 OSPF candidate business path，以保证与 full-FIB 实际转发路径一致；"
+        detail << "说明：pathId=1 使用 OSPF候选业务路径，以保证与 全量FIB 实际转发路径一致；"
                   "pathId=2/3 优先使用 OspfRsvpRouteProvider，provider无有效差异路径时才回退到本地ISL BFS。\n";
-        detail << "说明：每条 MR path 使用独立 dataPlaneFlowId=flowId*100+pathId 写入卫星流表。\n";
+        detail << "说明：每条 MR路径 使用独立 dataPlaneFlowId=flowId*100+pathId 写入卫星流表。\n";
         detail << "----\n";
     }
 
@@ -4324,7 +4407,7 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
     {
         if (detail.is_open())
         {
-            detail << "[flow] businessId=" << flow.businessId
+            detail << "[业务流] businessId=" << flow.businessId
                    << " flowId=" << flow.flowId
                    << " sessionId=" << flow.sessionId
                    << " group=" << flow.mrGroupId << "\n";
@@ -4385,7 +4468,7 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
             std::vector<uint32_t> pathNodes;
             HighPriorityMrPathSource pathSource = HighPriorityMrPathSource::UNKNOWN;
             OspfRsvpPathSource providerInternalSource = OspfRsvpPathSource::UNKNOWN;
-            std::string providerBuildReason = "path source unknown";
+            std::string providerBuildReason = "路径来源未知";
             if (pathId == 1)
             {
                 pathNodes = path1Nodes;
@@ -4411,7 +4494,7 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
                             if (detail.is_open())
                             {
                                 detail << "pathId=" << pathId
-                                       << " providerPathRejected"
+                                       << " provider路径被拒绝"
                                        << " reason=identical_to_existing_path"
                                        << " identicalPathId=" << identicalPathId
                                        << " providerInternalSource=" << ToString(providerInternalSource)
@@ -4428,7 +4511,7 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
                     else if (detail.is_open())
                     {
                         detail << "pathId=" << pathId
-                               << " providerPathRejected reason=no_provider_path"
+                               << " provider路径被拒绝 reason=no_provider_path"
                                << " providerInternalSource=" << ToString(providerInternalSource)
                                << " providerBuildReason=" << providerBuildReason
                                << "\n";
@@ -4437,7 +4520,7 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
                 else if (detail.is_open())
                 {
                     detail << "pathId=" << pathId
-                           << " providerPathRejected reason=no_provider\n";
+                           << " provider路径被拒绝 reason=no_provider\n";
                 }
 
                 if (pathNodes.empty() && !path1Nodes.empty())
@@ -4460,7 +4543,7 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
                             if (detail.is_open())
                             {
                                 detail << "pathId=" << pathId
-                                       << " fallbackPathRejected"
+                                       << " fallback路径被拒绝"
                                        << " reason=identical_to_existing_path"
                                        << " identicalPathId=" << identicalPathId
                                        << "\n";
@@ -4475,7 +4558,7 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
                     else if (detail.is_open())
                     {
                         detail << "pathId=" << pathId
-                               << " fallbackPathRejected reason=no_isl_bfs_path\n";
+                               << " fallback路径被拒绝 reason=no_isl_bfs_path\n";
                     }
                 }
             }
@@ -4544,7 +4627,7 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
             flow.pathNodesById[pathId] = pathNodes;
             flow.pathSourceById[pathId] = pathSource;
             if (providerInternalSource != OspfRsvpPathSource::UNKNOWN ||
-                providerBuildReason != "path source unknown")
+                providerBuildReason != "路径来源未知")
             {
                 flow.providerInternalSourceById[pathId] = providerInternalSource;
                 flow.providerBuildReasonById[pathId] = providerBuildReason;
@@ -4605,6 +4688,126 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
     }
 }
 
+bool
+IsFinalThreePathProtectionSuccess(const HighPriorityRsvpFlowContext& flow)
+{
+    return flow.installResult.success &&
+           ShouldCountAsThreePathProtection(flow.effectiveMode,
+                                            flow.installResult.requestedPathCount,
+                                            flow.installResult.installedPathCount);
+}
+
+std::pair<uint32_t, uint32_t>
+CountHighPriorityFinalInstallResults(const std::vector<HighPriorityRsvpFlowContext>& flows)
+{
+    uint32_t successCount = 0;
+    uint32_t failedCount = 0;
+    for (const auto& flow : flows)
+    {
+        if (IsFinalThreePathProtectionSuccess(flow))
+        {
+            ++successCount;
+        }
+        else
+        {
+            ++failedCount;
+        }
+    }
+    return {successCount, failedCount};
+}
+
+void
+WriteHighPriorityMrRsvpInstallSummary(const std::filesystem::path& summaryPath,
+                                      Ptr<RsvpQosState> qosState,
+                                      const std::vector<HighPriorityRsvpFlowContext>& flows,
+                                      const std::string& summaryPhase)
+{
+    const auto [successCount, failedCount] = CountHighPriorityFinalInstallResults(flows);
+    std::ofstream out(summaryPath, std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        std::cerr << "无法写入高优先级MR-RSVP安装汇总文件: " << summaryPath << std::endl;
+        return;
+    }
+
+    out << "[高优先级设备层MR-RSVP安装汇总]\n";
+    out << "summaryPhase=" << summaryPhase << "\n";
+    out << "统计口径 countBasis=finalThreePathProtectionSuccess\n";
+    out << "安装成功数量 successCount=" << successCount << "\n";
+    out << "安装失败数量 failedCount=" << failedCount << "\n";
+    out << "高优先级业务总数 highPriorityFlowCount=" << flows.size() << "\n";
+    out << "----\n";
+    for (const auto& flow : flows)
+    {
+        const bool strictThreePathSatisfied =
+            IsStrictThreePathSatisfied(flow.installResult.requestedPathCount,
+                                       flow.installResult.installedPathCount);
+        const bool finalThreePathProtectionSuccess = IsFinalThreePathProtectionSuccess(flow);
+        const bool resultShouldBeCountedAsThreePathProtection =
+            ShouldCountAsThreePathProtection(flow.effectiveMode,
+                                             flow.installResult.requestedPathCount,
+                                             flow.installResult.installedPathCount);
+        out << "业务ID businessId=" << flow.businessId
+            << " 源节点ID srcNodeId=" << flow.srcNodeId
+            << " 目的节点ID dstNodeId=" << flow.dstNodeId
+            << " RSVP会话ID sessionId=" << flow.sessionId
+            << " MR组ID mrGroupId=" << flow.mrGroupId
+            << " 控制端口 controlPort=" << flow.controlPort
+            << " 数据端口 dataPort=" << flow.dataPort
+            << " 请求路径数量 requestedPathCount=" << flow.installResult.requestedPathCount
+            << " strictPathCountEnabled=true"
+            << " initialInstallEvaluated=" << (flow.initialInstallEvaluated ? "true" : "false")
+            << " initialInstallSuccess=" << (flow.initialInstallSuccess ? "true" : "false")
+            << " initialInstalledPathCount=" << flow.initialInstalledPathCount
+            << " initialEffectiveMode=" << ToString(flow.initialEffectiveMode)
+            << " finalEffectiveInstallSuccess=" << (flow.installResult.success ? "true" : "false")
+            << " finalThreePathProtectionSuccess="
+            << (finalThreePathProtectionSuccess ? "true" : "false")
+            << " strictThreePathSatisfied=" << (strictThreePathSatisfied ? "true" : "false")
+            << " resultShouldBeCountedAsThreePathProtection="
+            << (resultShouldBeCountedAsThreePathProtection ? "true" : "false")
+            << " 安装是否成功 installSuccess=" << (flow.installResult.success ? "true" : "false")
+            << " 已安装路径数量 installedPathCount=" << flow.installResult.installedPathCount
+            << " effectiveMode=" << ToString(flow.effectiveMode)
+            << " 原因 reason=" << flow.installResult.reason << "\n";
+        for (const auto& [pathId, nodes] : flow.pathNodesById)
+        {
+            out << "  路径ID pathId=" << pathId << " 节点序列 nodes=";
+            for (size_t i = 0; i < nodes.size(); ++i)
+            {
+                if (i != 0)
+                {
+                    out << "->";
+                }
+                out << nodes[i];
+            }
+            auto sourceIt = flow.pathSourceById.find(pathId);
+            const HighPriorityMrPathSource source =
+                sourceIt == flow.pathSourceById.end() ? HighPriorityMrPathSource::UNKNOWN : sourceIt->second;
+            auto providerSourceIt = flow.providerInternalSourceById.find(pathId);
+            const OspfRsvpPathSource providerSource =
+                providerSourceIt == flow.providerInternalSourceById.end()
+                    ? OspfRsvpPathSource::UNKNOWN
+                    : providerSourceIt->second;
+            auto providerReasonIt = flow.providerBuildReasonById.find(pathId);
+            const std::string providerReason =
+                providerReasonIt == flow.providerBuildReasonById.end()
+                    ? ""
+                    : providerReasonIt->second;
+            out << " pathSource=" << ToString(source)
+                << " providerInternalSource=" << ToString(providerSource)
+                << " providerBuildReason=" << providerReason << "\n";
+        }
+        for (const auto& [pathId, childSessionId] : flow.installResult.childSessionIdByPathId)
+        {
+            out << "  子会话 childSessionId=" << childSessionId
+                << " pathId=" << pathId
+                << " qosReservationCount=" << CountQosReservationsForSession(qosState, childSessionId)
+                << "\n";
+        }
+    }
+}
+
 void
 InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
                                       NodeContainer& allNodes,
@@ -4630,6 +4833,10 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         if (!srcNode || !dstNode)
         {
             flow.installResult.reason = "源节点或目的节点不存在";
+            flow.initialInstallEvaluated = true;
+            flow.initialInstallSuccess = false;
+            flow.initialInstalledPathCount = 0;
+            flow.initialEffectiveMode = HighPriorityEffectiveMode::FAILED;
             ++failedCount;
             continue;
         }
@@ -4638,6 +4845,10 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         if (!srcOspf)
         {
             flow.installResult.reason = "源节点没有安装OspfApp";
+            flow.initialInstallEvaluated = true;
+            flow.initialInstallSuccess = false;
+            flow.initialInstalledPathCount = 0;
+            flow.initialEffectiveMode = HighPriorityEffectiveMode::FAILED;
             ++failedCount;
             continue;
         }
@@ -4719,8 +4930,8 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.senderRsvp->SetEnableMrRsvp(true);
         flow.senderRsvp->SetMrGroupId(flow.mrGroupId);
         flow.senderRsvp->SetMrTargetPathCount(flow.pathCount);
-        flow.senderRsvp->SetMrMinActivePaths(1);
-        flow.senderRsvp->SetMrStrictPathCount(false);
+        flow.senderRsvp->SetMrMinActivePaths(flow.pathCount);
+        flow.senderRsvp->SetMrStrictPathCount(true);
         flow.senderRsvp->SetPathRefreshEnabled(false);
         flow.senderRsvp->SetRouteProvider(flow.provider);
         flow.senderRsvp->SetQosState(qosState);
@@ -4757,8 +4968,8 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.receiverRsvp->SetEnableMrRsvp(true);
         flow.receiverRsvp->SetMrGroupId(flow.mrGroupId);
         flow.receiverRsvp->SetMrTargetPathCount(flow.pathCount);
-        flow.receiverRsvp->SetMrMinActivePaths(1);
-        flow.receiverRsvp->SetMrStrictPathCount(false);
+        flow.receiverRsvp->SetMrMinActivePaths(flow.pathCount);
+        flow.receiverRsvp->SetMrStrictPathCount(true);
         flow.receiverRsvp->SetPathRefreshEnabled(false);
         flow.receiverRsvp->SetQosState(qosState);
         flow.receiverRsvp->AddReceiverReservation(flow.sessionId,
@@ -4866,6 +5077,10 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.installResult.installedPathCount = static_cast<uint32_t>(flow.installResult.installedPathIds.size());
         flow.installResult.realDistinctPathCount = flow.installResult.installedPathCount;
         ApplyHighPriorityEffectiveModeFromInstalledPathCount(flow);
+        flow.initialInstallEvaluated = true;
+        flow.initialInstallSuccess = flow.installResult.success;
+        flow.initialInstalledPathCount = flow.installResult.installedPathCount;
+        flow.initialEffectiveMode = flow.effectiveMode;
         if (flow.installResult.success)
         {
             ++successCount;
@@ -4876,67 +5091,14 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         }
     }
 
-    std::ofstream out(summaryPath, std::ios::out | std::ios::trunc);
-    if (out.is_open())
-    {
-        out << "[高优先级设备层MR-RSVP安装汇总]\n";
-        out << "安装成功数量 successCount=" << successCount << "\n";
-        out << "安装失败数量 failedCount=" << failedCount << "\n";
-        out << "高优先级业务总数 highPriorityFlowCount=" << mixedApps.highPriorityFlows.size() << "\n";
-        out << "----\n";
-        for (const auto& flow : mixedApps.highPriorityFlows)
-        {
-            out << "业务ID businessId=" << flow.businessId
-                << " 源节点ID srcNodeId=" << flow.srcNodeId
-                << " 目的节点ID dstNodeId=" << flow.dstNodeId
-                << " RSVP会话ID sessionId=" << flow.sessionId
-                << " MR组ID mrGroupId=" << flow.mrGroupId
-                << " 控制端口 controlPort=" << flow.controlPort
-                << " 数据端口 dataPort=" << flow.dataPort
-                << " 安装是否成功 installSuccess=" << (flow.installResult.success ? "true" : "false")
-                << " 已安装路径数量 installedPathCount=" << flow.installResult.installedPathCount
-                << " effectiveMode=" << ToString(flow.effectiveMode)
-                << " 原因 reason=" << flow.installResult.reason << "\n";
-            for (const auto& [pathId, nodes] : flow.pathNodesById)
-            {
-                out << "  路径ID pathId=" << pathId << " 节点序列 nodes=";
-                for (size_t i = 0; i < nodes.size(); ++i)
-                {
-                    if (i != 0)
-                    {
-                        out << "->";
-                    }
-                    out << nodes[i];
-                }
-                auto sourceIt = flow.pathSourceById.find(pathId);
-                const HighPriorityMrPathSource source =
-                    sourceIt == flow.pathSourceById.end() ? HighPriorityMrPathSource::UNKNOWN : sourceIt->second;
-                auto providerSourceIt = flow.providerInternalSourceById.find(pathId);
-                const OspfRsvpPathSource providerSource =
-                    providerSourceIt == flow.providerInternalSourceById.end()
-                        ? OspfRsvpPathSource::UNKNOWN
-                        : providerSourceIt->second;
-                auto providerReasonIt = flow.providerBuildReasonById.find(pathId);
-                const std::string providerReason =
-                    providerReasonIt == flow.providerBuildReasonById.end()
-                        ? ""
-                        : providerReasonIt->second;
-                out << " pathSource=" << ToString(source)
-                    << " providerInternalSource=" << ToString(providerSource)
-                    << " providerBuildReason=" << providerReason << "\n";
-            }
-            for (const auto& [pathId, childSessionId] : flow.installResult.childSessionIdByPathId)
-            {
-                out << "  子会话 childSessionId=" << childSessionId
-                    << " pathId=" << pathId
-                    << " qosReservationCount=" << CountQosReservationsForSession(qosState, childSessionId)
-                    << "\n";
-            }
-        }
-    }
+    WriteHighPriorityMrRsvpInstallSummary(summaryPath,
+                                          qosState,
+                                          mixedApps.highPriorityFlows,
+                                          "initial_install_before_explicit_dataplane_refresh");
 
-    std::cout << "高优先级设备层MR-RSVP安装完成：安装成功数量 successCount=" << successCount
-              << "，安装失败数量 failedCount=" << failedCount << std::endl;
+    std::cout << "高优先级设备层MR-RSVP初始安装完成：initialInstallSuccessCount=" << successCount
+              << "，initialInstallFailedCount=" << failedCount
+              << "；最终安装统计将在显式MR数据面刷新后输出" << std::endl;
 }
 
 
@@ -5795,10 +5957,14 @@ WriteHighPriorityMrRsvpModeSummary(const std::filesystem::path& outputPath,
         return;
     }
 
-    out << "[HighPriorityMrRsvpModeSummary]\n";
+    out << "[高优先级MR-RSVP模式总结]\n";
     out << "enableMrRsvp=" << (enableMrRsvp ? "true" : "false") << "\n";
     out << "requestedPathCount=" << requestedPathCount << "\n";
-    out << "allowTopologyFallbackMrPaths="
+    out << "strictPathCountEnabled=" << (enableMrRsvp ? "true" : "false") << "\n";
+    out << "strictThreePathDefault="
+        << (enableMrRsvp && IsStrictThreePathRequested(requestedPathCount) ? "true" : "false")
+        << "\n";
+    out << "是否允许拓扑fallback路径 allowTopologyFallbackMrPaths="
         << (allowTopologyFallbackMrPaths ? "true" : "false") << "\n";
     out << "flowCount=" << flows.size() << "\n";
     out << "----\n";
@@ -5820,6 +5986,17 @@ WriteHighPriorityMrRsvpModeSummary(const std::filesystem::path& outputPath,
         std::string sanityCheckStatus = "PASS";
         std::string replicaMatchesInstalledPathCount = "true";
         const uint32_t installedPathCount = flow.installResult.installedPathCount;
+        const bool strictPathCountEnabled = enableMrRsvp;
+        const bool strictThreePathRequested =
+            enableMrRsvp && IsStrictThreePathRequested(flow.installResult.requestedPathCount);
+        const bool strictThreePathSatisfied =
+            enableMrRsvp && IsStrictThreePathSatisfied(flow.installResult.requestedPathCount,
+                                                       installedPathCount);
+        const bool resultShouldBeCountedAsThreePathProtection =
+            enableMrRsvp &&
+            ShouldCountAsThreePathProtection(flow.effectiveMode,
+                                             flow.installResult.requestedPathCount,
+                                             installedPathCount);
 
         auto addFail = [&sanityReasons, &sanityCheckStatus](const std::string& reason) {
             sanityCheckStatus = "FAIL";
@@ -5870,6 +6047,15 @@ WriteHighPriorityMrRsvpModeSummary(const std::filesystem::path& outputPath,
             {
                 addFail("effectiveMode does not match installedPathCount");
             }
+            if (strictThreePathRequested && !strictThreePathSatisfied)
+            {
+                addFail("strict 3-path MR-RSVP requested but installedPathCount != requestedPathCount");
+            }
+            if (strictThreePathRequested && resultShouldBeCountedAsThreePathProtection &&
+                flow.effectiveMode != HighPriorityEffectiveMode::THREE_PATH_MR_RSVP)
+            {
+                addFail("resultShouldBeCountedAsThreePathProtection=true but effectiveMode is not THREE_PATH_MR_RSVP");
+            }
 
             if (originalTxPackets == 0)
             {
@@ -5889,7 +6075,7 @@ WriteHighPriorityMrRsvpModeSummary(const std::filesystem::path& outputPath,
                     if (source == HighPriorityMrPathSource::PROVIDER_TOPOLOGY_FALLBACK ||
                         source == HighPriorityMrPathSource::ISL_BFS_FALLBACK)
                     {
-                        addFail("topology fallback path installed while allowTopologyFallbackMrPaths=false pathId=" +
+                        addFail("topology fallback path installed while 是否允许拓扑fallback路径 allowTopologyFallbackMrPaths=false pathId=" +
                                 std::to_string(pathId));
                     }
                 }
@@ -5915,7 +6101,7 @@ WriteHighPriorityMrRsvpModeSummary(const std::filesystem::path& outputPath,
 
         if (sanityCheckStatus != "PASS")
         {
-            std::cerr << "[MR-RSVP-MODE-SANITY] flowId=" << flow.flowId
+            std::cerr << "[MR-RSVP模式一致性检查] flowId=" << flow.flowId
                       << " status=" << sanityCheckStatus
                       << " reason=" << reasonOss.str() << std::endl;
         }
@@ -5926,7 +6112,12 @@ WriteHighPriorityMrRsvpModeSummary(const std::filesystem::path& outputPath,
         out << "dstNodeId=" << flow.dstNodeId << "\n";
         out << "requestedPathCount=" << flow.installResult.requestedPathCount << "\n";
         out << "installedPathCount=" << installedPathCount << "\n";
+        out << "strictPathCountEnabled=" << (strictPathCountEnabled ? "true" : "false") << "\n";
+        out << "strictThreePathRequested=" << (strictThreePathRequested ? "true" : "false") << "\n";
+        out << "strictThreePathSatisfied=" << (strictThreePathSatisfied ? "true" : "false") << "\n";
         out << "effectiveMode=" << ToString(flow.effectiveMode) << "\n";
+        out << "resultShouldBeCountedAsThreePathProtection="
+            << (resultShouldBeCountedAsThreePathProtection ? "true" : "false") << "\n";
         out << "installedPathIds=" << JoinUint32Vector(flow.installResult.installedPathIds) << "\n";
         out << "pathSources=" << JoinPathSourcesByPathId(flow.pathSourceById) << "\n";
         out << "providerInternalSources="
@@ -5953,6 +6144,60 @@ WriteHighPriorityMrRsvpModeSummary(const std::filesystem::path& outputPath,
 }
 
 void
+WriteFifoModeSummary(const std::filesystem::path& outputPath,
+                     const FifoQueueDiscInstallSummary& fifoSummary,
+                     const MixedBusinessApps& mixedApps)
+{
+    std::filesystem::create_directories(outputPath.parent_path());
+    std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        std::cerr << "无法写入FIFO模式总结文件: " << outputPath << std::endl;
+        return;
+    }
+
+    out << "[FIFO对照模式总结]\n";
+    out << "enableMrRsvp=false\n";
+    out << "queueMode=FIFO\n";
+    out << "explicitFifoQueueDiscInstalled="
+        << (fifoSummary.explicitFifoQueueDiscInstalled ? "true" : "false") << "\n";
+    out << "defaultDeviceQueueUsed=false\n";
+    out << "defaultQueueType=not_applicable_explicit_fifo_queue_disc_installed\n";
+    out << "fifoQueueDiscInstalled="
+        << (fifoSummary.explicitFifoQueueDiscInstalled ? "true" : "false") << "\n";
+    out << "fifoQueueDiscType=" << fifoSummary.queueDiscType << "\n";
+    out << "fifoQueueDiscCount=" << fifoSummary.fifoQueueDiscCount << "\n";
+    out << "fifoCandidateDeviceCount=" << fifoSummary.candidateDeviceCount << "\n";
+    out << "replacedRootQueueDiscCount=" << fifoSummary.replacedRootQueueDiscCount << "\n";
+    out << "rsvpQosStateInstalled=false\n";
+    out << "rsvpSessionQueueDiscInstalled=false\n";
+    out << "rsvpAppInstalled=false\n";
+    out << "mrRsvpReservationEnabled=false\n";
+    out << "protectedQueueEnabled=false\n";
+    out << "normalTrafficReservation=false\n";
+    out << "normalTrafficApplication=MyUdpClient/MyUdpServer\n";
+    out << "highPriorityApplication=RsvpTaggedUdpClient/RsvpMrUdpReceiver\n";
+    out << "highPriorityIsReserved=false\n";
+    out << "highPriorityEnableMrRsvp=false\n";
+    out << "highPriorityMrReplicaCount=1\n";
+    out << "sharingEvidence=normal and high-priority packets traverse the same explicit root FifoQueueDisc on each shared egress NetDevice; no RSVP session classifier or per-session protected queue is installed\n";
+    out << "normalFlowCount=" << mixedApps.normalUdpFlows.size() << "\n";
+    out << "highPriorityFlowCount=" << mixedApps.highPriorityFlows.size() << "\n";
+    out << "----\n";
+    for (const auto& flow : mixedApps.highPriorityFlows)
+    {
+        out << "highPriorityFlowId=" << flow.flowId
+            << " businessId=" << flow.businessId
+            << " installedPathCount=" << flow.installResult.installedPathCount
+            << " effectiveMode=" << ToString(flow.effectiveMode)
+            << " isReserved=false"
+            << " enableMrRsvp=false"
+            << " mrReplicaCount=1"
+            << "\n";
+    }
+}
+
+void
 WriteHighPriorityOspfControlPlaneGraphDebug(
     const std::filesystem::path& outputPath,
     const std::vector<HighPriorityRsvpFlowContext>& flows)
@@ -5965,24 +6210,24 @@ WriteHighPriorityOspfControlPlaneGraphDebug(
         return;
     }
 
-    out << "[HighPriorityOspfControlPlaneGraphDebug]\n";
+    out << "[高优先级OSPF控制平面图调试]\n";
     out << "flowCount=" << flows.size() << "\n";
-    out << "source=OspfApp::ExportOspfControlPlaneGraph Router-LSA type-1 links\n";
-    out << "physicalTopologyUsed=false\n";
+    out << "来源：OspfApp::ExportOspfControlPlaneGraph 的 Router-LSA type-1 链路\n";
+    out << "是否使用物理拓扑 physicalTopologyUsed=false\n";
     out << "----\n";
 
     for (const auto& flow : flows)
     {
-        out << "[flow]\n";
+        out << "[业务流]\n";
         out << "businessId=" << flow.businessId << "\n";
         out << "flowId=" << flow.flowId << "\n";
         out << "srcNodeId=" << flow.srcNodeId << "\n";
         out << "dstNodeId=" << flow.dstNodeId << "\n";
         if (!flow.provider)
         {
-            out << "providerMissing=true\n";
-            out << "primaryPathMissing=true\n";
-            out << "reason=flow has no OspfRsvpRouteProvider\n";
+            out << "provider缺失 providerMissing=true\n";
+            out << "主路径缺失 primaryPathMissing=true\n";
+            out << "reason=该业务没有 OspfRsvpRouteProvider\n";
             out << "----\n";
             continue;
         }
@@ -6007,15 +6252,15 @@ WriteHighPriorityOspfControlPlaneGraphDebug(
 
         if (primaryPath.empty())
         {
-            out << "providerMissing=false\n";
-            out << "primaryPathMissing=true\n";
-            out << "reason=no installed or candidate pathId=1 primary path\n";
+            out << "provider缺失 providerMissing=false\n";
+            out << "主路径缺失 primaryPathMissing=true\n";
+            out << "reason=没有已安装或候选的 pathId=1 主路径\n";
             out << "----\n";
             continue;
         }
 
-        out << "providerMissing=false\n";
-        out << "primaryPathMissing=false\n";
+        out << "provider缺失 providerMissing=false\n";
+        out << "主路径缺失 primaryPathMissing=false\n";
         out << flow.provider->BuildOspfControlPlaneGraphDebugReport(flow.srcNodeId,
                                                                     flow.dstNodeId,
                                                                     primaryPath);
@@ -6322,10 +6567,10 @@ WriteHighPriorityAggregatedOspfControlPlaneGraphDebug(
         adjacency[edge.fromNodeId].push_back({edge.toNodeId, edge.metric});
     }
 
-    out << "[AggregatedOspfControlPlaneGraphDebug]\n";
-    out << "source=all satellite OspfApp::ExportOspfControlPlaneGraph Router-LSA type-1 links\n";
-    out << "physicalTopologyUsed=false\n";
-    out << "satelliteCount=" << satelliteCount << "\n";
+    out << "[聚合OSPF控制平面图调试]\n";
+    out << "来源：所有卫星 OspfApp::ExportOspfControlPlaneGraph 的 Router-LSA type-1 链路\n";
+    out << "是否使用物理拓扑 physicalTopologyUsed=false\n";
+    out << "卫星数量 satelliteCount=" << satelliteCount << "\n";
     out << "ospfAppCount=" << ospfApps.size() << "\n";
     out << "appsWithNonEmptyGraph=" << appsWithNonEmptyGraph << "\n";
     out << "globalOspfGraphNodeCount=" << graphNodes.size() << "\n";
@@ -6427,7 +6672,7 @@ WriteHighPriorityAggregatedOspfControlPlaneGraphDebug(
             }
         }
 
-        out << "[flow]\n";
+        out << "[业务流]\n";
         out << "businessId=" << flow.businessId << "\n";
         out << "flowId=" << flow.flowId << "\n";
         out << "srcNodeId=" << flow.srcNodeId << "\n";
@@ -6446,12 +6691,12 @@ WriteHighPriorityAggregatedOspfControlPlaneGraphDebug(
             << "\n";
         out << "shortestPathToPrimaryEgress=" << JoinNodePathForOspfDebug(shortestPath) << "\n";
         out << "shortestPathCost="
-            << (canReachPrimaryEgress ? std::to_string(shortestCost) : "unreachable") << "\n";
+            << (canReachPrimaryEgress ? std::to_string(shortestCost) : "不可达") << "\n";
         out << "afterRemovingPrimaryPathEdgesFoundAlternate="
             << (foundAlternate ? "true" : "false") << "\n";
         out << "alternatePathAfterRemovingPrimaryEdges="
             << JoinNodePathForOspfDebug(alternatePath) << "\n";
-        out << "alternateCost=" << (foundAlternate ? std::to_string(alternateCost) : "unreachable")
+        out << "alternateCost=" << (foundAlternate ? std::to_string(alternateCost) : "不可达")
             << "\n";
         out << "relaxationTried=" << (relaxationTried ? "true" : "false") << "\n";
         out << "relaxedEdges=" << JoinEdgeListForOspfDebug(relaxedEdges) << "\n";
@@ -6683,6 +6928,9 @@ RunPeriodicGslVisibilityCheck(const NodeContainer& satellites,
 
     uint32_t disconnectedCount = 0;
     uint32_t reconnectedCount = 0;
+    uint32_t visibleSatCount = 0;
+    uint32_t invisibleSatCount = 0;
+    std::vector<uint32_t> visibleByGateway(gateways.GetN(), 0);
 
     for (uint32_t satIdx = 0; satIdx < satellites.GetN(); ++satIdx)
     {
@@ -6690,6 +6938,46 @@ RunPeriodicGslVisibilityCheck(const NodeContainer& satellites,
         if (!sat) continue;
 
         const bool canSee = CanSatSeeAnyGateway(sat, gateways);
+        if (canSee)
+        {
+            ++visibleSatCount;
+        }
+        else
+        {
+            ++invisibleSatCount;
+        }
+
+        Ptr<MobilityModel> satMobDiag = sat->GetObject<MobilityModel>();
+        if (satMobDiag)
+        {
+            const Vector3D satPosDiag = satMobDiag->GetPosition();
+            const double satVisibleAngleDiag = M_PI / 3.0;
+            for (uint32_t gwIdx = 0; gwIdx < gateways.GetN(); ++gwIdx)
+            {
+                Ptr<Node> gwDiag = gateways.Get(gwIdx);
+                if (!gwDiag) continue;
+                Ptr<MobilityModel> gwMobDiag = gwDiag->GetObject<MobilityModel>();
+                if (!gwMobDiag) continue;
+
+                double gwMinElevationDiag = 10.0;
+                Ptr<GroundStation> gsDiag = gwDiag->GetObject<GroundStation>();
+                if (gsDiag)
+                {
+                    gwMinElevationDiag = gsDiag->GetMinElevationAngle();
+                }
+
+                const double gwVisibleAngleDiag =
+                    (90.0 - gwMinElevationDiag) * M_PI / 180.0;
+                if (Sat_GS_Visible(satPosDiag,
+                                   gwMobDiag->GetPosition(),
+                                   satVisibleAngleDiag,
+                                   gwVisibleAngleDiag))
+                {
+                    ++visibleByGateway[gwIdx];
+                }
+            }
+        }
+
         const bool currentlyDown = runtime->perSatGslDown[satIdx];
 
         if (!canSee && !currentlyDown)
@@ -6766,13 +7054,21 @@ RunPeriodicGslVisibilityCheck(const NodeContainer& satellites,
         }
     }
 
-    if (disconnectedCount > 0 || reconnectedCount > 0)
+    if (disconnectedCount > 0 || reconnectedCount > 0 || runtime->cycleIndex == 0)
     {
-        std::cout << "[GSL-VISIBILITY] cycle=" << runtime->cycleIndex
+        std::cout << "[GSL可见性] 周期 cycle=" << runtime->cycleIndex
                   << " time=" << nowSeconds
+                  << " visibleSatellites=" << visibleSatCount
+                  << " invisibleSatellites=" << invisibleSatCount
                   << " disconnected=" << disconnectedCount
                   << " reconnected=" << reconnectedCount
-                  << std::endl;
+                  << " visibleByGateway=";
+        for (uint32_t gwIdx = 0; gwIdx < visibleByGateway.size(); ++gwIdx)
+        {
+            if (gwIdx > 0) std::cout << "/";
+            std::cout << visibleByGateway[gwIdx];
+        }
+        std::cout << std::endl;
     }
 
     runtime->cycleIndex++;
@@ -6855,7 +7151,7 @@ SchedulePeriodicGslVisibilityCheck(const NodeContainer& satellites,
         }
     }
 
-    std::cout << "[GSL-VISIBILITY] scheduling armed: period=" << checkPeriodSeconds
+    std::cout << "[GSL可见性] scheduling armed: 周期 period=" << checkPeriodSeconds
               << "s start=" << startSeconds << "s stop=" << stopSeconds << "s"
               << std::endl;
 
@@ -6882,9 +7178,9 @@ RunLiveOspfMetricUpdateProbe(const NodeContainer& satellites,
     result.probeStartTimeSeconds = Simulator::Now().GetSeconds();
     result.settleSeconds = settleSeconds;
 
-    std::cout << "<Live OSPF Metric Update Probe> Starting at " << result.probeStartTimeSeconds << "s"
+    std::cout << "<实时OSPF度量更新探针> 开始时间 " << result.probeStartTimeSeconds << "s"
               << std::endl;
-    std::cout << "<Live OSPF Metric Update Probe> Window: " << windowSeconds << "s, Settle: " << settleSeconds
+    std::cout << "<实时OSPF度量更新探针> 窗口：" << windowSeconds << "s，收敛等待：" << settleSeconds
               << "s" << std::endl;
 
     uint64_t neighborCountBefore = 0;
@@ -6905,7 +7201,7 @@ RunLiveOspfMetricUpdateProbe(const NodeContainer& satellites,
 
     result.neighborCountBefore = neighborCountBefore;
     result.fullNeighborCountBefore = fullNeighborCountBefore;
-    std::cout << "<Live OSPF Metric Update Probe> Before update: neighbors=" << result.neighborCountBefore
+    std::cout << "<实时OSPF度量更新探针> 更新前：neighbors=" << result.neighborCountBefore
               << ", full=" << result.fullNeighborCountBefore << std::endl;
 
     std::unordered_map<uint32_t, uint64_t> beforeRouteSignatures;
@@ -6987,9 +7283,9 @@ RunLiveOspfMetricUpdateProbe(const NodeContainer& satellites,
     result.suppressedByHysteresisCount = suppressedByHysteresisCount;
     result.maxStableMetric = maxStableMetric;
 
-    std::cout << "<Live OSPF Metric Update Probe> Max used bandwidth: " << maxUsedMbps << " Mbps"
+    std::cout << "<实时OSPF度量更新探针> 最大已用带宽：" << maxUsedMbps << " Mbps"
               << std::endl;
-    std::cout << "<Live OSPF Metric Update Probe> Metric changes: raw=" << rawMetricChangedEdgeCount
+    std::cout << "<实时OSPF度量更新探针> 度量变化：raw=" << rawMetricChangedEdgeCount
               << ", stable=" << stableMetricChangedEdgeCount
               << ", injected=" << injectedMetricChangedEdgeCount
               << ", accepted=" << acceptedByHysteresisCount
@@ -7025,8 +7321,8 @@ RunLiveOspfMetricUpdateProbe(const NodeContainer& satellites,
                                    const_cast<NodeContainer&>(satellites),
                                    &updatedMetrics);
     result.metricUpdateCalled = true;
-    std::cout << "<Live OSPF Metric Update Probe> Metrics updated, waiting " << settleSeconds
-              << "s for OSPF settle..." << std::endl;
+    std::cout << "<实时OSPF度量更新探针> 度量已更新，等待 " << settleSeconds
+              << "s 以等待OSPF收敛..." << std::endl;
 
     Simulator::Schedule(Seconds(settleSeconds),
                         [result,
@@ -7057,7 +7353,7 @@ RunLiveOspfMetricUpdateProbe(const NodeContainer& satellites,
                             result.neighborCountAfter = neighborCountAfter;
                             result.fullNeighborCountAfter = fullNeighborCountAfter;
 
-                            std::cout << "<Live OSPF Metric Update Probe> After update: neighbors="
+                            std::cout << "<实时OSPF度量更新探针> 更新后：neighbors="
                                       << result.neighborCountAfter
                                       << ", full=" << result.fullNeighborCountAfter << std::endl;
 
@@ -7175,7 +7471,7 @@ RunLiveOspfMetricUpdateProbe(const NodeContainer& satellites,
                                 std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
                                 if (!out.is_open())
                                 {
-                                    std::cerr << "<Live OSPF Metric Update Probe> Failed to open output file: "
+                                    std::cerr << "<实时OSPF度量更新探针> 无法打开输出文件："
                                               << outputPath << std::endl;
                                     return;
                                 }
@@ -7203,7 +7499,7 @@ RunLiveOspfMetricUpdateProbe(const NodeContainer& satellites,
                                     << "\n";
                                 out << "maxUsedMbps=" << result.maxUsedMbps << "\n";
                                 out << "maxStableMetric=" << result.maxStableMetric << "\n";
-                                out << "metricUpdateCalled=" << (result.metricUpdateCalled ? "true" : "false") << "\n";
+                                out << "是否调用度量更新 metricUpdateCalled=" << (result.metricUpdateCalled ? "true" : "false") << "\n";
                                 out << "changedEdgesSampleCount=" << changedEdgeSamples.size() << "\n";
                                 out << "changedEdgesSample=";
                                 for (size_t i = 0; i < changedEdgeSamples.size(); ++i)
@@ -7238,11 +7534,11 @@ RunLiveOspfMetricUpdateProbe(const NodeContainer& satellites,
                                     out << result.changedRouterIds[i];
                                 }
                                 out << "\n";
-                                out << "interpretation=" << interpretation << "\n";
+                                out << "解释 interpretation=" << interpretation << "\n";
                             }
                             catch (const std::exception& e)
                             {
-                                std::cerr << "<Live OSPF Metric Update Probe> Failed to write results: " << e.what()
+                                std::cerr << "<实时OSPF度量更新探针> 无法写入结果：" << e.what()
                                           << std::endl;
                             }
                         });
@@ -7270,10 +7566,10 @@ DumpFullGraphToFile(const Graph& graph, const std::string& outputPath)
     }
 
     out << "# 完整图邻接表（不去重）" << std::endl;
-    out << "# 格式: Node <src>: <dst>(<weight>) ..." << std::endl;
+    out << "# 格式：节点 <src>: <dst>(<weight>) ..." << std::endl;
     for (int i = 0; i < graph.size(); ++i)
     {
-        out << "Node " << i << ":";
+        out << "节点 " << i << ":";
         const auto& neighbors = graph.getNeighbors(i);
         for (const auto& neighbor : neighbors)
         {
@@ -7333,8 +7629,8 @@ main(int argc, char* argv[])
     bool allowTopologyFallbackMrPaths = false;         // 是否允许provider/本地拓扑fallback路径进入真实MR-RSVP数据面；默认false表示仅作为诊断候选路径输出
     double mrRsvpStartTime = 31.0;                  // MR-RSVP安装/启动时间，默认在OSPF预热结束点启动，使RSVP先于业务发包建立控制面
     double mrRsvpStopTime = -1.0;                   // MR-RSVP停止时间，负值表示业务结束时停止；如果需要在业务阶段内测试MR-RSVP的停止行为，可以设置为一个具体的时间点，例如90.0秒
-    uint32_t mrRsvpPathCount = 3;                   // 请求的MR-RSVP路径数量；新业务模型下高优先级任务默认使用3条MR-RSVP路径，既满足10Mbit/1s的带宽需求又提供基本的冗余保障
-    double highPriorityRsvpBandwidthKbps = 10000.0;     // 高优先级MR-RSVP预留/发送带宽，单位Kbps；默认10Mbps
+    uint32_t mrRsvpPathCount = 3;                   // 请求的MR-RSVP路径数量；新业务模型下高优先级任务默认使用3条MR-RSVP路径，既满足突发带宽需求又提供基本的冗余保障
+    double highPriorityRsvpBandwidthKbps = 20000.0;     // 高优先级MR-RSVP预留/发送带宽，单位Kbps；默认20Mbps
     double highPriorityRsvpReceiverDrainSeconds = 5.0; // 高优先级MR-RSVP接收端额外保留时间，用于排空在途副本和设备层队列
     uint32_t highPriorityRsvpSessionBase = 100000;      // 高优先级MR-RSVP会话ID基数，实际会话ID为 base + flowId；新业务模型下高优先级任务的flowId从1开始递增 
     uint16_t highPriorityRsvpControlPortBase = 10000;    // 高优先级MR-RSVP控制UDP端口基数，实际控制端口为 base + flowId；新业务模型下高优先级任务的flowId从1开始递增   
@@ -7383,7 +7679,7 @@ main(int argc, char* argv[])
                  "Keep OSPF apps running during the whole business stage",
                  keepOspfAliveDuringBusiness);
     cmd.AddValue("enableMrRsvp",
-                 "Enable MR-RSVP protocol for high priority traffic. true: install RsvpApp/MR paths/QoS; false: keep OSPF and only use RsvpTaggedUdpClient/RsvpMrUdpReceiver for high priority data",
+                 "Enable MR-RSVP protocol for high priority traffic. true: install RsvpApp/MR路径s/QoS; false: keep OSPF and only use RsvpTaggedUdpClient/RsvpMrUdpReceiver for high priority data",
                  enableMrRsvp);
     cmd.AddValue("allowTopologyFallbackMrPaths",
                  "Allow provider/local topology fallback paths to enter real MR-RSVP data plane. Default false keeps them as diagnostics only",
@@ -7396,10 +7692,10 @@ main(int argc, char* argv[])
                  mrRsvpStopTime);
     cmd.AddValue("mrRsvpPathCount", "Requested MR-RSVP path count", mrRsvpPathCount);
     cmd.AddValue("normalTaskSliceSizeBytes",
-                 "常态化任务切片大小 normalTaskSliceSizeBytes，单位Byte；默认64000Byte",
+                 "常态化任务切片大小 normalTaskSliceSizeBytes，单位Byte；默认6250Byte，配合20包/100s得到10kbps",
                  g_normalTaskSliceSizeBytes);
     cmd.AddValue("normalTaskPacketCount",
-                 "常态化任务每条业务流发送的切片/数据包数量；默认20包，对应64000Byte*20≈10.24Mbit",
+                 "常态化任务每条业务流发送的切片/数据包数量；默认20包，对应6250Byte*20=1Mbit",
                  g_normalTaskPacketCount);
     cmd.AddValue("normalTaskPeriodSeconds",
                  "常态化任务周期/发送窗口 normalTaskPeriodSeconds，单位秒；默认100s，每颗卫星每周期产生1条业务流",
@@ -7423,7 +7719,7 @@ main(int argc, char* argv[])
                  "高优先级任务合格期限 highPriorityTaskDeadlineSeconds，单位秒；默认10s",
                  g_highPriorityTaskDeadlineSeconds);
     cmd.AddValue("highPriorityRsvpBandwidthKbps",
-                 "高优先级任务发送/预留带宽 highPriorityRsvpBandwidthKbps，单位Kbps；默认10000Kbps=10Mbps",
+                 "高优先级任务发送/预留带宽 highPriorityRsvpBandwidthKbps，单位Kbps；默认20000Kbps=20Mbps",
                  highPriorityRsvpBandwidthKbps);
     cmd.AddValue("highPriorityTaskBandwidthKbps",
                  "高优先级任务发送/预留带宽别名，等同于 highPriorityRsvpBandwidthKbps，单位Kbps",
@@ -7571,20 +7867,20 @@ main(int argc, char* argv[])
     }
     if (mrRsvpPathCount > 3)
     {
-        std::cout << "WARN: MR-RSVP pathCount>3, clamp to 3" << std::endl;
+        std::cout << "警告：MR-RSVP pathCount>3，已限制为3" << std::endl;
         mrRsvpPathCount = 3;
     }
 
     if (enableLiveOspfMetricUpdateProbe)
     {
         keepOspfAliveDuringBusiness = true;
-        std::cout << "Live OSPF metric update probe enabled: automatically setting keepOspfAliveDuringBusiness=true"
+        std::cout << "已启用实时OSPF度量更新探针：自动设置 keepOspfAliveDuringBusiness=true"
                   << std::endl;
     }
     if (!enableMrRsvp)
     {
-        std::cout << "MR-RSVP protocol disabled by enableMrRsvp=false: OSPF remains enabled; "
-                  << "high-priority traffic keeps only RsvpTaggedUdpClient/RsvpMrUdpReceiver data apps."
+        std::cout << "enableMrRsvp=false，MR-RSVP协议已关闭：OSPF仍保持启用；"
+                  << "高优先级业务仅保留 RsvpTaggedUdpClient/RsvpMrUdpReceiver 数据应用。"
                   << std::endl;
     }
 
@@ -7597,7 +7893,7 @@ main(int argc, char* argv[])
         }
     catch (const std::filesystem::filesystem_error &e)
         {
-        std::cerr << "Error: " << e.what () << std::endl;
+        std::cerr << "错误：" << e.what () << std::endl;
         }
     CleanupStaleMrRsvpOutputFiles(dirName);
 
@@ -7667,16 +7963,19 @@ main(int argc, char* argv[])
     user.LoadUserLocations("users_for_DGM.txt");
 
     GatewayConfig gateway;
-    gateway.uplink = 100000000;   // 100Mbps，保持文件一当前内联口径
-    gateway.downlink = 100000000; // 100Mbps，保持文件一当前内联口径
+    gateway.uplink = 1000000000;   // 1Gbps for satellite-to-gateway GSL business links
+    gateway.downlink = 1000000000; // 1Gbps for gateway-to-satellite GSL business links
     gateway.minElevation = 10.0;
     gateway.maxElevation = 90.0;
+    // Coordinates are aligned with scratch/config_DGM300.json gateway.positions.
+    // Format: {longitude, latitude, altitude}.
     std::vector<Coordinate3D> gatewayCoords = {
-        {109.5, 19.5, 100},
-        {76.0, 39.5, 1289.5},
-        {94.66, 40.41, 1543},
-        {119.42, 30.88, 113},
-        {130.32, 46.80, 83}};
+        {110.35, 20.02, 14},
+        {130.32, 46.80, 83},
+        {115.90, 39.00, 20},
+        {121.47, 31.23, 4},
+        {86.15, 41.77, 930},
+        {108.95, 34.90, 743}};
 
     Vector nocc_location(121, 31, 2.1);
     BusinessConfig business;
@@ -7710,8 +8009,16 @@ main(int argc, char* argv[])
     constellations.push_back(DGM);
 
     PosList gatewayPosList;
-    for (const auto& coord : gatewayCoords)
+    std::cout << "[地面站配置] gatewayCoords.size()=" << gatewayCoords.size()
+              << " source=scratch/config_DGM300.json gateway.positions" << std::endl;
+    for (uint32_t gatewayIndex = 0; gatewayIndex < gatewayCoords.size(); ++gatewayIndex)
     {
+        const auto& coord = gatewayCoords[gatewayIndex];
+        std::cout << "[地面站配置] gatewayIndex=" << gatewayIndex
+                  << " longitude=" << coord.lon
+                  << " latitude=" << coord.lat
+                  << " altitude=" << coord.height
+                  << std::endl;
         gatewayPosList.emplace_back(coord.lon, coord.lat, coord.height);
     }
 
@@ -7745,13 +8052,19 @@ main(int argc, char* argv[])
     userMgr.SetGate(static_cast<uint32_t>(gatewayPosList.size()), gatewayPosList);
     if (gateway.uplink <= 0 || gateway.downlink <= 0 || user.communication.uplink <= 0)
     {
-        NS_FATAL_ERROR("GSL/User link rate must be positive before constructing DataRate: "
+        NS_FATAL_ERROR("构造DataRate前GSL/User链路速率必须为正："
                        << "gateway.uplink=" << gateway.uplink
                        << ", gateway.downlink=" << gateway.downlink
                        << ", user.uplink=" << user.communication.uplink);
     }
     userMgr.SetGatewayBps(DataRate(gateway.uplink), DataRate(gateway.downlink));
     userMgr.SetUserLinkRate(DataRate(user.communication.uplink));
+    std::cout << "[DGM-Gateway对地链路] 目标速率 targetDataRate=1Gbps"
+              << " actualGatewayMinDataRate=" << DataRate(gateway.uplink)
+              << " actualGatewayMaxDataRate=" << DataRate(gateway.downlink)
+              << " scope=GSL gateway endpoint for satellite-to-gateway business traffic"
+              << " unchanged=ISL,TSN_ISL,TSN-DGM_crosslink,user_link,GNLink,business_rates"
+              << std::endl;
     NodeContainer users = userMgr.GenerateUser();
     NodeContainer gateways = userMgr.GenerateGateway();
     NodeContainer nocc = userMgr.GenerateNOCC(nocc_location.x, nocc_location.y, nocc_location.z);
@@ -7771,6 +8084,33 @@ main(int argc, char* argv[])
     // 4. 创建仿真链路并分配 IP。删除 Python/NOCC 路由流程后，NOCC 节点仅作为拓扑兼容节点保留，
     // 不再向 Python 发送图和业务，也不再等待 Python 回传路径。
     NetDeviceContainer gsl = userMgr.GenerateGSLLink(satellites_have_gsl, users, gateways);
+    {
+        const uint32_t gatewayGslBaseIndex =
+            satellites_have_gsl.GetN() * 6u + users.GetN();
+        std::cout << "[DGM-Gateway对地链路] 验证GSL gateway端设备速率 gatewayCount="
+                  << gateways.GetN()
+                  << " gatewayGslBaseIndex=" << gatewayGslBaseIndex
+                  << std::endl;
+        for (uint32_t gatewayIndex = 0; gatewayIndex < gateways.GetN(); ++gatewayIndex)
+        {
+            const uint32_t devIndex = gatewayGslBaseIndex + gatewayIndex;
+            Ptr<GSLNetDevice> gatewayGslDevice =
+                devIndex < gsl.GetN() ? DynamicCast<GSLNetDevice>(gsl.Get(devIndex)) : nullptr;
+            if (!gatewayGslDevice)
+            {
+                std::cout << "[DGM-Gateway对地链路] gatewayIndex=" << gatewayIndex
+                          << " gslDeviceIndex=" << devIndex
+                          << " actualDataRate=unresolved"
+                          << std::endl;
+                continue;
+            }
+            std::cout << "[DGM-Gateway对地链路] gatewayIndex=" << gatewayIndex
+                      << " gslDeviceIndex=" << devIndex
+                      << " actualDataRate=" << gatewayGslDevice->GetDataRate()
+                      << " bitRate=" << gatewayGslDevice->GetDataRate().GetBitRate()
+                      << std::endl;
+        }
+    }
     NetDeviceContainer gnl = userMgr.GenerateGNLink(gateways, nocc);
     NetDeviceContainer isl_TSN = satMgr_TSN.GenerateLink(satellites_TSN, TSN);
     NetDeviceContainer isl_DGM = satMgr_DGM.GenerateLink(satellites_DGM, DGM);
@@ -7796,7 +8136,7 @@ main(int argc, char* argv[])
         pair.Add(satellites_TSN.Get(linkIndex));
         pair.Add(satellites_DGM.Get(dgmIndex));
         isl_TSN_DGM.Add(crossConstellationP2p.Install(pair));
-        std::cout << "[TSN-DGM-CROSSLINK] installed linkIndex=" << linkIndex
+        std::cout << "[TSN-DGM跨星座链路] 已安装跨星座链路 linkIndex=" << linkIndex
                   << " tsnNodeId=" << satellites_TSN.Get(linkIndex)->GetId()
                   << " dgmNodeId=" << satellites_DGM.Get(dgmIndex)->GetId()
                   << " dgmLocalIndex=" << dgmIndex << std::endl;
@@ -7876,7 +8216,7 @@ main(int argc, char* argv[])
     for (size_t nodeId = 0; nodeId < portMaps.size(); ++nodeId)
     {
         const auto& portMap = portMaps[nodeId];
-        file1 << "Node " << nodeId << " PortMaps: ";
+        file1 << "节点 " << nodeId << " PortMaps: ";
         for (const auto& [direction, port] : portMap)
         {
             file1 << direction << ":" << port << " ";
@@ -7955,9 +8295,9 @@ main(int argc, char* argv[])
 
     if (satelliteCount == 0 || dgmSourceSatelliteCount == 0 || gatewayCount == 0)
     {
-        std::cerr << "无法创建业务: satelliteCount=" << satelliteCount
+        std::cerr << "无法创建业务: 卫星数量 satelliteCount=" << satelliteCount
                   << " dgmSourceSatelliteCount=" << dgmSourceSatelliteCount
-                  << " gatewayCount=" << gatewayCount << std::endl;
+                  << " 信关站数量 gatewayCount=" << gatewayCount << std::endl;
         return 1;
     }
 
@@ -8004,10 +8344,12 @@ main(int argc, char* argv[])
     // 新业务模型：
     // 1) 常态化任务：默认每颗 DGM 卫星每100秒产生1个任务。每个任务为一个业务流，
     //    默认总数据量为 g_normalTaskSliceSizeBytes * g_normalTaskPacketCount，
-    //    当前默认 64000Byte * 20 = 1280000Byte，约10.24Mbit，100秒内发完；相关参数均可由命令行覆盖。
+    //    当前默认 6250Byte * 20 = 125000Byte = 1Mbit，100秒内发完，平均/实际发包节奏为10kbps；
+    //    相关参数均可由命令行覆盖。
     // 2) 高优先级任务：默认每3600秒只从 DGM 卫星中选择1颗产生1个任务。每个任务为一个业务流，
     //    默认总数据量为 g_highPriorityTaskSliceSizeBytes * g_highPriorityTaskPacketCount，
     //    当前默认 64000Byte * 20 = 1280000Byte，约10.24Mbit，按 highPriorityRsvpBandwidthKbps 发送，
+    //    highPriorityRsvpBandwidthKbps 同时作为 RSVP 预留带宽和 RsvpTaggedUdpClient 应用发送速率，
     //    10秒内到达地面站视为合格；相关参数均可由命令行覆盖。
     for (uint32_t cycle = 0; cycle < normalCycleCount; ++cycle)
     {
@@ -8091,6 +8433,8 @@ main(int argc, char* argv[])
         taskModelOut << "normalTaskDataBits="
                      << static_cast<uint64_t>(g_normalTaskSliceSizeBytes) * 8ull * g_normalTaskPacketCount
                      << "\n";
+        taskModelOut << "normalRequiredBandwidthMbps=" << normalRequiredBandwidthMbps << "\n";
+        taskModelOut << "normalRequiredBandwidthKbps=" << normalRequiredBandwidthMbps * 1000.0 << "\n";
         taskModelOut << "sourceSatelliteScope=DGM_ONLY\n";
         taskModelOut << "totalSatelliteCount=" << satelliteCount << "\n";
         taskModelOut << "dgmSourceSatelliteCount=" << dgmSourceSatelliteCount << "\n";
@@ -8105,6 +8449,7 @@ main(int argc, char* argv[])
                      << static_cast<uint64_t>(g_highPriorityTaskSliceSizeBytes) * 8ull * g_highPriorityTaskPacketCount
                      << "\n";
         taskModelOut << "highPriorityRsvpBandwidthKbps=" << highPriorityRsvpBandwidthKbps << "\n";
+        taskModelOut << "highPriorityApplicationDataRateMbps=" << highPriorityRequiredBandwidthMbps << "\n";
         taskModelOut << "highPrioritySendDurationSeconds=" << highPrioritySendDurationSeconds << "\n";
         taskModelOut << "enableHighPrioritySendJitter="
                      << (enableHighPrioritySendJitter ? "true" : "false") << "\n";
@@ -8264,7 +8609,7 @@ main(int argc, char* argv[])
           }
       }
 
-      std::cout << "[GRAPH-MAP-FIX] endpoint maps rebuilt: UserToSatelliteMap="
+      std::cout << "图映射修复： 端点映射已重建：UserToSatelliteMap="
                 << UserToSatelliteMap.size()
                 << " GatewayToSatelliteMap=" << GatewayToSatelliteMap.size()
                 << " fallbackGatewayMappings=" << fallbackGatewayMappings
@@ -8279,6 +8624,7 @@ main(int argc, char* argv[])
     // MR-RSVP protocol is enabled.  With enableMrRsvp=false, OSPF still runs
     // on the original devices and no RSVP queueing/protocol state is added.
     Ptr<RsvpQosState> rsvpQosState;
+    FifoQueueDiscInstallSummary fifoQueueDiscSummary;
     if (enableMrRsvp)
     {
         rsvpQosState = CreateObject<RsvpQosState>();
@@ -8291,7 +8637,7 @@ main(int argc, char* argv[])
             InstallRsvpSessionQueueDiscs(rsvpQdiscDevices,
                                          rsvpQosState,
                                          "multi-mr-rsvp-all-ipv4");
-        std::cout << "[MR-RSVP-QDISC-SETUP] Installed " << installedOspfRsvpQdiscs
+        std::cout << "[MR-RSVP队列规则安装] 已安装 " << installedOspfRsvpQdiscs
                   << " RsvpSessionQueueDisc instances before warmup"
                   << " (participatingIslDevices=" << rsvpOspfQdiscDevices.GetN()
                   << ", allIpv4Devices=" << rsvpAllIpv4QdiscDevices.GetN()
@@ -8300,7 +8646,13 @@ main(int argc, char* argv[])
     }
     else
     {
-        std::cout << "[MR-RSVP-DISABLED] Skip RsvpQosState and RsvpSessionQueueDisc setup before OSPF warmup"
+        NetDeviceContainer fifoQdiscDevices = CollectAllIpv4NetDevices(allNodes);
+        fifoQueueDiscSummary = InstallFifoQueueDiscs(fifoQdiscDevices);
+        std::cout << "[MR-RSVP关闭] 跳过OSPF预热前的RsvpQosState和RsvpSessionQueueDisc安装；"
+                  << "已安装显式FIFO对照队列 " << fifoQueueDiscSummary.queueDiscType
+                  << " fifoQueueDiscCount=" << fifoQueueDiscSummary.fifoQueueDiscCount
+                  << " candidateDevices=" << fifoQueueDiscSummary.candidateDeviceCount
+                  << " replacedRootQueueDiscCount=" << fifoQueueDiscSummary.replacedRootQueueDiscCount
                   << std::endl;
     }
 
@@ -8368,11 +8720,11 @@ main(int argc, char* argv[])
         ospfAreaNodeCounts[areaId]++;
     }
 
-    std::cout << "[OSPF-AREA-PLAN] DGM orbit areas=1.." << dgmOrbitNumForArea
+    std::cout << "[OSPF区域规划] DGM轨道区域=1.." << dgmOrbitNumForArea
               << " TSN area=" << tsnAreaId << std::endl;
     for (const auto& [areaId, nodeCount] : ospfAreaNodeCounts)
     {
-        std::cout << "[OSPF-AREA-PLAN] areaId=" << areaId
+        std::cout << "[OSPF区域规划] areaId=" << areaId
                   << " nodeCount=" << nodeCount << std::endl;
     }
 
@@ -8503,7 +8855,7 @@ main(int argc, char* argv[])
                                                              liveOspfMetricProbeWindowSeconds,
                                                              liveOspfMetricProbeSettleSeconds);
                             });
-        std::cout << "<Live OSPF Metric Update Probe> Scheduled to run at " << probeStartTime << "s"
+        std::cout << "<实时OSPF度量更新探针> 计划运行时间为 " << probeStartTime << "s"
                   << std::endl;
     }
 
@@ -8643,6 +8995,17 @@ main(int argc, char* argv[])
             fullFibResult.satelliteFlowtables,
             dirName / "multi_high_priority_mr_rsvp_dataplane_refresh.txt",
             allowTopologyFallbackMrPaths);
+        WriteHighPriorityMrRsvpInstallSummary(dirName / "multi_high_priority_mr_rsvp_install_summary.txt",
+                                              rsvpQosState,
+                                              mixedApps.highPriorityFlows,
+                                              "final_after_explicit_dataplane_refresh");
+        const auto [finalSuccessCount, finalFailedCount] =
+            CountHighPriorityFinalInstallResults(mixedApps.highPriorityFlows);
+        std::cout << "高优先级设备层MR-RSVP安装完成：安装成功数量 successCount="
+                  << finalSuccessCount
+                  << "，安装失败数量 failedCount=" << finalFailedCount
+                  << "，统计口径 countBasis=finalThreePathProtectionSuccess"
+                  << std::endl;
     }
     InstallFullSatelliteFib(switches, satellites.GetN(), fullFibResult.satelliteFlowtables);
     dumpNeighborDebugForNodes(baseNeighborDebugNodes, "after_warmup_before_probe");
@@ -8755,7 +9118,7 @@ main(int argc, char* argv[])
     }
     catch (const std::exception& e)
     {
-        std::cerr << "[FLOWTABLE-REFRESH] failed to initialize log "
+        std::cerr << "[流表刷新] 无法初始化日志文件 "
                   << dynamicFlowtableRefreshLogPath << ": " << e.what() << std::endl;
     }
 
@@ -9063,7 +9426,7 @@ main(int argc, char* argv[])
 
     if (enableMrRsvp)
     {
-        std::cout << "[MR-RSVP-QOS-BACKFILL] disabled: explicit MR data-plane refresh already installed path QoS reservations"
+        std::cout << "[MR-RSVP-QoS回填] 已关闭：显式MR数据面刷新已经安装路径QoS预留"
                   << std::endl;
     }
 
@@ -9171,11 +9534,24 @@ main(int argc, char* argv[])
     WriteHighPriorityMrPathDiffCsv(dirName / "multi_mr_path_diff.csv",
                                    mixedApps.highPriorityFlows,
                                    satelliteCount);
+    if (enableMrRsvp)
+    {
+        WriteHighPriorityMrRsvpInstallSummary(dirName / "multi_high_priority_mr_rsvp_install_summary.txt",
+                                              rsvpQosState,
+                                              mixedApps.highPriorityFlows,
+                                              "final_after_simulation");
+    }
     WriteHighPriorityMrRsvpModeSummary(dirName / "multi_mr_rsvp_mode_summary.txt",
                                        enableMrRsvp,
                                        mrRsvpPathCount,
                                        allowTopologyFallbackMrPaths,
                                        mixedApps.highPriorityFlows);
+    if (!enableMrRsvp)
+    {
+        WriteFifoModeSummary(dirName / "multi_fifo_mode_summary.txt",
+                             fifoQueueDiscSummary,
+                             mixedApps);
+    }
     WriteHighPriorityOspfControlPlaneGraphDebug(dirName / "multi_ospf_control_plane_graph_debug.txt",
                                                 mixedApps.highPriorityFlows);
     WriteHighPriorityAggregatedOspfControlPlaneGraphDebug(
@@ -9199,7 +9575,7 @@ main(int argc, char* argv[])
     }
     else
     {
-        std::cout << "[MR-RSVP-DISABLED] Skip high_priority_mr_rsvp_qos_diagnosis.txt because no RSVP QoS state was installed"
+        std::cout << "[MR-RSVP关闭] 未安装RSVP QoS状态，跳过 high_priority_mr_rsvp_qos_diagnosis.txt"
                   << std::endl;
     }
 
@@ -9223,6 +9599,6 @@ main(int argc, char* argv[])
 void
 printtime()
 {
-    std::cout << "Time " << Simulator::Now().GetSeconds() << std::endl;
+    std::cout << "Time  " << Simulator::Now().GetSeconds() << std::endl;
     Simulator::Schedule(Seconds(g_printTimeIntervalSeconds), &printtime);
 }
