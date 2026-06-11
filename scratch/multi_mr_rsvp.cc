@@ -145,12 +145,17 @@ CleanupStaleMrRsvpOutputFiles(const std::filesystem::path& resultsDir)
         "fifo_mode_summary.txt",
         "multi_fifo_mode_summary.txt",
         "mr_path_diff.csv",
+        "multi_high_priority_mr_rsvp_install_summary.txt",
+        "multi_high_priority_mr_rsvp_qos_diagnosis.txt",
+        "multi_high_priority_mr_rsvp_dataplane_refresh.txt",
+        "multi_high_priority_mr_rsvp_dataplane_refresh_dynamic.txt",
+        "multi_high_priority_forward_trace.csv",
+        "multi_high_priority_forward_trace_summary.txt",
+        "multi_high_priority_qdisc_queue_trace.csv",
+        "multi_high_priority_qdisc_queue_trace_summary.txt",
+        "multi_mr_path_diff.csv",
         "ospf_control_plane_graph_debug.txt",
         "ospf_aggregated_control_plane_graph_debug.txt",
-        "queue_mode_summary.txt",
-        "ospf_area_mode_summary.txt",
-        "scenario_scale_summary.txt",
-        "failure_scope_summary.txt",
     };
 
     for (const auto& fileName : staleFileNames)
@@ -6219,6 +6224,17 @@ WriteQueueModeSummary(const std::filesystem::path& outputPath,
 
     out << "[队列模式总结]\n";
     out << "enableMrRsvp=" << (enableMrRsvp ? "true" : "false") << "\n";
+    std::ostringstream highPriorityFlowIds;
+    for (size_t i = 0; i < mixedApps.highPriorityFlows.size(); ++i)
+    {
+        if (i != 0)
+        {
+            highPriorityFlowIds << ",";
+        }
+        highPriorityFlowIds << mixedApps.highPriorityFlows[i].flowId;
+    }
+    const std::string highPriorityFlowIdText =
+        highPriorityFlowIds.str().empty() ? "none" : highPriorityFlowIds.str();
     if (enableMrRsvp)
     {
         out << "experimentMode=PQ_PLUS_MR_RSVP_PROTECTED_HIGH_PRIORITY\n";
@@ -6231,6 +6247,11 @@ WriteQueueModeSummary(const std::filesystem::path& outputPath,
         out << "normalTrafficProtected=false\n";
         out << "rsvpSessionQueueDiscCount=" << rsvpSessionQueueDiscCount << "\n";
         out << "fifoQueueDiscCount=0\n";
+        out << "highPriorityReplicaMode=MR-RSVP multi-path replication\n";
+        out << "highPriorityDataPlaneFlowIds=flowId*100+pathId\n";
+        out << "highPriorityChildSessionIds=per-path child RSVP sessions\n";
+        out << "highPriorityMrRsvpSubFlows=per-path MR-RSVP subflows\n";
+        out << "highPriorityDuplicateElimination=enabled at RsvpMrUdpReceiver\n";
         out << "queueModeEvidence=normal traffic is untagged best-effort traffic; high-priority traffic carries RSVP flow tags and is classified into reserved session queues after MR-RSVP reservation\n";
     }
     else
@@ -6244,6 +6265,11 @@ WriteQueueModeSummary(const std::filesystem::path& outputPath,
         out << "normalTrafficProtected=false\n";
         out << "rsvpSessionQueueDiscCount=0\n";
         out << "fifoQueueDiscCount=" << fifoSummary.fifoQueueDiscCount << "\n";
+        out << "highPriorityReplicaMode=single path / no replication\n";
+        out << "highPriorityDataPlaneFlowIds=" << highPriorityFlowIdText << "\n";
+        out << "highPriorityChildSessionIds=none\n";
+        out << "highPriorityMrRsvpSubFlows=none\n";
+        out << "highPriorityDuplicateElimination=disabled or no MR duplicates expected\n";
         out << "queueModeEvidence=normal and high-priority traffic share the explicit root FifoQueueDisc on IPv4 NetDevices; no RsvpSessionQueueDisc or RsvpQosState is installed\n";
     }
     out << "normalFlowCount=" << mixedApps.normalUdpFlows.size() << "\n";
@@ -9810,11 +9836,11 @@ main(int argc, char* argv[])
                             twoClassStats.normalUdpFlows,
                             twoClassStats.highPriorityFlows);
     WriteTwoClassTrafficStats(dirName / "multi_two_class_traffic_stats.txt", twoClassStats);
-    WriteHighPriorityMrPathDiffCsv(dirName / "multi_mr_path_diff.csv",
-                                   mixedApps.highPriorityFlows,
-                                   satelliteCount);
     if (enableMrRsvp)
     {
+        WriteHighPriorityMrPathDiffCsv(dirName / "multi_mr_path_diff.csv",
+                                       mixedApps.highPriorityFlows,
+                                       satelliteCount);
         WriteHighPriorityMrRsvpInstallSummary(dirName / "multi_high_priority_mr_rsvp_install_summary.txt",
                                               rsvpQosState,
                                               mixedApps.highPriorityFlows,
