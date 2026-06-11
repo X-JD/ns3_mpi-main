@@ -30,7 +30,9 @@
 #include "ns3/udp-l4-protocol.h"
 
 #include <algorithm>
+#include <iostream>
 #include <map>
+#include <string>
 #include <vector>
 
 namespace ns3
@@ -267,6 +269,22 @@ RsvpTaggedUdpClient::SetRsvpApp(Ptr<RsvpApp> rsvpApp)
 }
 
 void
+RsvpTaggedUdpClient::SetMrPathSourceOutInterface(uint32_t pathId, uint32_t interfaceIndex)
+{
+    m_mrPathSourceOutInterfaceByPathId[pathId] = interfaceIndex;
+    m_pathSockets.erase(pathId);
+    m_pathRoutes.erase(pathId);
+}
+
+void
+RsvpTaggedUdpClient::ClearMrPathSourceOutInterfaces()
+{
+    m_mrPathSourceOutInterfaceByPathId.clear();
+    m_pathSockets.clear();
+    m_pathRoutes.clear();
+}
+
+void
 RsvpTaggedUdpClient::SetSendJitter(bool enable, double fraction)
 {
     m_enableSendJitter = enable;
@@ -421,10 +439,10 @@ RsvpTaggedUdpClient::SendPacket()
         Ptr<Packet> packet = Create<Packet>(payloadSize);
         packet->AddHeader(seqTs);
 
+        uint32_t dataPlaneFlowId = m_flowId;
         if (m_flowId != 9999999)
         {
             FlowIdTag flowIdTag;
-            uint32_t dataPlaneFlowId = m_flowId;
             if (m_enableMrRsvp)
             {
                 // Use a path-specific FlowIdTag so the satellite/ground
@@ -486,37 +504,51 @@ RsvpTaggedUdpClient::SendPacket()
         // All MR paths use the same standard UDP socket path.
         // The flowId-specific flowtable entries in the satelliteNetDevice
         // on the source node steer each replica to the correct first hop.
-        if (m_enableMrRsvp && m_rsvpApp &&
-            m_rsvpApp->LookupMrDownstreamNextHop(m_mrGroupId, pathId, nextHop) &&
-            nextHop != Ipv4Address::GetAny())
+        if (m_enableMrRsvp && m_rsvpApp)
         {
-            socketToUse = GetOrCreateSocketForPath(pathId, nextHop);
-            if (socketToUse)
+            const bool lookupNextHopSucceeded =
+                m_rsvpApp->LookupMrDownstreamNextHop(m_mrGroupId, pathId, nextHop) &&
+                nextHop != Ipv4Address::GetAny();
+            if (lookupNextHopSucceeded)
             {
-                // Set DSCP on socket before sending
-                socketToUse->SetIpTos(dscp << 2);
-
-                sendResult = socketToUse->Send(packet);
-
-                // Determine outgoing interface from node's IPv4
-                Ptr<Node> node = GetNode();
-                Ptr<Ipv4> ipv4 = node->GetObject<Ipv4>();
-                if (ipv4)
+                socketToUse = GetOrCreateSocketForPath(pathId, nextHop);
+                if (socketToUse)
                 {
-                    for (uint32_t i = 0; i < ipv4->GetNInterfaces(); ++i)
+                    // Set DSCP on socket before sending
+                    socketToUse->SetIpTos(dscp << 2);
+
+                    sendResult = socketToUse->Send(packet);
+
+                    // Determine outgoing interface from node's IPv4
+                    Ptr<Node> node = GetNode();
+                    Ptr<Ipv4> ipv4 = node->GetObject<Ipv4>();
+                    if (ipv4)
                     {
-                        for (uint32_t j = 0; j < ipv4->GetNAddresses(i); ++j)
+                        for (uint32_t i = 0; i < ipv4->GetNInterfaces(); ++i)
                         {
-                            Ipv4InterfaceAddress addr = ipv4->GetAddress(i, j);
-                            if (addr.GetLocal().CombineMask(addr.GetMask()) ==
-                                nextHop.CombineMask(addr.GetMask()))
+                            for (uint32_t j = 0; j < ipv4->GetNAddresses(i); ++j)
                             {
-                                outInterface = i;
-                                break;
+                                Ipv4InterfaceAddress addr = ipv4->GetAddress(i, j);
+                                if (addr.GetLocal().CombineMask(addr.GetMask()) ==
+                                    nextHop.CombineMask(addr.GetMask()))
+                                {
+                                    outInterface = i;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
+                else
+                {
+                    socketToUse = m_socket;
+                    sendResult = m_socket->Send(packet);
+                }
+            }
+            else
+            {
+                socketToUse = m_socket;
+                sendResult = m_socket->Send(packet);
             }
         }
         else
@@ -524,7 +556,6 @@ RsvpTaggedUdpClient::SendPacket()
             // Fallback to default socket
             sendResult = m_socket->Send(packet);
         }
-
 
         if (sendResult > 0)
         {
@@ -607,7 +638,51 @@ RsvpTaggedUdpClient::GetOrCreateSocketForPath(uint32_t pathId, const Ipv4Address
     Ptr<NetDevice> outDevice;
     Ipv4Address localAddr;
     uint32_t outIfIndex = 0;
-    if (!FindExactOutgoingDeviceForNextHop(GetNode(), nextHop, outDevice, localAddr, outIfIndex))
+    bool haveExplicitSourceInterface = false;
+    auto interfaceIt = m_mrPathSourceOutInterfaceByPathId.find(pathId);
+    if (m_enableMrRsvp && interfaceIt != m_mrPathSourceOutInterfaceByPathId.end())
+    {
+        const uint32_t sourceOutInterface = interfaceIt->second;
+        Ptr<Node> node = GetNode();
+        Ptr<Ipv4> ipv4 = node ? node->GetObject<Ipv4>() : nullptr;
+        if (ipv4 && sourceOutInterface < ipv4->GetNInterfaces())
+        {
+            outDevice = ipv4->GetNetDevice(sourceOutInterface);
+            if (outDevice)
+            {
+                outIfIndex = sourceOutInterface;
+                if (ipv4->GetNAddresses(sourceOutInterface) > 0)
+                {
+                    localAddr = ipv4->GetAddress(sourceOutInterface, 0).GetLocal();
+                }
+                haveExplicitSourceInterface = true;
+                std::cout << "[MR-SOCKET-FIX]"
+                          << " pathId=" << pathId
+                          << " dataPlaneFlowId=" << (m_flowId * 100u + pathId)
+                          << " sourceOutInterface=" << sourceOutInterface
+                          << " boundDeviceNodeId="
+                          << (outDevice->GetNode() ? std::to_string(outDevice->GetNode()->GetId())
+                                                   : std::string("none"))
+                          << " boundNetDeviceIfIndex=" << outDevice->GetIfIndex()
+                          << " nextHop=" << nextHop
+                          << std::endl;
+            }
+        }
+
+        if (!haveExplicitSourceInterface)
+        {
+            std::cout << "[MR-SOCKET-FIX-WARN]"
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << (m_flowId * 100u + pathId)
+                      << " sourceOutInterface=" << sourceOutInterface
+                      << " nextHop=" << nextHop
+                      << " reason=invalid-or-empty-ipv4-interface; fallback=nextHop-device-lookup"
+                      << std::endl;
+        }
+    }
+
+    if (!haveExplicitSourceInterface &&
+        !FindExactOutgoingDeviceForNextHop(GetNode(), nextHop, outDevice, localAddr, outIfIndex))
     {
         NS_LOG_WARN("Could not find exact outgoing device for pathId="
                     << pathId << " nextHop=" << nextHop

@@ -10,6 +10,7 @@
 #include "rsvp-qos-forwarder.h"
 #include "ns3/ipv4-route.h"
 
+#include <map>
 #include <unordered_map>
 
 namespace ns3
@@ -58,6 +59,8 @@ class RsvpTaggedUdpClient : public Application
      * \brief 设置可选发送抖动，用于避免周期性 UDP 源与固定速率转发器发生相位锁定。
      */
     void SetSendJitter(bool enable, double fraction);
+    void SetMrPathSourceOutInterface(uint32_t pathId, uint32_t interfaceIndex);
+    void ClearMrPathSourceOutInterfaces();
     uint64_t GetOriginalTxPackets() const;
     uint64_t GetReplicaTxPackets() const;
 
@@ -79,6 +82,7 @@ class RsvpTaggedUdpClient : public Application
     Ptr<Socket> m_socket;
     std::map<uint32_t, Ptr<Socket>> m_pathSockets; // Per-path sockets for MR
     std::map<uint32_t, Ptr<Ipv4Route>> m_pathRoutes; // Per-path explicit routes for MR
+    std::map<uint32_t, uint32_t> m_mrPathSourceOutInterfaceByPathId;
     Address m_remoteAddress;
     uint16_t m_remotePort;
     uint32_t m_packetSize;
