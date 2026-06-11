@@ -147,6 +147,10 @@ CleanupStaleMrRsvpOutputFiles(const std::filesystem::path& resultsDir)
         "mr_path_diff.csv",
         "ospf_control_plane_graph_debug.txt",
         "ospf_aggregated_control_plane_graph_debug.txt",
+        "queue_mode_summary.txt",
+        "ospf_area_mode_summary.txt",
+        "scenario_scale_summary.txt",
+        "failure_scope_summary.txt",
     };
 
     for (const auto& fileName : staleFileNames)
@@ -6198,6 +6202,226 @@ WriteFifoModeSummary(const std::filesystem::path& outputPath,
 }
 
 void
+WriteQueueModeSummary(const std::filesystem::path& outputPath,
+                      bool enableMrRsvp,
+                      const FifoQueueDiscInstallSummary& fifoSummary,
+                      uint32_t rsvpSessionQueueDiscCount,
+                      bool mrRsvpReservationInstalled,
+                      const MixedBusinessApps& mixedApps)
+{
+    std::filesystem::create_directories(outputPath.parent_path());
+    std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        std::cerr << "无法写入队列模式总结文件: " << outputPath << std::endl;
+        return;
+    }
+
+    out << "[队列模式总结]\n";
+    out << "enableMrRsvp=" << (enableMrRsvp ? "true" : "false") << "\n";
+    if (enableMrRsvp)
+    {
+        out << "experimentMode=PQ_PLUS_MR_RSVP_PROTECTED_HIGH_PRIORITY\n";
+        out << "rootQueueDiscType=ns3::RsvpSessionQueueDisc\n";
+        out << "normalTrafficQueueMode=best-effort FIFO subqueue inside RsvpSessionQueueDisc\n";
+        out << "highPriorityQueueMode=RSVP/PQ protected reserved session queues inside RsvpSessionQueueDisc\n";
+        out << "mrRsvpReservationInstalled=" << (mrRsvpReservationInstalled ? "true" : "false")
+            << "\n";
+        out << "pqOrRsvpProtectedQueueInstalled=true\n";
+        out << "normalTrafficProtected=false\n";
+        out << "rsvpSessionQueueDiscCount=" << rsvpSessionQueueDiscCount << "\n";
+        out << "fifoQueueDiscCount=0\n";
+        out << "queueModeEvidence=normal traffic is untagged best-effort traffic; high-priority traffic carries RSVP flow tags and is classified into reserved session queues after MR-RSVP reservation\n";
+    }
+    else
+    {
+        out << "experimentMode=FIFO_BASELINE\n";
+        out << "rootQueueDiscType=" << fifoSummary.queueDiscType << "\n";
+        out << "normalTrafficQueueMode=root FifoQueueDisc baseline\n";
+        out << "highPriorityQueueMode=root FifoQueueDisc baseline, no MR-RSVP reservation\n";
+        out << "mrRsvpReservationInstalled=false\n";
+        out << "pqOrRsvpProtectedQueueInstalled=false\n";
+        out << "normalTrafficProtected=false\n";
+        out << "rsvpSessionQueueDiscCount=0\n";
+        out << "fifoQueueDiscCount=" << fifoSummary.fifoQueueDiscCount << "\n";
+        out << "queueModeEvidence=normal and high-priority traffic share the explicit root FifoQueueDisc on IPv4 NetDevices; no RsvpSessionQueueDisc or RsvpQosState is installed\n";
+    }
+    out << "normalFlowCount=" << mixedApps.normalUdpFlows.size() << "\n";
+    out << "highPriorityFlowCount=" << mixedApps.highPriorityFlows.size() << "\n";
+}
+
+void
+WriteOspfAreaModeSummary(const std::filesystem::path& outputPath,
+                         uint32_t dgmOrbitNum,
+                         uint32_t dgmOrbitSat,
+                         uint32_t tsnAreaId,
+                         uint32_t dgmSatelliteCount,
+                         uint32_t tsnSatelliteCount,
+                         const std::map<uint32_t, uint32_t>& ospfAreaNodeCounts)
+{
+    std::filesystem::create_directories(outputPath.parent_path());
+    std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        std::cerr << "无法写入OSPF区域模式总结文件: " << outputPath << std::endl;
+        return;
+    }
+
+    out << "[OSPF区域模式总结]\n";
+    out << "dgmOrbitNum=" << dgmOrbitNum << "\n";
+    out << "dgmOrbitSat=" << dgmOrbitSat << "\n";
+    out << "dgmAreaRange=1.." << dgmOrbitNum << "\n";
+    out << "tsnAreaId=" << tsnAreaId << "\n";
+    out << "hasTraditionalBackboneArea0=false\n";
+    out << "interAreaMechanism=custom inter-area interface area and summary/area-proxy mechanism via ConfigureInterfaceAreasFromPartitions and OspfApp area-proxy LSAs\n";
+    out << "dgmSatellitesCoveredByOspf=" << dgmSatelliteCount << "\n";
+    out << "tsnSatellitesCoveredByOspf=" << tsnSatelliteCount << "\n";
+    out << "satellitesCoveredByOspf=" << (dgmSatelliteCount + tsnSatelliteCount) << "\n";
+    out << "areaNodeCounts=";
+    bool first = true;
+    for (const auto& [areaId, nodeCount] : ospfAreaNodeCounts)
+    {
+        if (!first)
+        {
+            out << ";";
+        }
+        out << areaId << ":" << nodeCount;
+        first = false;
+    }
+    out << "\n";
+}
+
+void
+WriteScenarioScaleSummary(const std::filesystem::path& outputPath,
+                          uint32_t dgmSatelliteCount,
+                          uint32_t tsnSatelliteCount,
+                          uint32_t gatewayCount,
+                          uint32_t userCount)
+{
+    constexpr uint32_t kExpectedDgmSatellites = 300;
+    constexpr uint32_t kExpectedTsnSatellites = 8;
+    constexpr uint32_t kExpectedGateways = 6;
+    constexpr uint32_t kExpectedUsers = 500;
+
+    const bool scaleMatches = dgmSatelliteCount == kExpectedDgmSatellites &&
+                              tsnSatelliteCount == kExpectedTsnSatellites &&
+                              gatewayCount == kExpectedGateways &&
+                              userCount == kExpectedUsers;
+    if (!scaleMatches)
+    {
+        std::cerr << "[场景规模警告] expected DGM=300 TSN=8 gateways=6 users=500, actual DGM="
+                  << dgmSatelliteCount << " TSN=" << tsnSatelliteCount
+                  << " gateways=" << gatewayCount << " users=" << userCount << std::endl;
+    }
+
+    std::filesystem::create_directories(outputPath.parent_path());
+    std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        std::cerr << "无法写入场景规模总结文件: " << outputPath << std::endl;
+        return;
+    }
+
+    out << "[场景规模总结]\n";
+    out << "expectedDgmSatellites=" << kExpectedDgmSatellites << "\n";
+    out << "actualDgmSatellites=" << dgmSatelliteCount << "\n";
+    out << "expectedTsnSatellites=" << kExpectedTsnSatellites << "\n";
+    out << "actualTsnSatellites=" << tsnSatelliteCount << "\n";
+    out << "expectedGateways=" << kExpectedGateways << "\n";
+    out << "actualGateways=" << gatewayCount << "\n";
+    out << "expectedUsers=" << kExpectedUsers << "\n";
+    out << "actualUsers=" << userCount << "\n";
+    out << "scaleCheckStatus=" << (scaleMatches ? "PASS" : "WARN") << "\n";
+}
+
+void
+WriteFailureScopeSummary(const std::filesystem::path& outputPath,
+                         bool enableScheduledLinkFailure,
+                         double failureProbability,
+                         double failurePeriodSeconds,
+                         bool enableScheduledGslVisibility,
+                         double gslVisibilityPeriodSeconds)
+{
+    std::filesystem::create_directories(outputPath.parent_path());
+    std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        std::cerr << "无法写入链路故障作用范围总结文件: " << outputPath << std::endl;
+        return;
+    }
+
+    out << "[链路故障作用范围总结]\n";
+    out << "enableScheduledLinkFailure=" << (enableScheduledLinkFailure ? "true" : "false")
+        << "\n";
+    out << "failureProbability=" << failureProbability << "\n";
+    out << "failurePeriodSeconds=" << failurePeriodSeconds << "\n";
+    out << "failureProbabilityScope=ISL links only\n";
+    out << "affectedByFailureProbability=TSN ISL, DGM ISL, TSN-DGM crosslink\n";
+    out << "gslAffectedByFailureProbability=false\n";
+    out << "gslVisibilityUsesSeparateScheduledMechanism="
+        << (enableScheduledGslVisibility ? "true" : "false") << "\n";
+    out << "gslVisibilityPeriodSeconds=" << gslVisibilityPeriodSeconds << "\n";
+    out << "gnLinkAffectedByFailureProbability=false\n";
+}
+
+struct DgmGatewayGslRateFixSummary
+{
+    uint32_t dgmSatelliteGatewayEndpointCount{0};
+    uint32_t gatewayEndpointCount{0};
+    uint32_t unresolvedEndpointCount{0};
+};
+
+DgmGatewayGslRateFixSummary
+ConfigureDgmGatewayGslRates(NetDeviceContainer& gsl,
+                            uint32_t tsnSatelliteCount,
+                            uint32_t dgmSatelliteCount,
+                            uint32_t userCount,
+                            uint32_t gatewayCount,
+                            const DataRate& gatewayGslRate)
+{
+    DgmGatewayGslRateFixSummary summary;
+    constexpr uint32_t kGslPortsPerSatellite = 6;
+    constexpr uint32_t kGatewayFacingPortBegin = 4;
+    constexpr uint32_t kGatewayFacingPortEndExclusive = 6;
+
+    for (uint32_t dgmIndex = 0; dgmIndex < dgmSatelliteCount; ++dgmIndex)
+    {
+        const uint32_t combinedSatelliteIndex = tsnSatelliteCount + dgmIndex;
+        for (uint32_t port = kGatewayFacingPortBegin; port < kGatewayFacingPortEndExclusive; ++port)
+        {
+            const uint32_t devIndex = combinedSatelliteIndex * kGslPortsPerSatellite + port;
+            Ptr<GSLNetDevice> gslDevice =
+                devIndex < gsl.GetN() ? DynamicCast<GSLNetDevice>(gsl.Get(devIndex)) : nullptr;
+            if (!gslDevice)
+            {
+                ++summary.unresolvedEndpointCount;
+                continue;
+            }
+            gslDevice->SetDataRate(gatewayGslRate);
+            ++summary.dgmSatelliteGatewayEndpointCount;
+        }
+    }
+
+    const uint32_t gatewayGslBaseIndex =
+        (tsnSatelliteCount + dgmSatelliteCount) * kGslPortsPerSatellite + userCount;
+    for (uint32_t gatewayIndex = 0; gatewayIndex < gatewayCount; ++gatewayIndex)
+    {
+        const uint32_t devIndex = gatewayGslBaseIndex + gatewayIndex;
+        Ptr<GSLNetDevice> gslDevice =
+            devIndex < gsl.GetN() ? DynamicCast<GSLNetDevice>(gsl.Get(devIndex)) : nullptr;
+        if (!gslDevice)
+        {
+            ++summary.unresolvedEndpointCount;
+            continue;
+        }
+        gslDevice->SetDataRate(gatewayGslRate);
+        ++summary.gatewayEndpointCount;
+    }
+
+    return summary;
+}
+
+void
 WriteHighPriorityOspfControlPlaneGraphDebug(
     const std::filesystem::path& outputPath,
     const std::vector<HighPriorityRsvpFlowContext>& flows)
@@ -7749,10 +7973,10 @@ main(int argc, char* argv[])
                  "兼容旧参数名：等同于 normalTaskSliceSizeBytes，单位Byte",
                  g_normalTaskSliceSizeBytes);
     cmd.AddValue("normalUdpRateScale",
-                 "兼容旧命令行参数；新周期任务模型下常态化任务速率由 normalTaskSliceSizeBytes、normalTaskPacketCount、normalTaskPeriodSeconds 决定，不再使用该缩放系数",
+                 "DEPRECATED/not used: 兼容旧命令行参数；新周期任务模型下常态化任务速率由 normalTaskSliceSizeBytes、normalTaskPacketCount、normalTaskPeriodSeconds 决定，不再使用该缩放系数",
                  normalUdpRateScale);
     cmd.AddValue("normalUdpRateCapMbps",
-                 "兼容旧命令行参数；新周期任务模型下常态化任务速率固定，不再使用该上限",
+                 "DEPRECATED/not used: 兼容旧命令行参数；新周期任务模型下常态化任务速率固定，不再使用该上限",
                  normalUdpRateCapMbps);
     cmd.AddValue("normalUdpReceiverDrainSeconds",
                  "普通UDP接收端额外保留时间 normalUdpReceiverDrainSeconds，单位秒，用于接收业务停止边界附近的在途包",
@@ -7772,7 +7996,7 @@ main(int argc, char* argv[])
                  "Enable periodic probabilistic ISL link failure and recovery",
                  enableScheduledLinkFailure);
     cmd.AddValue("failureProbability",
-                 "Uniform probability in [0,1] that each ISL link is selected for outage",
+                 "Uniform probability in [0,1] that each ISL link is selected for outage; GSL visibility is controlled separately and GNLink is not affected",
                  failureProbability);
     cmd.AddValue("failurePeriodSeconds",
                  "Periodic outage cycle length in seconds",
@@ -7896,6 +8120,14 @@ main(int argc, char* argv[])
         std::cerr << "错误：" << e.what () << std::endl;
         }
     CleanupStaleMrRsvpOutputFiles(dirName);
+    std::cout << "[普通业务兼容参数] normalUdpRateScale=" << normalUdpRateScale
+              << " normalUdpRateCapMbps=" << normalUdpRateCapMbps
+              << " status=DEPRECATED_NOT_USED; effective normal traffic rate is derived from"
+              << " normalTaskSliceSizeBytes/normalTaskPacketCount/normalTaskPeriodSeconds"
+              << std::endl;
+    std::cout << "[链路故障作用范围] failureProbability applies to ISL links only;"
+              << " GSL visibility uses a separate scheduled visibility mechanism;"
+              << " GNLink is not affected by failureProbability" << std::endl;
 
     // 1. 参数设置：本 multi_mr_rsvp 版本删除 Python/NOCC 路由流程，
     // 路由与高优先级保护均由 OSPF / MR-RSVP 完成；TSN + DGM 同时纳入 OSPF 拓扑。
@@ -8059,11 +8291,17 @@ main(int argc, char* argv[])
     }
     userMgr.SetGatewayBps(DataRate(gateway.uplink), DataRate(gateway.downlink));
     userMgr.SetUserLinkRate(DataRate(user.communication.uplink));
-    std::cout << "[DGM-Gateway对地链路] 目标速率 targetDataRate=1Gbps"
-              << " actualGatewayMinDataRate=" << DataRate(gateway.uplink)
-              << " actualGatewayMaxDataRate=" << DataRate(gateway.downlink)
-              << " scope=GSL gateway endpoint for satellite-to-gateway business traffic"
-              << " unchanged=ISL,TSN_ISL,TSN-DGM_crosslink,user_link,GNLink,business_rates"
+    std::cout << "[链路速率配置] DGM-Gateway GSL configured rate = 1Gbps"
+              << " (DGM satellite gateway-facing GSL endpoints and gateway GSL endpoints)"
+              << std::endl;
+    std::cout << "[链路速率配置] user uplink/downlink rate = "
+              << DataRate(user.communication.uplink) << "/"
+              << DataRate(user.communication.downlink) << std::endl;
+    std::cout << "[链路速率配置] DGM ISL rate = " << DataRate(DGM.commParams.islRate)
+              << std::endl;
+    std::cout << "[链路速率配置] TSN ISL rate = " << DataRate(TSN.commParams.islRate)
+              << std::endl;
+    std::cout << "[链路速率配置] TSN-DGM crosslink rate = " << DataRate("1Gbps")
               << std::endl;
     NodeContainer users = userMgr.GenerateUser();
     NodeContainer gateways = userMgr.GenerateGateway();
@@ -8080,10 +8318,29 @@ main(int argc, char* argv[])
     std::cout << "多星座卫星总数 satellites.GetN()=" << satellites.GetN()
               << "，用户数 users.GetN()=" << users.GetN()
               << "，信关站数 gateways.GetN()=" << gateways.GetN() << std::endl;
+    WriteScenarioScaleSummary(dirName / "scenario_scale_summary.txt",
+                              satellites_DGM.GetN(),
+                              satellites_TSN.GetN(),
+                              gateways.GetN(),
+                              users.GetN());
 
     // 4. 创建仿真链路并分配 IP。删除 Python/NOCC 路由流程后，NOCC 节点仅作为拓扑兼容节点保留，
     // 不再向 Python 发送图和业务，也不再等待 Python 回传路径。
     NetDeviceContainer gsl = userMgr.GenerateGSLLink(satellites_have_gsl, users, gateways);
+    const DgmGatewayGslRateFixSummary dgmGatewayGslRateFixSummary =
+        ConfigureDgmGatewayGslRates(gsl,
+                                    satellites_TSN.GetN(),
+                                    satellites_DGM.GetN(),
+                                    users.GetN(),
+                                    gateways.GetN(),
+                                    DataRate("1Gbps"));
+    std::cout << "[DGM-Gateway对地链路] configuredRate=1Gbps"
+              << " dgmSatelliteGatewayEndpointCount="
+              << dgmGatewayGslRateFixSummary.dgmSatelliteGatewayEndpointCount
+              << " gatewayEndpointCount=" << dgmGatewayGslRateFixSummary.gatewayEndpointCount
+              << " unresolvedEndpointCount="
+              << dgmGatewayGslRateFixSummary.unresolvedEndpointCount
+              << " unchanged=user_GSL,TSN_GSL,GNLink,ISL,business_rates" << std::endl;
     {
         const uint32_t gatewayGslBaseIndex =
             satellites_have_gsl.GetN() * 6u + users.GetN();
@@ -8435,6 +8692,10 @@ main(int argc, char* argv[])
                      << "\n";
         taskModelOut << "normalRequiredBandwidthMbps=" << normalRequiredBandwidthMbps << "\n";
         taskModelOut << "normalRequiredBandwidthKbps=" << normalRequiredBandwidthMbps * 1000.0 << "\n";
+        taskModelOut << "normalUdpRateScaleDeprecatedNotUsed=true\n";
+        taskModelOut << "normalUdpRateScaleValue=" << normalUdpRateScale << "\n";
+        taskModelOut << "normalUdpRateCapMbpsDeprecatedNotUsed=true\n";
+        taskModelOut << "normalUdpRateCapMbpsValue=" << normalUdpRateCapMbps << "\n";
         taskModelOut << "sourceSatelliteScope=DGM_ONLY\n";
         taskModelOut << "totalSatelliteCount=" << satelliteCount << "\n";
         taskModelOut << "dgmSourceSatelliteCount=" << dgmSourceSatelliteCount << "\n";
@@ -8625,6 +8886,7 @@ main(int argc, char* argv[])
     // on the original devices and no RSVP queueing/protocol state is added.
     Ptr<RsvpQosState> rsvpQosState;
     FifoQueueDiscInstallSummary fifoQueueDiscSummary;
+    uint32_t rsvpSessionQueueDiscCount = 0;
     if (enableMrRsvp)
     {
         rsvpQosState = CreateObject<RsvpQosState>();
@@ -8633,15 +8895,16 @@ main(int argc, char* argv[])
         NetDeviceContainer rsvpAllIpv4QdiscDevices = CollectAllIpv4NetDevices(allNodes);
         NetDeviceContainer rsvpQdiscDevices =
             MergeUniqueNetDevices(rsvpOspfQdiscDevices, rsvpAllIpv4QdiscDevices);
-        const uint32_t installedOspfRsvpQdiscs =
+        rsvpSessionQueueDiscCount =
             InstallRsvpSessionQueueDiscs(rsvpQdiscDevices,
                                          rsvpQosState,
                                          "multi-mr-rsvp-all-ipv4");
-        std::cout << "[MR-RSVP队列规则安装] 已安装 " << installedOspfRsvpQdiscs
+        std::cout << "[MR-RSVP队列规则安装] 已安装 " << rsvpSessionQueueDiscCount
                   << " RsvpSessionQueueDisc instances before warmup"
                   << " (participatingIslDevices=" << rsvpOspfQdiscDevices.GetN()
                   << ", allIpv4Devices=" << rsvpAllIpv4QdiscDevices.GetN()
                   << ", mergedDevices=" << rsvpQdiscDevices.GetN() << ")"
+                  << "; normal traffic uses best-effort FIFO subqueue, high-priority traffic uses RSVP/PQ protected session queues"
                   << std::endl;
     }
     else
@@ -8653,6 +8916,7 @@ main(int argc, char* argv[])
                   << " fifoQueueDiscCount=" << fifoQueueDiscSummary.fifoQueueDiscCount
                   << " candidateDevices=" << fifoQueueDiscSummary.candidateDeviceCount
                   << " replacedRootQueueDiscCount=" << fifoQueueDiscSummary.replacedRootQueueDiscCount
+                  << "; normal and high-priority traffic share root FifoQueueDisc baseline"
                   << std::endl;
     }
 
@@ -8721,7 +8985,9 @@ main(int argc, char* argv[])
     }
 
     std::cout << "[OSPF区域规划] DGM轨道区域=1.." << dgmOrbitNumForArea
-              << " TSN area=" << tsnAreaId << std::endl;
+              << " TSN area=" << tsnAreaId
+              << " hasTraditionalBackboneArea0=false"
+              << " interAreaMechanism=custom summary/area-proxy" << std::endl;
     for (const auto& [areaId, nodeCount] : ospfAreaNodeCounts)
     {
         std::cout << "[OSPF区域规划] areaId=" << areaId
@@ -8729,6 +8995,13 @@ main(int argc, char* argv[])
     }
 
     ospfHelper.ConfigureInterfaceAreasFromPartitions(satellites);
+    WriteOspfAreaModeSummary(dirName / "ospf_area_mode_summary.txt",
+                             dgmOrbitNumForArea,
+                             dgmOrbitSatForArea,
+                             tsnAreaId,
+                             satellites_DGM.GetN(),
+                             satellites_TSN.GetN(),
+                             ospfAreaNodeCounts);
     const double ospfStopSeconds =
         keepOspfAliveDuringBusiness
             ? businessStartOffsetSeconds + simulate_end + 20.0
@@ -8772,6 +9045,12 @@ main(int argc, char* argv[])
     // 每个周期开始先恢复上个周期断开的链路，再抽样本周期要断开的链路。
     // 事件在第一次 Simulator::Run() 之前注册；第一次 Run 在 30s 停止，
     // 后续第二次 Run 继续推进时会在失败周期窗口内触发。
+    WriteFailureScopeSummary(dirName / "failure_scope_summary.txt",
+                             enableScheduledLinkFailure,
+                             failureProbability,
+                             failurePeriodSeconds,
+                             enableScheduledGslVisibility,
+                             gslVisibilityPeriodSeconds);
     if (enableScheduledLinkFailure)
     {
         const double effectiveFailureStartSeconds =
@@ -9546,6 +9825,12 @@ main(int argc, char* argv[])
                                        mrRsvpPathCount,
                                        allowTopologyFallbackMrPaths,
                                        mixedApps.highPriorityFlows);
+    WriteQueueModeSummary(dirName / "queue_mode_summary.txt",
+                          enableMrRsvp,
+                          fifoQueueDiscSummary,
+                          rsvpSessionQueueDiscCount,
+                          enableMrRsvp && rsvpQosState != nullptr,
+                          mixedApps);
     if (!enableMrRsvp)
     {
         WriteFifoModeSummary(dirName / "multi_fifo_mode_summary.txt",
