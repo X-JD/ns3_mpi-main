@@ -294,18 +294,19 @@ class TargetMrSourceRoutingProtocol : public Ipv4RoutingProtocol
     Counters m_counters;
 };
 
-// 周期任务业务模型默认参数；均可通过命令行覆盖。
-// 常态化任务默认：每颗DGM卫星每100s产生1个任务，6250Byte * 20 = 125000Byte，
-// 即 1Mbit / 100s = 10kbps；应用包间隔为 normalTaskPeriodSeconds / normalTaskPacketCount。
-static uint32_t g_normalTaskSliceSizeBytes = 6250;
-static uint32_t g_normalTaskPacketCount = 20;
-static double g_normalTaskPeriodSeconds = 100.0;
-// 高优先级任务默认：每3600s选择1颗DGM卫星产生1个任务，64000Byte * 20 = 1280000Byte，
-// 约10.24Mbit，按 highPriorityRsvpBandwidthKbps 作为RSVP预留带宽和应用实际发送速率发送。
-static uint32_t g_highPriorityTaskSliceSizeBytes = 64000;
-static uint32_t g_highPriorityTaskPacketCount = 20;
-static double g_highPriorityTaskPeriodSeconds = 3600.0;
-static double g_highPriorityTaskDeadlineSeconds = 10.0;
+// 固定速率发包业务模型默认参数；均可通过命令行覆盖。
+// 每颗DGM卫星同时产生1条普通UDP业务和1条高优先级业务。
+// 两类业务共用同一组发包时间窗参数，默认从OSPF预热后的业务起点开始，到业务阶段结束停止。
+static double g_normalUdpRateKbps = 10.0;
+static uint32_t g_normalPacketSizeBytes = 1000;
+static double g_highPriorityTrafficRateKbps = 20000.0;
+static uint32_t g_highPriorityPacketSizeBytes = 1000;
+static double g_businessTrafficStartSeconds = -1.0; // <0 表示 businessStartOffsetSeconds
+static double g_businessTrafficStopSeconds = -1.0;  // <0 表示 businessStartOffsetSeconds + simulateEndSeconds
+// 以下旧参数仅为兼容旧命令行；新模型下高优先级业务数量固定等于DGM卫星数量。
+static double g_highPriorityTrafficStartSeconds = -1.0;
+static double g_highPriorityTrafficDurationSeconds = 0.0;
+static uint32_t g_highPriorityFlowCount = 0;
 
 struct HighPriorityForwardTraceRecord
 {
@@ -4137,10 +4138,10 @@ struct NormalUdpFlowContext
     double startSeconds{0.0};
     double stopSeconds{0.0};
     double configuredRateMbps{0.0};
-    uint32_t packetSizeBytes{g_normalTaskSliceSizeBytes};
-    uint32_t maxPackets{g_normalTaskPacketCount};
-    double intervalSeconds{g_normalTaskPeriodSeconds / static_cast<double>(g_normalTaskPacketCount)};
-    double deadlineSeconds{g_normalTaskPeriodSeconds};
+    uint32_t packetSizeBytes{g_normalPacketSizeBytes};
+    uint32_t maxPackets{0};
+    double intervalSeconds{1.0};
+    double deadlineSeconds{0.0};
     Ptr<MyUdpClient> client;
     Ptr<MyUdpServer> server;
 };
@@ -4287,10 +4288,10 @@ struct HighPriorityRsvpFlowContext
     uint32_t reservedBandwidthKbps{0};
     double startSeconds{0.0};
     double stopSeconds{0.0};
-    uint32_t packetSizeBytes{g_highPriorityTaskSliceSizeBytes};
-    uint32_t maxPackets{g_highPriorityTaskPacketCount};
-    double intervalSeconds{g_highPriorityTaskDeadlineSeconds / static_cast<double>(g_highPriorityTaskPacketCount)};
-    double deadlineSeconds{g_highPriorityTaskDeadlineSeconds};
+    uint32_t packetSizeBytes{g_highPriorityPacketSizeBytes};
+    uint32_t maxPackets{0};
+    double intervalSeconds{1.0};
+    double deadlineSeconds{0.0};
     Ptr<OspfRsvpRouteProvider> provider;
     Ptr<RsvpApp> senderRsvp;
     Ptr<RsvpApp> receiverRsvp;
@@ -4585,10 +4586,31 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
     uint32_t highPriorityIndex = 0;
     uint32_t normalUdpIndex = 0;
 
-    // 新周期任务模型中，速率/包数由任务数据量和期限直接决定；保留这些入参仅为兼容旧命令行。
+    // 固定速率发包模型中，BusinessExt::RequiredBandwidth 直接表示单流发送速率（Mbps）。
+    // 保留以下入参仅为兼容旧函数签名和旧命令行。
     (void)highPriorityReservedBandwidthKbps;
     (void)normalUdpRateScale;
     (void)normalUdpRateCapMbps;
+
+    auto computeMaxPacketsByRate = [](double startSeconds,
+                                      double stopSeconds,
+                                      double rateBps,
+                                      uint32_t packetSizeBytes) -> uint32_t {
+        if (stopSeconds <= startSeconds || rateBps <= 0.0 || packetSizeBytes == 0)
+        {
+            return 0;
+        }
+        const double durationSeconds = stopSeconds - startSeconds;
+        const double packetBits = static_cast<double>(packetSizeBytes) * 8.0;
+        const double packetCount = std::ceil(durationSeconds * rateBps / packetBits);
+        if (packetCount <= 0.0)
+        {
+            return 0;
+        }
+        return static_cast<uint32_t>(std::min<double>(
+            packetCount,
+            static_cast<double>(std::numeric_limits<uint32_t>::max())));
+    };
 
     for (const auto& businessItem : businessesExt)
     {
@@ -4638,10 +4660,13 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
             flow.startSeconds = startSeconds;
             flow.stopSeconds = stopSeconds;
             flow.packetSizeBytes = highPriorityPacketSizeBytes;
-            flow.maxPackets = g_highPriorityTaskPacketCount;
-            flow.intervalSeconds = g_highPriorityTaskDeadlineSeconds /
-                                   static_cast<double>(g_highPriorityTaskPacketCount);
-            flow.deadlineSeconds = g_highPriorityTaskDeadlineSeconds;
+            flow.intervalSeconds = static_cast<double>(flow.packetSizeBytes) * 8.0 /
+                                   std::max(1.0, static_cast<double>(flow.reservedBandwidthKbps) * 1000.0);
+            flow.maxPackets = computeMaxPacketsByRate(flow.startSeconds,
+                                                      flow.stopSeconds,
+                                                      static_cast<double>(flow.reservedBandwidthKbps) * 1000.0,
+                                                      flow.packetSizeBytes);
+            flow.deadlineSeconds = std::max(0.0, flow.stopSeconds - flow.startSeconds);
 
             if (flow.srcAddress == Ipv4Address::GetAny())
             {
@@ -4664,9 +4689,14 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
         flow.stopSeconds = stopSeconds;
         flow.configuredRateMbps = std::max(0.001, businessItem.RequiredBandwidth);
         flow.packetSizeBytes = normalPacketSizeBytes;
-        flow.maxPackets = g_normalTaskPacketCount;
-        flow.intervalSeconds = g_normalTaskPeriodSeconds / static_cast<double>(g_normalTaskPacketCount);
-        flow.deadlineSeconds = g_normalTaskPeriodSeconds;
+        const double normalRateBps = flow.configuredRateMbps * 1e6;
+        flow.intervalSeconds = static_cast<double>(flow.packetSizeBytes) * 8.0 /
+                               std::max(1.0, normalRateBps);
+        flow.maxPackets = computeMaxPacketsByRate(flow.startSeconds,
+                                                  flow.stopSeconds,
+                                                  normalRateBps,
+                                                  flow.packetSizeBytes);
+        flow.deadlineSeconds = std::max(0.0, flow.stopSeconds - flow.startSeconds);
 
         NodeContainer serverNode;
         serverNode.Add(dstNode);
@@ -5773,17 +5803,7 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         srcNode->AddApplication(flow.senderRsvp);
         const double flowControlStartSeconds = std::max(startSeconds, flow.startSeconds - 2.0);
         const double flowDataStartSeconds = flow.startSeconds;
-        const double highPriorityBaseIntervalSeconds =
-            static_cast<double>(flow.packetSizeBytes) * 8.0 /
-            std::max(1.0, static_cast<double>(flow.reservedBandwidthKbps) * 1000.0);
-        const double highPriorityWorstCaseSendSeconds =
-            flow.maxPackets <= 1
-                ? 1e-6
-                : (static_cast<double>(flow.maxPackets - 1) * highPriorityBaseIntervalSeconds *
-                       (1.0 + (enableHighPrioritySendJitter ? highPrioritySendJitterFraction : 0.0)) +
-                   1e-6);
-        const double flowDataStopSeconds =
-            std::max(flow.stopSeconds, flowDataStartSeconds + highPriorityWorstCaseSendSeconds);
+        const double flowDataStopSeconds = flow.stopSeconds;
         const double flowReceiverStopSeconds = std::max(flowDataStopSeconds, stopSeconds);
 
         flow.senderRsvp->SetStartTime(Seconds(flowControlStartSeconds));
@@ -5987,17 +6007,7 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
         dstNode->AddApplication(flow.receiver);
         const double flowControlStartSeconds = std::max(startSeconds, flow.startSeconds);
         const double flowDataStartSeconds = flow.startSeconds;
-        const double highPriorityBaseIntervalSeconds =
-            static_cast<double>(flow.packetSizeBytes) * 8.0 /
-            std::max(1.0, static_cast<double>(flow.reservedBandwidthKbps) * 1000.0);
-        const double highPriorityWorstCaseSendSeconds =
-            flow.maxPackets <= 1
-                ? 1e-6
-                : (static_cast<double>(flow.maxPackets - 1) * highPriorityBaseIntervalSeconds *
-                       (1.0 + (enableHighPrioritySendJitter ? highPrioritySendJitterFraction : 0.0)) +
-                   1e-6);
-        const double flowDataStopSeconds =
-            std::max(flow.stopSeconds, flowDataStartSeconds + highPriorityWorstCaseSendSeconds);
+        const double flowDataStopSeconds = flow.stopSeconds;
         const double flowReceiverStopSeconds = std::max(flowDataStopSeconds, stopSeconds);
 
         flow.receiver->SetStartTime(Seconds(flowControlStartSeconds));
@@ -7846,20 +7856,19 @@ WriteHighPriorityMrRsvpQosDiagnosis(const std::filesystem::path& outputPath,
             out << "原始发送包数量 originalTxPackets=" << flow.client->GetOriginalTxPackets() << "\n";
             out << "副本发送包数量 replicaTxPackets=" << flow.client->GetReplicaTxPackets() << "\n";
         }
-        out << "任务期限s deadlineSeconds=" << flow.deadlineSeconds << "\n";
+        out << "发送窗口s trafficWindowSeconds=" << flow.deadlineSeconds << "\n";
         out << "期望去重接收包 expectedPackets=" << flow.maxPackets << "\n";
         if (flow.receiver)
         {
             out << "MR接收器总接收包数量 receiverTotalRx=" << flow.receiver->GetTotalRx() << "\n";
             out << "MR接收器去重接收包数量 receiverUniqueRx=" << flow.receiver->GetUniqueRx() << "\n";
             out << "MR接收器重复接收包数量 receiverDuplicateRx=" << flow.receiver->GetDuplicateRx() << "\n";
-            const bool deadlineQualified = flow.receiver->GetUniqueRx() >= flow.maxPackets &&
-                                           flow.receiver->GetMaxDelayMs() <= flow.deadlineSeconds * 1000.0;
-            out << "10秒期限是否合格 deadlineQualified=" << (deadlineQualified ? "true" : "false") << "\n";
+            const bool windowQualified = flow.receiver->GetUniqueRx() >= flow.maxPackets;
+            out << "固定速率发送窗口内期望包是否收齐 windowQualified=" << (windowQualified ? "true" : "false") << "\n";
         }
         else
         {
-            out << "10秒期限是否合格 deadlineQualified=false\n";
+            out << "固定速率发送窗口内期望包是否收齐 windowQualified=false\n";
         }
 
         for (const auto& [pathId, nodes] : flow.pathNodesById)
@@ -7935,8 +7944,8 @@ WriteTwoClassTrafficStats(const std::filesystem::path& outputPath, const TwoClas
     };
 
     out << "说明：端到端时延统计口径为应用发包时间戳到接收应用收包时刻。\n";
-    out << "说明：常态化任务来自MyUdpClient/MyUdpServer；高优先级任务来自RsvpTaggedUdpClient/RsvpMrUdpReceiver。\n";
-    out << "说明：高优先级任务开启MR-RSVP时按去重后的首个到达副本计算接收包、时延和吞吐量；10秒期限合格口径见 high_priority_mr_rsvp_qos_diagnosis.txt。\n";
+    out << "说明：普通固定速率业务来自MyUdpClient/MyUdpServer；高优先级固定速率业务来自RsvpTaggedUdpClient/RsvpMrUdpReceiver。\n";
+    out << "说明：高优先级业务开启MR-RSVP时按去重后的首个到达副本计算接收包、时延和吞吐量；发送窗口收齐口径见 high_priority_mr_rsvp_qos_diagnosis.txt。\n";
     out << "----\n";
     writeClass(stats.highPriorityRsvp);
     writeClass(stats.normalUdp);
@@ -8942,16 +8951,22 @@ main(int argc, char* argv[])
     bool allowTopologyFallbackMrPaths = false;         // 是否允许provider/本地拓扑fallback路径进入真实MR-RSVP数据面；默认false表示仅作为诊断候选路径输出
     double mrRsvpStartTime = 31.0;                  // MR-RSVP安装/启动时间，默认在OSPF预热结束点启动，使RSVP先于业务发包建立控制面
     double mrRsvpStopTime = -1.0;                   // MR-RSVP停止时间，负值表示业务结束时停止；如果需要在业务阶段内测试MR-RSVP的停止行为，可以设置为一个具体的时间点，例如90.0秒
-    uint32_t mrRsvpPathCount = 3;                   // 请求的MR-RSVP路径数量；新业务模型下高优先级任务默认使用3条MR-RSVP路径，既满足突发带宽需求又提供基本的冗余保障
-    double highPriorityRsvpBandwidthKbps = 20000.0;     // 高优先级MR-RSVP预留/发送带宽，单位Kbps；默认20Mbps
+    uint32_t mrRsvpPathCount = 3;                   // 请求的MR-RSVP路径数量；固定速率模型下高优先级业务默认使用3条MR-RSVP路径
+    double highPriorityRsvpBandwidthKbps = g_highPriorityTrafficRateKbps;     // 高优先级MR-RSVP预留/发送带宽，单位Kbps；默认20Mbps
     double highPriorityRsvpReceiverDrainSeconds = 5.0; // 高优先级MR-RSVP接收端额外保留时间，用于排空在途副本和设备层队列
-    uint32_t highPriorityRsvpSessionBase = 100000;      // 高优先级MR-RSVP会话ID基数，实际会话ID为 base + flowId；新业务模型下高优先级任务的flowId从1开始递增
-    uint16_t highPriorityRsvpControlPortBase = 10000;    // 高优先级MR-RSVP控制UDP端口基数，实际控制端口为 base + flowId；新业务模型下高优先级任务的flowId从1开始递增
-    uint16_t highPriorityRsvpDataPortBase = 11000;       // 高优先级MR-RSVP数据接收UDP端口基数，实际数据端口为 base + flowId；新业务模型下高优先级任务的flowId从1开始递增
-    uint32_t highPriorityRsvpGroupBase = 1;         // 高优先级MR-RSVP组播组ID基数，实际组ID为 base + flowId；新业务模型下高优先级任务的flowId从1开始递增
-    // 常态化任务和高优先级任务的切片大小由命令行参数直接写入全局业务模型变量。
-    double normalUdpRateScale = 1.0; // 兼容旧命令行参数；新业务模型下常态化任务速率由 normalTask* 参数决定
-    double normalUdpRateCapMbps = 0.0; // 新业务模型下保留命令行兼容，固定任务模型不再使用该上限
+    uint32_t highPriorityRsvpSessionBase = 100000;      // 高优先级MR-RSVP会话ID基数，实际会话ID为 base + flowId
+    uint16_t highPriorityRsvpControlPortBase = 10000;    // 高优先级MR-RSVP控制UDP端口基数，实际控制端口按高优先级流序号递增
+    uint16_t highPriorityRsvpDataPortBase = 11000;       // 高优先级MR-RSVP数据接收UDP端口基数，实际数据端口按高优先级流序号递增
+    uint32_t highPriorityRsvpGroupBase = 1;         // 高优先级MR-RSVP组播组ID基数，实际组ID按高优先级流序号递增
+    // 固定速率业务模型参数由命令行直接写入全局业务模型变量。
+    double normalUdpRateMbps = -1.0; // 可选别名；>0 时覆盖 normalUdpRateKbps
+    double normalUdpRateScale = 1.0; // 兼容旧命令行参数；固定速率模型不再使用该缩放系数
+    double normalUdpRateCapMbps = 0.0; // 兼容旧命令行参数；固定速率模型不再使用该上限
+    uint32_t deprecatedNormalTaskPacketCount = 0;
+    double deprecatedNormalTaskPeriodSeconds = 0.0;
+    uint32_t deprecatedHighPriorityTaskPacketCount = 0;
+    double deprecatedHighPriorityTaskPeriodSeconds = 0.0;
+    double deprecatedHighPriorityTaskDeadlineSeconds = 0.0;
     double normalUdpReceiverDrainSeconds = 5.0; // 普通UDP接收端额外保留时间，避免业务停止边界在途包被误判为丢包
     double simulateEndOverrideSeconds = -1.0; // 命令行覆盖业务阶段持续时间，小于0表示使用配置文件中的simulate_end
     uint32_t totalBusinessCountOverride = 0; // 0表示使用配置文件中的numBusinesses
@@ -9009,38 +9024,68 @@ main(int argc, char* argv[])
                  "MR-RSVP stop time; negative means business end",
                  mrRsvpStopTime);
     cmd.AddValue("mrRsvpPathCount", "Requested MR-RSVP path count", mrRsvpPathCount);
+    cmd.AddValue("normalUdpRateKbps",
+                 "普通UDP业务固定发送速率 normalUdpRateKbps，单位Kbps；默认10Kbps/流",
+                 g_normalUdpRateKbps);
+    cmd.AddValue("normalUdpRateMbps",
+                 "普通UDP业务固定发送速率别名 normalUdpRateMbps，单位Mbps；>0 时覆盖 normalUdpRateKbps",
+                 normalUdpRateMbps);
+    cmd.AddValue("normalPacketSizeBytes",
+                 "普通UDP业务包长 normalPacketSizeBytes，单位Byte；默认1000Byte",
+                 g_normalPacketSizeBytes);
     cmd.AddValue("normalTaskSliceSizeBytes",
-                 "常态化任务切片大小 normalTaskSliceSizeBytes，单位Byte；默认6250Byte，配合20包/100s得到10kbps",
-                 g_normalTaskSliceSizeBytes);
+                 "DEPRECATED alias: 等同于 normalPacketSizeBytes；固定速率模型不再使用任务切片概念",
+                 g_normalPacketSizeBytes);
     cmd.AddValue("normalTaskPacketCount",
-                 "常态化任务每条业务流发送的切片/数据包数量；默认20包，对应6250Byte*20=1Mbit",
-                 g_normalTaskPacketCount);
+                 "DEPRECATED/not used: 固定速率模型按速率和持续时间自动计算MaxPackets",
+                 deprecatedNormalTaskPacketCount);
     cmd.AddValue("normalTaskPeriodSeconds",
-                 "常态化任务周期/发送窗口 normalTaskPeriodSeconds，单位秒；默认100s，每颗卫星每周期产生1条业务流",
-                 g_normalTaskPeriodSeconds);
+                 "DEPRECATED/not used: 固定速率模型普通业务持续到统一businessTrafficStopSeconds",
+                 deprecatedNormalTaskPeriodSeconds);
+    cmd.AddValue("businessTrafficStartSeconds",
+                 "普通业务和高优先级业务统一发包开始时间；<0 表示 businessStartOffsetSeconds",
+                 g_businessTrafficStartSeconds);
+    cmd.AddValue("businessTrafficStopSeconds",
+                 "普通业务和高优先级业务统一发包结束时间；<0 表示 businessStartOffsetSeconds + simulateEndSeconds",
+                 g_businessTrafficStopSeconds);
     cmd.AddValue("enableNormalSendJitter",
                  "Enable per-packet proportional send jitter for normal MyUdpClient traffic",
                  enableNormalSendJitter);
     cmd.AddValue("normalSendJitterFraction",
                  "Normal traffic send jitter fraction; 0.05 means +/-5%",
                  normalSendJitterFraction);
+    cmd.AddValue("highPriorityTrafficRateKbps",
+                 "高优先级业务固定发送/预留速率 highPriorityTrafficRateKbps，单位Kbps；默认20000Kbps=20Mbps",
+                 highPriorityRsvpBandwidthKbps);
+    cmd.AddValue("highPriorityPacketSizeBytes",
+                 "高优先级业务包长 highPriorityPacketSizeBytes，单位Byte；默认1000Byte",
+                 g_highPriorityPacketSizeBytes);
+    cmd.AddValue("highPriorityTrafficStartSeconds",
+                 "DEPRECATED alias: 未设置 businessTrafficStartSeconds 时，作为两类业务统一发包开始时间",
+                 g_highPriorityTrafficStartSeconds);
+    cmd.AddValue("highPriorityTrafficDurationSeconds",
+                 "DEPRECATED alias: 未设置 businessTrafficStopSeconds 且该值>0时，作为两类业务统一持续时间",
+                 g_highPriorityTrafficDurationSeconds);
+    cmd.AddValue("highPriorityFlowCount",
+                 "DEPRECATED/not used: 新模型下每颗DGM卫星固定产生1条高优先级业务",
+                 g_highPriorityFlowCount);
     cmd.AddValue("highPriorityTaskSliceSizeBytes",
-                 "高优先级任务切片大小 highPriorityTaskSliceSizeBytes，单位Byte；默认64000Byte",
-                 g_highPriorityTaskSliceSizeBytes);
+                 "DEPRECATED alias: 等同于 highPriorityPacketSizeBytes；固定速率模型不再使用任务切片概念",
+                 g_highPriorityPacketSizeBytes);
     cmd.AddValue("highPriorityTaskPacketCount",
-                 "高优先级任务每条业务流发送的切片/数据包数量；默认20包，对应64000Byte*20≈10.24Mbit",
-                 g_highPriorityTaskPacketCount);
+                 "DEPRECATED/not used: 固定速率模型按速率和持续时间自动计算MaxPackets",
+                 deprecatedHighPriorityTaskPacketCount);
     cmd.AddValue("highPriorityTaskPeriodSeconds",
-                 "高优先级任务产生周期 highPriorityTaskPeriodSeconds，单位秒；默认3600s，每周期仅1颗卫星产生1条业务流",
-                 g_highPriorityTaskPeriodSeconds);
+                 "DEPRECATED/not used: 固定速率模型不再按周期产生高优先级任务",
+                 deprecatedHighPriorityTaskPeriodSeconds);
     cmd.AddValue("highPriorityTaskDeadlineSeconds",
-                 "高优先级任务合格期限 highPriorityTaskDeadlineSeconds，单位秒；默认10s",
-                 g_highPriorityTaskDeadlineSeconds);
+                 "DEPRECATED/not used: 固定速率模型使用统一 businessTrafficStartSeconds/businessTrafficStopSeconds 作为发送窗口",
+                 deprecatedHighPriorityTaskDeadlineSeconds);
     cmd.AddValue("highPriorityRsvpBandwidthKbps",
-                 "高优先级任务发送/预留带宽 highPriorityRsvpBandwidthKbps，单位Kbps；默认20000Kbps=20Mbps",
+                 "高优先级业务发送/预留速率别名，等同于 highPriorityTrafficRateKbps，单位Kbps",
                  highPriorityRsvpBandwidthKbps);
     cmd.AddValue("highPriorityTaskBandwidthKbps",
-                 "高优先级任务发送/预留带宽别名，等同于 highPriorityRsvpBandwidthKbps，单位Kbps",
+                 "高优先级业务发送/预留速率别名，等同于 highPriorityTrafficRateKbps，单位Kbps",
                  highPriorityRsvpBandwidthKbps);
     cmd.AddValue("enableHighPrioritySendJitter",
                  "Enable per-packet proportional send jitter for high priority RsvpTaggedUdpClient traffic",
@@ -9064,22 +9109,22 @@ main(int argc, char* argv[])
                  "Base MR-RSVP group id for high priority flows",
                  highPriorityRsvpGroupBase);
     cmd.AddValue("normalUdpPacketSizeBytes",
-                 "兼容旧参数名：等同于 normalTaskSliceSizeBytes，单位Byte",
-                 g_normalTaskSliceSizeBytes);
+                 "兼容旧参数名：等同于 normalPacketSizeBytes，单位Byte",
+                 g_normalPacketSizeBytes);
     cmd.AddValue("normalUdpRateScale",
-                 "DEPRECATED/not used: 兼容旧命令行参数；新周期任务模型下常态化任务速率由 normalTaskSliceSizeBytes、normalTaskPacketCount、normalTaskPeriodSeconds 决定，不再使用该缩放系数",
+                 "DEPRECATED/not used: 固定速率模型下普通业务速率由 normalUdpRateKbps 指定，不再使用该缩放系数",
                  normalUdpRateScale);
     cmd.AddValue("normalUdpRateCapMbps",
-                 "DEPRECATED/not used: 兼容旧命令行参数；新周期任务模型下常态化任务速率固定，不再使用该上限",
+                 "DEPRECATED/not used: 固定速率模型下普通业务速率固定，不再使用该上限",
                  normalUdpRateCapMbps);
     cmd.AddValue("normalUdpReceiverDrainSeconds",
                  "普通UDP接收端额外保留时间 normalUdpReceiverDrainSeconds，单位秒，用于接收业务停止边界附近的在途包",
                  normalUdpReceiverDrainSeconds);
     cmd.AddValue("highPriorityRsvpPacketSizeBytes",
-                 "兼容旧参数名：等同于 highPriorityTaskSliceSizeBytes，单位Byte",
-                 g_highPriorityTaskSliceSizeBytes);
+                 "兼容旧参数名：等同于 highPriorityPacketSizeBytes，单位Byte",
+                 g_highPriorityPacketSizeBytes);
     cmd.AddValue("totalBusinessCount",
-                 "兼容旧命令行参数；新周期任务模型按卫星数量和周期自动生成业务，非0时仅打印忽略提示",
+                 "兼容旧命令行参数；固定速率模型按DGM卫星数量自动生成普通业务，非0时仅打印忽略提示",
                  totalBusinessCountOverride);
     cmd.AddValue("simulateEndSeconds",
                  "业务阶段持续时间 simulate_end，单位秒；小于0表示使用配置文件中的simulate_end",
@@ -9155,15 +9200,19 @@ main(int argc, char* argv[])
                  liveOspfMetricProbeWindowSeconds);
     cmd.Parse(argc, argv);
 
-    if (g_normalTaskSliceSizeBytes == 0 || g_normalTaskPacketCount == 0 || g_normalTaskPeriodSeconds <= 0.0)
+    if (normalUdpRateMbps > 0.0)
     {
-        NS_FATAL_ERROR("常态化任务参数非法：normalTaskSliceSizeBytes、normalTaskPacketCount 必须大于0，normalTaskPeriodSeconds 必须大于0");
+        g_normalUdpRateKbps = normalUdpRateMbps * 1000.0;
     }
-    if (g_highPriorityTaskSliceSizeBytes == 0 || g_highPriorityTaskPacketCount == 0 ||
-        g_highPriorityTaskPeriodSeconds <= 0.0 || g_highPriorityTaskDeadlineSeconds <= 0.0 ||
-        highPriorityRsvpBandwidthKbps <= 0.0)
+    g_highPriorityTrafficRateKbps = highPriorityRsvpBandwidthKbps;
+
+    if (g_normalPacketSizeBytes == 0 || g_normalUdpRateKbps <= 0.0)
     {
-        NS_FATAL_ERROR("高优先级任务参数非法：切片大小、包数、周期、期限和带宽都必须大于0");
+        NS_FATAL_ERROR("普通固定速率业务参数非法：normalPacketSizeBytes 和 normalUdpRateKbps 必须大于0");
+    }
+    if (g_highPriorityPacketSizeBytes == 0 || highPriorityRsvpBandwidthKbps <= 0.0)
+    {
+        NS_FATAL_ERROR("高优先级固定速率业务参数非法：highPriorityPacketSizeBytes 和 highPriorityTrafficRateKbps 必须大于0");
     }
     if (ospfConvergenceProbeIntervalSeconds <= 0.0 ||
         ospfConvergenceTimeoutSeconds <= 0.0 ||
@@ -9231,9 +9280,8 @@ main(int argc, char* argv[])
     CleanupStaleMrRsvpOutputFiles(dirName);
     std::cout << "[普通业务兼容参数] normalUdpRateScale=" << normalUdpRateScale
               << " normalUdpRateCapMbps=" << normalUdpRateCapMbps
-              << " status=DEPRECATED_NOT_USED; effective normal traffic rate is derived from"
-              << " normalTaskSliceSizeBytes/normalTaskPacketCount/normalTaskPeriodSeconds"
-              << std::endl;
+              << " status=DEPRECATED_NOT_USED; effective normal traffic rate is fixed by normalUdpRateKbps="
+              << g_normalUdpRateKbps << std::endl;
     std::cout << "[链路故障作用范围] failureProbability applies to ISL links only;"
               << " GSL visibility uses a separate scheduled visibility mechanism;"
               << " GNLink is not affected by failureProbability" << std::endl;
@@ -9657,7 +9705,7 @@ main(int argc, char* argv[])
 
     if (totalBusinessCountOverride != 0)
     {
-        std::cout << "新业务模型按卫星数量和任务周期自动生成业务，忽略旧参数 totalBusinessCountOverride="
+        std::cout << "固定速率业务模型按DGM卫星数量自动生成普通业务，忽略旧参数 totalBusinessCountOverride="
                   << totalBusinessCountOverride << std::endl;
     }
 
@@ -9678,36 +9726,42 @@ main(int argc, char* argv[])
     std::vector<std::pair<double, double>> businessWindows;
 
     const uint32_t gatewayStartIndex = satelliteCount + userCount;
-    const double requestedBusinessDurationSeconds = std::max(1.0, simulate_end);
-    const uint32_t normalCycleCount = std::max<uint32_t>(
-        1u,
-        static_cast<uint32_t>(std::ceil(requestedBusinessDurationSeconds /
-                                        g_normalTaskPeriodSeconds)));
-    const double effectiveBusinessDurationSeconds =
-        static_cast<double>(normalCycleCount) * g_normalTaskPeriodSeconds;
-    if (std::abs(effectiveBusinessDurationSeconds - simulate_end) > 1e-9)
-    {
-        std::cout << "新业务模型需要完整常态化任务周期：配置业务阶段时长 simulate_end="
-                  << simulate_end << "s，调整为 effectiveBusinessDurationSeconds="
-                  << effectiveBusinessDurationSeconds << "s" << std::endl;
-        simulate_end = effectiveBusinessDurationSeconds;
-    }
+    simulate_end = std::max(1.0, simulate_end);
     const double businessStopTime = businessStartOffsetSeconds + simulate_end;
-    const uint32_t highPriorityCycleCount = std::max<uint32_t>(
-        1u,
-        static_cast<uint32_t>(std::ceil(simulate_end / g_highPriorityTaskPeriodSeconds)));
-    const double normalRequiredBandwidthMbps =
-        static_cast<double>(g_normalTaskSliceSizeBytes) * 8.0 *
-        static_cast<double>(g_normalTaskPacketCount) / g_normalTaskPeriodSeconds / 1e6;
+    const double normalRequiredBandwidthMbps = g_normalUdpRateKbps / 1000.0;
     const double highPriorityRequiredBandwidthMbps = highPriorityRsvpBandwidthKbps / 1000.0;
-    const double highPriorityTaskDataBits =
-        static_cast<double>(g_highPriorityTaskSliceSizeBytes) * 8.0 *
-        static_cast<double>(g_highPriorityTaskPacketCount);
-    const double highPrioritySendDurationSeconds =
-        std::max(1e-9, highPriorityTaskDataBits / (highPriorityRsvpBandwidthKbps * 1000.0));
 
-    const uint32_t estimatedNormalBusinessCount = dgmSourceSatelliteCount * normalCycleCount;
-    const uint32_t estimatedHighPriorityBusinessCount = highPriorityCycleCount;
+    const double businessTrafficStartSeconds =
+        g_businessTrafficStartSeconds >= 0.0
+            ? g_businessTrafficStartSeconds
+            : (g_highPriorityTrafficStartSeconds >= 0.0
+                   ? g_highPriorityTrafficStartSeconds
+                   : businessStartOffsetSeconds);
+    double businessTrafficStopSeconds =
+        g_businessTrafficStopSeconds >= 0.0 ? g_businessTrafficStopSeconds : businessStopTime;
+    if (g_businessTrafficStopSeconds < 0.0 && g_highPriorityTrafficDurationSeconds > 0.0)
+    {
+        businessTrafficStopSeconds = businessTrafficStartSeconds + g_highPriorityTrafficDurationSeconds;
+    }
+    if (businessTrafficStopSeconds > businessStopTime)
+    {
+        std::cerr << "[业务模型] warning: businessTrafficStopSeconds="
+                  << businessTrafficStopSeconds
+                  << " 超过业务阶段结束 businessStopTime=" << businessStopTime
+                  << "，将截断到 businessStopTime。" << std::endl;
+        businessTrafficStopSeconds = businessStopTime;
+    }
+    if (businessTrafficStartSeconds >= businessStopTime ||
+        businessTrafficStopSeconds <= businessTrafficStartSeconds)
+    {
+        NS_FATAL_ERROR("统一固定速率业务时间窗非法：start="
+                       << businessTrafficStartSeconds
+                       << " stop=" << businessTrafficStopSeconds
+                       << " businessStopTime=" << businessStopTime);
+    }
+
+    const uint32_t estimatedNormalBusinessCount = dgmSourceSatelliteCount;
+    const uint32_t estimatedHighPriorityBusinessCount = dgmSourceSatelliteCount;
     businessesExt.reserve(estimatedNormalBusinessCount + estimatedHighPriorityBusinessCount);
     businessWindows.reserve(estimatedNormalBusinessCount + estimatedHighPriorityBusinessCount);
 
@@ -9715,128 +9769,101 @@ main(int argc, char* argv[])
     uint32_t highCreated = 0;
     uint32_t nextBusinessId = 0;
 
-    // 新业务模型：
-    // 1) 常态化任务：默认每颗 DGM 卫星每100秒产生1个任务。每个任务为一个业务流，
-    //    默认总数据量为 g_normalTaskSliceSizeBytes * g_normalTaskPacketCount，
-    //    当前默认 6250Byte * 20 = 125000Byte = 1Mbit，100秒内发完，平均/实际发包节奏为10kbps；
-    //    相关参数均可由命令行覆盖。
-    // 2) 高优先级任务：默认每3600秒只从 DGM 卫星中选择1颗产生1个任务。每个任务为一个业务流，
-    //    默认总数据量为 g_highPriorityTaskSliceSizeBytes * g_highPriorityTaskPacketCount，
-    //    当前默认 64000Byte * 20 = 1280000Byte，约10.24Mbit，按 highPriorityRsvpBandwidthKbps 发送，
-    //    highPriorityRsvpBandwidthKbps 同时作为 RSVP 预留带宽和 RsvpTaggedUdpClient 应用发送速率，
-    //    10秒内到达地面站视为合格；相关参数均可由命令行覆盖。
-    for (uint32_t cycle = 0; cycle < normalCycleCount; ++cycle)
+    // 固定速率发包业务模型：每颗 DGM 卫星同时创建1条普通UDP业务和1条高优先级业务。
+    // 两类业务共用同一个发包时间窗 [businessTrafficStartSeconds, businessTrafficStopSeconds)。
+    for (uint32_t dgmLocalIndex = 0; dgmLocalIndex < dgmSourceSatelliteCount; ++dgmLocalIndex)
     {
-        const double taskStartSeconds = businessStartOffsetSeconds +
-                                        static_cast<double>(cycle) * g_normalTaskPeriodSeconds;
-        const double taskStopSeconds = taskStartSeconds + g_normalTaskPeriodSeconds;
-
-        for (uint32_t dgmLocalIndex = 0; dgmLocalIndex < dgmSourceSatelliteCount; ++dgmLocalIndex)
-        {
-            const int sourceSatelliteIndex =
-                static_cast<int>(satellites_DGM.Get(dgmLocalIndex)->GetId());
-            const int destinationGatewayIndex =
-                static_cast<int>(gatewayStartIndex + (dgmLocalIndex % gatewayCount));
-            const uint32_t businessId = nextBusinessId++;
-
-            BusinessExt businessItem = {
-                static_cast<int>(businessId),      // FlowID
-                static_cast<int>(businessId),      // BusinessID
-                sourceSatelliteIndex,              // 源节点：DGM 卫星
-                destinationGatewayIndex,           // 目的节点：信关站
-                normalRequiredBandwidthMbps,       // RequiredBandwidth Mbps = normalTaskSliceSizeBytes * normalTaskPacketCount * 8 / normalTaskPeriodSeconds
-                1.0,                               // Weight
-                0.0,                               // UplinkRatio
-                0.0,                               // DownlinkRatio
-                UserToGateway,                     // Type
-                BestEffort,                        // MajorType：非HighPriority均安装为常态化UDP业务
-                0,                                 // QoSLevel
-                Command,                           // Subtype
-                -1                                 // PairID
-            };
-
-            businessesExt.push_back(businessItem);
-            businessWindows.emplace_back(taskStartSeconds, taskStopSeconds);
-            ++normalCreated;
-        }
-    }
-
-    for (uint32_t cycle = 0; cycle < highPriorityCycleCount; ++cycle)
-    {
-        const uint32_t dgmLocalIndex = (cycle + 150) % dgmSourceSatelliteCount;
-        const double taskStartSeconds = businessStartOffsetSeconds +
-                                        static_cast<double>(cycle) * g_highPriorityTaskPeriodSeconds +
-                                        30.0;
-        const double taskStopSeconds = taskStartSeconds + highPrioritySendDurationSeconds;
         const int sourceSatelliteIndex =
             static_cast<int>(satellites_DGM.Get(dgmLocalIndex)->GetId());
         const int destinationGatewayIndex =
             static_cast<int>(gatewayStartIndex + (dgmLocalIndex % gatewayCount));
-        const uint32_t businessId = nextBusinessId++;
 
-        BusinessExt businessItem = {
-            static_cast<int>(businessId),          // FlowID
-            static_cast<int>(businessId),          // BusinessID
-            sourceSatelliteIndex,                  // 源节点：每3600秒从 DGM 卫星中轮换一颗
-            destinationGatewayIndex,               // 目的节点：信关站
-            highPriorityRequiredBandwidthMbps,     // RequiredBandwidth Mbps = highPriorityRsvpBandwidthKbps / 1000
-            20.0,                                  // Weight
-            0.0,                                   // UplinkRatio
-            0.0,                                   // DownlinkRatio
-            UserToGateway,                         // Type
-            HighPriority,                          // MajorType
-            0,                                     // QoSLevel
-            Command,                               // Subtype
-            -1                                     // PairID
+        const uint32_t normalBusinessId = nextBusinessId++;
+        BusinessExt normalBusinessItem = {
+            static_cast<int>(normalBusinessId), // FlowID
+            static_cast<int>(normalBusinessId), // BusinessID
+            sourceSatelliteIndex,               // 源节点：DGM 卫星
+            destinationGatewayIndex,            // 目的节点：信关站
+            normalRequiredBandwidthMbps,        // RequiredBandwidth Mbps = normalUdpRateKbps / 1000
+            1.0,                                // Weight
+            0.0,                                // UplinkRatio
+            0.0,                                // DownlinkRatio
+            UserToGateway,                      // Type
+            BestEffort,                         // MajorType：非HighPriority均安装为普通UDP业务
+            0,                                  // QoSLevel
+            Command,                            // Subtype
+            -1                                  // PairID
         };
+        businessesExt.push_back(normalBusinessItem);
+        businessWindows.emplace_back(businessTrafficStartSeconds, businessTrafficStopSeconds);
+        ++normalCreated;
 
-        businessesExt.push_back(businessItem);
-        businessWindows.emplace_back(taskStartSeconds, taskStopSeconds);
+        const uint32_t highBusinessId = nextBusinessId++;
+        BusinessExt highBusinessItem = {
+            static_cast<int>(highBusinessId),       // FlowID
+            static_cast<int>(highBusinessId),       // BusinessID
+            sourceSatelliteIndex,                   // 源节点：同一颗DGM卫星
+            destinationGatewayIndex,                // 目的节点：同一映射信关站
+            highPriorityRequiredBandwidthMbps,      // RequiredBandwidth Mbps = highPriorityTrafficRateKbps / 1000
+            20.0,                                   // Weight
+            0.0,                                    // UplinkRatio
+            0.0,                                    // DownlinkRatio
+            UserToGateway,                          // Type
+            HighPriority,                           // MajorType
+            0,                                      // QoSLevel
+            Command,                                // Subtype
+            -1                                      // PairID
+        };
+        businessesExt.push_back(highBusinessItem);
+        businessWindows.emplace_back(businessTrafficStartSeconds, businessTrafficStopSeconds);
         ++highCreated;
     }
 
-    std::ofstream taskModelOut(dirName / "multi_periodic_task_business_model.txt",
+    std::ofstream taskModelOut(dirName / "multi_fixed_rate_business_model.txt",
                                std::ios::out | std::ios::trunc);
     if (taskModelOut.is_open())
     {
-        taskModelOut << "[新周期任务业务模型]\n";
-        taskModelOut << "normalSliceSizeBytes=" << g_normalTaskSliceSizeBytes << "\n";
-        taskModelOut << "highPrioritySliceSizeBytes=" << g_highPriorityTaskSliceSizeBytes << "\n";
-        taskModelOut << "normalPeriodSeconds=" << g_normalTaskPeriodSeconds << "\n";
-        taskModelOut << "normalPacketsPerTask=" << g_normalTaskPacketCount << "\n";
-        taskModelOut << "normalTaskDataBits="
-                     << static_cast<uint64_t>(g_normalTaskSliceSizeBytes) * 8ull * g_normalTaskPacketCount
-                     << "\n";
+        taskModelOut << "[固定速率发包业务模型]\n";
+        taskModelOut << "trafficModel=fixed-rate packet traffic\n";
+        taskModelOut << "sourceSatelliteScope=DGM_ONLY\n";
+        taskModelOut << "totalSatelliteCount=" << satelliteCount << "\n";
+        taskModelOut << "dgmSourceSatelliteCount=" << dgmSourceSatelliteCount << "\n";
+        taskModelOut << "normalFlowCount=" << normalCreated << "\n";
+        taskModelOut << "normalUdpRateKbps=" << g_normalUdpRateKbps << "\n";
         taskModelOut << "normalRequiredBandwidthMbps=" << normalRequiredBandwidthMbps << "\n";
-        taskModelOut << "normalRequiredBandwidthKbps=" << normalRequiredBandwidthMbps * 1000.0 << "\n";
+        taskModelOut << "normalPacketSizeBytes=" << g_normalPacketSizeBytes << "\n";
+        taskModelOut << "normalMaxPacketsPerFlowApprox="
+                     << static_cast<uint64_t>(std::ceil(
+                            (businessTrafficStopSeconds - businessTrafficStartSeconds) *
+                            g_normalUdpRateKbps * 1000.0 /
+                            (static_cast<double>(g_normalPacketSizeBytes) * 8.0))) << "\n";
+        taskModelOut << "enableNormalSendJitter=" << (enableNormalSendJitter ? "true" : "false") << "\n";
+        taskModelOut << "normalSendJitterFraction=" << normalSendJitterFraction << "\n";
+        taskModelOut << "highPriorityFlowCount=" << highCreated << "\n";
+        taskModelOut << "highPriorityTrafficRateKbps=" << highPriorityRsvpBandwidthKbps << "\n";
+        taskModelOut << "highPriorityApplicationDataRateMbps=" << highPriorityRequiredBandwidthMbps << "\n";
+        taskModelOut << "highPriorityPacketSizeBytes=" << g_highPriorityPacketSizeBytes << "\n";
+        taskModelOut << "businessTrafficStartSeconds=" << businessTrafficStartSeconds << "\n";
+        taskModelOut << "businessTrafficStopSeconds=" << businessTrafficStopSeconds << "\n";
+        taskModelOut << "businessTrafficDurationSeconds="
+                     << (businessTrafficStopSeconds - businessTrafficStartSeconds) << "\n";
+        taskModelOut << "highPriorityMaxPacketsPerFlowApprox="
+                     << static_cast<uint64_t>(std::ceil(
+                            (businessTrafficStopSeconds - businessTrafficStartSeconds) *
+                            highPriorityRsvpBandwidthKbps * 1000.0 /
+                            (static_cast<double>(g_highPriorityPacketSizeBytes) * 8.0))) << "\n";
+        taskModelOut << "enableHighPrioritySendJitter="
+                     << (enableHighPrioritySendJitter ? "true" : "false") << "\n";
+        taskModelOut << "highPrioritySendJitterFraction=" << highPrioritySendJitterFraction << "\n";
         taskModelOut << "normalUdpRateScaleDeprecatedNotUsed=true\n";
         taskModelOut << "normalUdpRateScaleValue=" << normalUdpRateScale << "\n";
         taskModelOut << "normalUdpRateCapMbpsDeprecatedNotUsed=true\n";
         taskModelOut << "normalUdpRateCapMbpsValue=" << normalUdpRateCapMbps << "\n";
-        taskModelOut << "sourceSatelliteScope=DGM_ONLY\n";
-        taskModelOut << "totalSatelliteCount=" << satelliteCount << "\n";
-        taskModelOut << "dgmSourceSatelliteCount=" << dgmSourceSatelliteCount << "\n";
-        taskModelOut << "normalCycleCount=" << normalCycleCount << "\n";
-        taskModelOut << "normalFlowCount=" << normalCreated << "\n";
-        taskModelOut << "enableNormalSendJitter=" << (enableNormalSendJitter ? "true" : "false") << "\n";
-        taskModelOut << "normalSendJitterFraction=" << normalSendJitterFraction << "\n";
-        taskModelOut << "highPriorityPeriodSeconds=" << g_highPriorityTaskPeriodSeconds << "\n";
-        taskModelOut << "highPriorityDeadlineSeconds=" << g_highPriorityTaskDeadlineSeconds << "\n";
-        taskModelOut << "highPriorityPacketsPerTask=" << g_highPriorityTaskPacketCount << "\n";
-        taskModelOut << "highPriorityTaskDataBits="
-                     << static_cast<uint64_t>(g_highPriorityTaskSliceSizeBytes) * 8ull * g_highPriorityTaskPacketCount
-                     << "\n";
-        taskModelOut << "highPriorityRsvpBandwidthKbps=" << highPriorityRsvpBandwidthKbps << "\n";
-        taskModelOut << "highPriorityApplicationDataRateMbps=" << highPriorityRequiredBandwidthMbps << "\n";
-        taskModelOut << "highPrioritySendDurationSeconds=" << highPrioritySendDurationSeconds << "\n";
-        taskModelOut << "enableHighPrioritySendJitter="
-                     << (enableHighPrioritySendJitter ? "true" : "false") << "\n";
-        taskModelOut << "highPrioritySendJitterFraction=" << highPrioritySendJitterFraction << "\n";
-        taskModelOut << "highPriorityMaxPacketsStrict=true\n";
-        taskModelOut << "highPriorityCycleCount=" << highPriorityCycleCount << "\n";
-        taskModelOut << "highPriorityFlowCount=" << highCreated << "\n";
-        taskModelOut << "businessStartSeconds=" << businessStartOffsetSeconds << "\n";
-        taskModelOut << "businessStopSeconds=" << businessStopTime << "\n";
+        taskModelOut << "businessStageStartSeconds=" << businessStartOffsetSeconds << "\n";
+        taskModelOut << "businessStageStopSeconds=" << businessStopTime << "\n";
+        taskModelOut << "deprecatedHighPriorityFlowCountValue=" << g_highPriorityFlowCount << "\n";
+        taskModelOut << "deprecatedHighPriorityTrafficStartSecondsValue=" << g_highPriorityTrafficStartSeconds << "\n";
+        taskModelOut << "deprecatedHighPriorityTrafficDurationSecondsValue=" << g_highPriorityTrafficDurationSeconds << "\n";
         taskModelOut << "effectiveBusinessDurationSeconds=" << simulate_end << "\n";
     }
 
@@ -9844,22 +9871,22 @@ main(int argc, char* argv[])
     bm.PrintBusinessStatistics(businessesExt);
 
     std::cout << "MR-RSVP开关 enableMrRsvp=" << (enableMrRsvp ? "true" : "false") << std::endl;
-    std::cout << "新业务模型参数：常态化切片大小Bytes=" << g_normalTaskSliceSizeBytes
-              << "，高优先级切片大小Bytes=" << g_highPriorityTaskSliceSizeBytes
-              << "，常态化任务周期s=" << g_normalTaskPeriodSeconds
-              << "，常态化任务包数=" << g_normalTaskPacketCount
-              << "，常态化任务单流速率Mbps=" << normalRequiredBandwidthMbps
-              << "，高优先级任务周期s=" << g_highPriorityTaskPeriodSeconds
-              << "，高优先级任务包数=" << g_highPriorityTaskPacketCount
-              << "，高优先级任务期限s=" << g_highPriorityTaskDeadlineSeconds
-              << "，高优先级任务发送/预留带宽Mbps=" << highPriorityRequiredBandwidthMbps
-              << "，高优先级任务发送持续时间s=" << highPrioritySendDurationSeconds
-              << "，普通业务发送抖动=" << (enableNormalSendJitter ? "true" : "false")
-              << "，普通业务发送抖动比例=" << normalSendJitterFraction
-              << "，高优先级发送抖动=" << (enableHighPrioritySendJitter ? "true" : "false")
-              << "，高优先级发送抖动比例=" << highPrioritySendJitterFraction
-              << "，高优先级严格MaxPackets=true"
-              << "，MR-RSVP预留带宽按 highPriorityRsvpBandwidthKbps 设置" << std::endl;
+    std::cout << "[业务模型] fixed-rate packet traffic"
+              << " normalFlowCount=" << normalCreated
+              << " normalUdpRateKbps=" << g_normalUdpRateKbps
+              << " normalPacketSizeBytes=" << g_normalPacketSizeBytes
+              << " highPriorityFlowCount=" << highCreated
+              << " highPriorityTrafficRateKbps=" << highPriorityRsvpBandwidthKbps
+              << " highPriorityPacketSizeBytes=" << g_highPriorityPacketSizeBytes
+              << " businessTrafficStartSeconds=" << businessTrafficStartSeconds
+              << " businessTrafficStopSeconds=" << businessTrafficStopSeconds
+              << " businessTrafficDurationSeconds="
+              << (businessTrafficStopSeconds - businessTrafficStartSeconds)
+              << " enableNormalSendJitter=" << (enableNormalSendJitter ? "true" : "false")
+              << " normalSendJitterFraction=" << normalSendJitterFraction
+              << " enableHighPrioritySendJitter=" << (enableHighPrioritySendJitter ? "true" : "false")
+              << " highPrioritySendJitterFraction=" << highPrioritySendJitterFraction
+              << std::endl;
 
     MixedBusinessApps mixedApps = InstallMixedBusinessApplications(businessesExt,
                                                                 businessWindows,
@@ -9874,21 +9901,21 @@ main(int argc, char* argv[])
                                                                 normalUdpRateScale,
                                                                 normalUdpRateCapMbps,
                                                                 normalUdpReceiverDrainSeconds,
-                                                                g_normalTaskSliceSizeBytes,
-                                                                g_highPriorityTaskSliceSizeBytes,
+                                                                g_normalPacketSizeBytes,
+                                                                g_highPriorityPacketSizeBytes,
                                                                 enableNormalSendJitter,
                                                                 normalSendJitterFraction);
     ApplicationContainer serverApps = mixedApps.normalServerApps;
     ApplicationContainer clientApps = mixedApps.normalClientApps;
 
-    std::cout << "已创建新周期任务业务：业务总数 businessesExt.size=" << businessesExt.size()
-              << "，常态化业务 normalCreated=" << normalCreated
+    std::cout << "已创建固定速率发包业务：业务总数 businessesExt.size=" << businessesExt.size()
+              << "，普通业务 normalCreated=" << normalCreated
               << "，高优先级业务 highCreated=" << highCreated
               << "，普通UDP应用数量 normalUdpClientApps=" << clientApps.GetN()
               << "，高优先级MR-RSVP待安装业务数量 highPriorityFlows="
               << mixedApps.highPriorityFlows.size()
-              << "，业务发送窗口 businessStartOffsetSeconds=" << businessStartOffsetSeconds
-              << "s - businessStopTime=" << businessStopTime << "s" << std::endl;
+              << "，统一发包窗口 businessTrafficStartSeconds=" << businessTrafficStartSeconds
+              << "s - businessTrafficStopSeconds=" << businessTrafficStopSeconds << "s" << std::endl;
 
     noccMgr.SetAllBusinesses(businessesExt);
     numBusinesses = businessesExt.size();
