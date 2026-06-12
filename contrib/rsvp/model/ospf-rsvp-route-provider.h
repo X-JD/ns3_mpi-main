@@ -110,6 +110,15 @@ class OspfRsvpRouteProvider : public RsvpRouteProvider
                               const std::vector<uint32_t>& pathNodes);
 
     /**
+     * \brief Enable/disable simulation physical-topology fallback for alternate MR paths.
+     *
+     * When disabled, pathId=2/pathId=3 use only the aggregated OSPF control-plane graph.
+     * The default is true to preserve previous provider behavior.
+     */
+    void SetEnableTopologyFallback(bool enable);
+    bool GetEnableTopologyFallback() const;
+
+    /**
      * \brief Export OSPF primary path (fixed pathId=1) into MR path table.
      *
      * The method traces hop-by-hop from srcNodeId to dstNodeId using existing
@@ -271,6 +280,7 @@ class OspfRsvpRouteProvider : public RsvpRouteProvider
     std::map<MrPathKey, std::string> m_mrPathBuildReasonTable;
     std::vector<OspfAlternateGraphEdge> m_aggregatedOspfGraphEdges;
     std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> m_primaryPathHints;
+    bool m_enableTopologyFallback = true;
 };
 
 } // namespace ns3

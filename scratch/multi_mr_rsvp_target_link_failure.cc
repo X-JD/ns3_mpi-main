@@ -4334,7 +4334,6 @@ ApplyHighPriorityEffectiveModeFromInstalledPathCount(HighPriorityRsvpFlowContext
         !IsStrictThreePathSatisfied(flow.installResult.requestedPathCount,
                                     flow.installResult.installedPathCount))
     {
-        flow.installResult.success = false;
         flow.installResult.reason +=
             "；严格3路MR-RSVP未满足，结果不得计入3路保护实验";
     }
@@ -5620,12 +5619,14 @@ WriteHighPriorityMrRsvpInstallSummary(const std::filesystem::path& summaryPath,
             << " initialInstallSuccess=" << (flow.initialInstallSuccess ? "true" : "false")
             << " initialInstalledPathCount=" << flow.initialInstalledPathCount
             << " initialEffectiveMode=" << ToString(flow.initialEffectiveMode)
+            << " dataPlaneInstallSuccess=" << (flow.installResult.success ? "true" : "false")
             << " finalEffectiveInstallSuccess=" << (flow.installResult.success ? "true" : "false")
             << " finalThreePathProtectionSuccess="
             << (finalThreePathProtectionSuccess ? "true" : "false")
             << " strictThreePathSatisfied=" << (strictThreePathSatisfied ? "true" : "false")
             << " resultShouldBeCountedAsThreePathProtection="
             << (resultShouldBeCountedAsThreePathProtection ? "true" : "false")
+            << " 数据面安装是否成功 dataPlaneInstallSuccess=" << (flow.installResult.success ? "true" : "false")
             << " 安装是否成功 installSuccess=" << (flow.installResult.success ? "true" : "false")
             << " 已安装路径数量 installedPathCount=" << flow.installResult.installedPathCount
             << " effectiveMode=" << ToString(flow.effectiveMode)
@@ -5717,6 +5718,7 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
         flow.provider->SetNode(srcNode);
         flow.provider->SetOspfApp(srcOspf);
         flow.provider->SetAggregatedOspfControlPlaneGraph(aggregatedOspfGraphEdges);
+        flow.provider->SetEnableTopologyFallback(allowTopologyFallbackMrPaths);
         flow.provider->BuildMrPaths(flow.srcNodeId, flow.dstNodeId, flow.pathCount);
 
         flow.qosNodeIds.clear();
@@ -6898,7 +6900,7 @@ WriteHighPriorityMrRsvpModeSummary(const std::filesystem::path& outputPath,
             }
             if (strictThreePathRequested && !strictThreePathSatisfied)
             {
-                addFail("strict 3-path MR-RSVP requested but installedPathCount != requestedPathCount");
+                addWarn("strict 3-path MR-RSVP requested but installedPathCount != requestedPathCount; fallback mode is valid but not counted as strict 3-path protection");
             }
             if (strictThreePathRequested && resultShouldBeCountedAsThreePathProtection &&
                 flow.effectiveMode != HighPriorityEffectiveMode::THREE_PATH_MR_RSVP)
@@ -6978,6 +6980,7 @@ WriteHighPriorityMrRsvpModeSummary(const std::filesystem::path& outputPath,
         out << "rejectedPathReasons=" << JoinRejectedCandidatePathReasons(flow.pathCandidates) << "\n";
         out << "childSessionIds="
             << JoinChildSessionIdsByPathId(flow.installResult.childSessionIdByPathId) << "\n";
+        out << "dataPlaneInstallSuccess=" << (flow.installResult.success ? "true" : "false") << "\n";
         out << "installSuccess=" << (flow.installResult.success ? "true" : "false") << "\n";
         out << "reason=" << flow.installResult.reason << "\n";
         out << "originalTxPackets=" << originalTxPackets << "\n";

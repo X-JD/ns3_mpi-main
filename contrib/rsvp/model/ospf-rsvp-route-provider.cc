@@ -81,6 +81,18 @@ OspfRsvpRouteProvider::OspfRsvpRouteProvider()
 OspfRsvpRouteProvider::~OspfRsvpRouteProvider() = default;
 
 void
+OspfRsvpRouteProvider::SetEnableTopologyFallback(bool enable)
+{
+    m_enableTopologyFallback = enable;
+}
+
+bool
+OspfRsvpRouteProvider::GetEnableTopologyFallback() const
+{
+    return m_enableTopologyFallback;
+}
+
+void
 OspfRsvpRouteProvider::SetAggregatedOspfControlPlaneGraph(
     const std::vector<OspfAlternateGraphEdge>& edges)
 {
@@ -570,6 +582,16 @@ OspfRsvpRouteProvider::BuildMrPath(uint32_t srcNodeId, uint32_t dstNodeId, uint3
         return true;
     }
 
+    if (!m_enableTopologyFallback)
+    {
+        NS_LOG_WARN("BuildMrPath failed: OSPF alternate path unavailable and topology fallback disabled for src="
+                    << srcNodeId << " dst=" << dstNodeId << " pathId=" << pathId);
+        m_mrPathSourceTable[key] = OspfRsvpPathSource::UNKNOWN;
+        m_mrPathBuildReasonTable[key] =
+            "OSPF alternate path unavailable and topology fallback disabled";
+        return false;
+    }
+
     const LogicalAdjacency graph = BuildLogicalTopologyGraph();
     if (graph.empty())
     {
@@ -602,7 +624,6 @@ OspfRsvpRouteProvider::BuildMrPath(uint32_t srcNodeId, uint32_t dstNodeId, uint3
     m_mrPathSourceTable[key] = OspfRsvpPathSource::TOPOLOGY_FALLBACK;
     m_mrPathBuildReasonTable[key] =
         "alternate path computed from physical topology fallback, not strict OSPF";
-
 
     NS_LOG_INFO("BuildMrPath success: src="
                 << srcNodeId << " dst=" << dstNodeId << " pathId=" << pathId
