@@ -567,6 +567,19 @@ RsvpTaggedUdpClient::SendPacket()
                         << sessionId << " pathId=" << pathId << " mrGroupId=" << m_mrGroupId
                         << " nextHop=" << nextHop << " outIf=" << outInterface
                         << " sendResult=" << sendResult);
+
+            if (m_flowId == 301)
+            {
+                std::cout << "[HP301发送失败诊断] time=" << Simulator::Now().GetSeconds()
+                          << "s flowId=" << m_flowId
+                          << " sessionId=" << sessionId
+                          << " remote=" << InetSocketAddress::ConvertFrom(m_remoteAddress).GetIpv4()
+                          << ":" << InetSocketAddress::ConvertFrom(m_remoteAddress).GetPort()
+                          << " enableMrRsvp=" << (m_enableMrRsvp ? "true" : "false")
+                          << " packetFlowId=" << dataPlaneFlowId
+                          << " sendResult=" << sendResult
+                          << std::endl;
+            }
         }
     }
     ++m_mrSequence;

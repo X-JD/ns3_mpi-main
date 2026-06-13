@@ -61,6 +61,7 @@
 using namespace ns3;
 std::unordered_map<int, int> GatewayToSatelliteMap;
 std::unordered_map<int, int> UserToSatelliteMap;
+std::unordered_map<uint32_t, Ipv4Address> g_preferredGroundDestinationIpv4;
 std::string algo_type;
 uint32_t numBusinesses = 0;
 int orbitNum = 0;
@@ -89,6 +90,8 @@ class TargetMrSourceRoutingProtocol : public Ipv4RoutingProtocol
         uint64_t flow30001ReturnedCount{0};
         uint64_t flow30002ReturnedCount{0};
         uint64_t flow30003ReturnedCount{0};
+        std::map<uint32_t, uint64_t> routeOutputByFlowId;
+        std::map<uint32_t, uint64_t> returnedByFlowId;
     };
 
     static TypeId GetTypeId()
@@ -259,6 +262,7 @@ class TargetMrSourceRoutingProtocol : public Ipv4RoutingProtocol
   private:
     void IncrementRouteOutputCount(uint32_t flowId)
     {
+        ++m_counters.routeOutputByFlowId[flowId];
         if (flowId == 30001u)
         {
             ++m_counters.flow30001RouteOutputCount;
@@ -275,6 +279,7 @@ class TargetMrSourceRoutingProtocol : public Ipv4RoutingProtocol
 
     void IncrementReturnedCount(uint32_t flowId)
     {
+        ++m_counters.returnedByFlowId[flowId];
         if (flowId == 30001u)
         {
             ++m_counters.flow30001ReturnedCount;
@@ -295,11 +300,12 @@ class TargetMrSourceRoutingProtocol : public Ipv4RoutingProtocol
 };
 
 // 固定速率发包业务模型默认参数；均可通过命令行覆盖。
-// 每颗DGM卫星同时产生1条普通UDP业务和1条高优先级业务。
+// 普通业务：每颗DGM卫星产生1条普通UDP业务，默认100kbps，共300条。
+// 高优先级业务：后续业务生成逻辑应限制为同一颗DGM源星产生2条100Mbps业务，分别发往地面站和用户。
 // 两类业务共用同一组发包时间窗参数，默认从OSPF预热后的业务起点开始，到业务阶段结束停止。
-static double g_normalUdpRateKbps = 10.0;
+static double g_normalUdpRateKbps = 100.0;
 static uint32_t g_normalPacketSizeBytes = 1000;
-static double g_highPriorityTrafficRateKbps = 20000.0;
+static double g_highPriorityTrafficRateKbps = 100000.0;
 static uint32_t g_highPriorityPacketSizeBytes = 1000;
 static double g_businessTrafficStartSeconds = -1.0; // <0 表示 businessStartOffsetSeconds
 static double g_businessTrafficStopSeconds = -1.0;  // <0 表示 businessStartOffsetSeconds + simulateEndSeconds
@@ -1572,6 +1578,14 @@ struct GatewayAttachmentInfo
     int outputPort{-1};
 };
 
+struct UserAttachmentInfo
+{
+    uint32_t userNodeId{0};
+    uint32_t satelliteNodeId{0};
+    Ipv4Address userIp;
+    int outputPort{-1};
+};
+
 struct FullSatelliteFibBuildResult
 {
     std::vector<std::vector<std::string>> satelliteFlowtables;
@@ -1581,6 +1595,8 @@ struct FullSatelliteFibBuildResult
     uint32_t satelliteDestinationEntries{0};
     uint32_t gatewayProjectionEntries{0};
     uint32_t gatewayProjectionSkipped{0};
+    uint32_t userProjectionEntries{0};
+    uint32_t userProjectionSkipped{0};
 };
 
 struct LiveOspfMetricUpdateProbeResult
@@ -3651,6 +3667,50 @@ GetNodePrimaryIpv4(Ptr<Node> node, Ipv4Address& address)
     return true;
 }
 
+bool
+GetPreferredDestinationIpv4(Ptr<Node> node, Ipv4Address& address)
+{
+    if (!node)
+    {
+        return false;
+    }
+
+    const uint32_t nodeId = node->GetId();
+    auto overrideIt = g_preferredGroundDestinationIpv4.find(nodeId);
+    if (overrideIt != g_preferredGroundDestinationIpv4.end())
+    {
+        address = overrideIt->second;
+        return true;
+    }
+
+    return GetNodePrimaryIpv4(node, address);
+}
+
+bool
+GetIpv4AddressForDevice(Ptr<Node> node, Ptr<NetDevice> device, Ipv4Address& address)
+{
+    if (!node || !device)
+    {
+        return false;
+    }
+
+    Ptr<Ipv4> ipv4 = node->GetObject<Ipv4>();
+    if (!ipv4)
+    {
+        return false;
+    }
+
+    const int32_t interfaceIndex = ipv4->GetInterfaceForDevice(device);
+    if (interfaceIndex < 0 ||
+        ipv4->GetNAddresses(static_cast<uint32_t>(interfaceIndex)) == 0)
+    {
+        return false;
+    }
+
+    address = ipv4->GetAddress(static_cast<uint32_t>(interfaceIndex), 0).GetLocal();
+    return true;
+}
+
 std::unordered_map<uint32_t, GatewayAttachmentInfo>
 BuildGatewayAttachmentInfo(const NodeContainer& gateways,
                            const std::unordered_map<int, int>& gatewayToSatelliteMap)
@@ -3674,7 +3734,7 @@ BuildGatewayAttachmentInfo(const NodeContainer& gateways,
         }
 
         Ipv4Address gatewayIp;
-        if (!GetNodePrimaryIpv4(gateway, gatewayIp))
+        if (!GetPreferredDestinationIpv4(gateway, gatewayIp))
         {
             continue;
         }
@@ -3692,13 +3752,70 @@ BuildGatewayAttachmentInfo(const NodeContainer& gateways,
     return attachments;
 }
 
+
+std::unordered_map<uint32_t, UserAttachmentInfo>
+BuildUserAttachmentInfo(const NodeContainer& users,
+                        const std::unordered_map<int, int>& userToSatelliteMap)
+{
+    std::unordered_map<uint32_t, UserAttachmentInfo> attachments;
+
+    // outputPort=0..3 对应每颗TSN卫星的4个用户下行GSL端口。
+    // 端口分配必须按“接入卫星”局部轮转，而不能按全局用户序号 i%4。
+    constexpr int kUserFacingPortBegin = 0;
+    constexpr int kUserFacingPortCount = 4;
+    std::unordered_map<uint32_t, uint32_t> perSatelliteUserPortCursor;
+
+    for (uint32_t i = 0; i < users.GetN(); ++i)
+    {
+        Ptr<Node> user = users.Get(i);
+        if (!user)
+        {
+            continue;
+        }
+
+        const uint32_t userNodeId = user->GetId();
+        auto egressIt = userToSatelliteMap.find(static_cast<int>(userNodeId));
+        if (egressIt == userToSatelliteMap.end())
+        {
+            continue;
+        }
+
+        Ipv4Address userIp;
+        if (!GetNodePrimaryIpv4(user, userIp))
+        {
+            continue;
+        }
+
+        const uint32_t attachedSatelliteNodeId = static_cast<uint32_t>(egressIt->second);
+        const uint32_t localPortCursor = perSatelliteUserPortCursor[attachedSatelliteNodeId]++;
+
+        UserAttachmentInfo info;
+        info.userNodeId = userNodeId;
+        info.satelliteNodeId = attachedSatelliteNodeId;
+        info.userIp = userIp;
+        info.outputPort =
+            kUserFacingPortBegin + static_cast<int>(localPortCursor % kUserFacingPortCount);
+        attachments[userNodeId] = info;
+    }
+
+    std::cout << "[TSN用户接入图] userAttachmentCount=" << attachments.size()
+              << " perSatelliteUserPortAllocation=local_round_robin"
+              << " userFacingPortRange=0..3"
+              << std::endl;
+
+    return attachments;
+}
+
 FullSatelliteFibBuildResult
 BuildFullSatelliteFibFromBridgeTable(
     const NodeContainer& satellites,
     const NodeContainer& gateways,
+    const NodeContainer& users,
     const OspfReadonlyBridgeHelper::BridgeTable& bridgeTable,
     const std::unordered_map<int, int>& gatewayToSatelliteMap,
-    const std::unordered_map<uint32_t, GatewayAttachmentInfo>& gatewayAttachments)
+    const std::unordered_map<int, int>& userToSatelliteMap,
+    const std::unordered_map<uint32_t, GatewayAttachmentInfo>& gatewayAttachments,
+    const std::unordered_map<uint32_t, UserAttachmentInfo>& userAttachments)
 {
     FullSatelliteFibBuildResult result;
     result.totalSatellites = satellites.GetN();
@@ -3831,6 +3948,70 @@ BuildFullSatelliteFibFromBridgeTable(
                 << outNodeIndex;
             result.satelliteFlowtables[sourceSatId].push_back(oss.str());
             ++result.gatewayProjectionEntries;
+        }
+
+        for (uint32_t u = 0; u < users.GetN(); ++u)
+        {
+            Ptr<Node> user = users.Get(u);
+            if (!user)
+            {
+                continue;
+            }
+
+            const uint32_t userNodeId = user->GetId();
+            auto attachIt = userAttachments.find(userNodeId);
+            auto egressIt = userToSatelliteMap.find(static_cast<int>(userNodeId));
+            if (attachIt == userAttachments.end() || egressIt == userToSatelliteMap.end())
+            {
+                ++result.userProjectionSkipped;
+                continue;
+            }
+
+            const UserAttachmentInfo& attachment = attachIt->second;
+            const uint32_t egressSatId = static_cast<uint32_t>(egressIt->second);
+            if (attachment.satelliteNodeId != egressSatId)
+            {
+                ++result.userProjectionSkipped;
+                continue;
+            }
+
+            Ipv4Address userIp = attachment.userIp;
+            Ipv4Address nextHopIp;
+            int outPort = -1;
+            uint32_t outNodeIndex = userNodeId;
+
+            if (sourceSatId == egressSatId)
+            {
+                nextHopIp = userIp;
+                outPort = attachment.outputPort;
+            }
+            else
+            {
+                auto egressRouterIt = bridgeTable.satIdToRouterId.find(egressSatId);
+                if (egressRouterIt == bridgeTable.satIdToRouterId.end())
+                {
+                    ++result.userProjectionSkipped;
+                    continue;
+                }
+
+                auto hopIt = srcIt->second.find(egressRouterIt->second.Get());
+                if (hopIt == srcIt->second.end() || hopIt->second.outPort < 0)
+                {
+                    ++result.userProjectionSkipped;
+                    continue;
+                }
+
+                const auto& hop = hopIt->second;
+                nextHopIp = hop.nextHopIp;
+                outPort = hop.outPort;
+                outNodeIndex = hop.nextHopNeighborSatId;
+            }
+
+            std::ostringstream oss;
+            oss << userIp << "," << nextHopIp << ",0,forward," << outPort << ","
+                << outNodeIndex;
+            result.satelliteFlowtables[sourceSatId].push_back(oss.str());
+            ++result.userProjectionEntries;
         }
     }
 
@@ -4630,7 +4811,7 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
         }
 
         Ipv4Address dstAddress;
-        if (!GetNodePrimaryIpv4(dstNode, dstAddress))
+        if (!GetPreferredDestinationIpv4(dstNode, dstAddress))
         {
             NS_FATAL_ERROR("业务目的节点没有可用IPv4地址: businessId=" << businessItem.BusinessID
                            << " dstNodeId=" << businessItem.DestinationUserID);
@@ -7272,12 +7453,20 @@ ConfigureDgmGatewayGslRates(NetDeviceContainer& gsl,
     constexpr uint32_t kGatewayFacingPortBegin = 4;
     constexpr uint32_t kGatewayFacingPortEndExclusive = 6;
 
+    // split GSL layout:
+    //   TSN block = TSN satellites * 6 + users + gateways
+    //   DGM block = DGM satellites * 6 + gateways
+    // DGM has no user-facing GSL in this scenario.
+    const uint32_t tsnGslDeviceCount =
+        tsnSatelliteCount * kGslPortsPerSatellite + userCount + gatewayCount;
+    const uint32_t dgmSatelliteGslBaseIndex = tsnGslDeviceCount;
+
     for (uint32_t dgmIndex = 0; dgmIndex < dgmSatelliteCount; ++dgmIndex)
     {
-        const uint32_t combinedSatelliteIndex = tsnSatelliteCount + dgmIndex;
         for (uint32_t port = kGatewayFacingPortBegin; port < kGatewayFacingPortEndExclusive; ++port)
         {
-            const uint32_t devIndex = combinedSatelliteIndex * kGslPortsPerSatellite + port;
+            const uint32_t devIndex =
+                dgmSatelliteGslBaseIndex + dgmIndex * kGslPortsPerSatellite + port;
             Ptr<GSLNetDevice> gslDevice =
                 devIndex < gsl.GetN() ? DynamicCast<GSLNetDevice>(gsl.Get(devIndex)) : nullptr;
             if (!gslDevice)
@@ -7290,11 +7479,11 @@ ConfigureDgmGatewayGslRates(NetDeviceContainer& gsl,
         }
     }
 
-    const uint32_t gatewayGslBaseIndex =
-        (tsnSatelliteCount + dgmSatelliteCount) * kGslPortsPerSatellite + userCount;
+    const uint32_t dgmGatewayGslBaseIndex =
+        dgmSatelliteGslBaseIndex + dgmSatelliteCount * kGslPortsPerSatellite;
     for (uint32_t gatewayIndex = 0; gatewayIndex < gatewayCount; ++gatewayIndex)
     {
-        const uint32_t devIndex = gatewayGslBaseIndex + gatewayIndex;
+        const uint32_t devIndex = dgmGatewayGslBaseIndex + gatewayIndex;
         Ptr<GSLNetDevice> gslDevice =
             devIndex < gsl.GetN() ? DynamicCast<GSLNetDevice>(gsl.Get(devIndex)) : nullptr;
         if (!gslDevice)
@@ -8080,6 +8269,343 @@ FindNodeById(const NodeContainer& allNodes, uint32_t nodeId)
     return nullptr;
 }
 
+std::unordered_set<uint32_t>
+BuildNodeIdSet(const NodeContainer& nodes)
+{
+    std::unordered_set<uint32_t> nodeIds;
+    nodeIds.reserve(nodes.GetN());
+    for (uint32_t i = 0; i < nodes.GetN(); ++i)
+    {
+        Ptr<Node> node = nodes.Get(i);
+        if (node)
+        {
+            nodeIds.insert(node->GetId());
+        }
+    }
+    return nodeIds;
+}
+
+Ptr<TargetMrSourceRoutingProtocol>
+FindTargetMrSourceRoutingProtocol(Ptr<Ipv4ListRouting> listRouting)
+{
+    if (!listRouting)
+    {
+        return nullptr;
+    }
+
+    for (uint32_t i = 0; i < listRouting->GetNRoutingProtocols(); ++i)
+    {
+        int16_t priority = 0;
+        Ptr<Ipv4RoutingProtocol> child = listRouting->GetRoutingProtocol(i, priority);
+        Ptr<TargetMrSourceRoutingProtocol> protocol =
+            DynamicCast<TargetMrSourceRoutingProtocol>(child);
+        if (protocol)
+        {
+            return protocol;
+        }
+    }
+    return nullptr;
+}
+
+Ptr<TargetMrSourceRoutingProtocol>
+GetOrInstallTargetMrSourceRoutingProtocol(Ptr<Node> node,
+                                          int16_t priority,
+                                          const std::string& reason)
+{
+    if (!node)
+    {
+        return nullptr;
+    }
+
+    Ptr<Ipv4> ipv4 = node->GetObject<Ipv4>();
+    if (!ipv4)
+    {
+        std::cout << "[源端专用路由-WARN]"
+                  << " nodeId=" << node->GetId()
+                  << " install=false reason=ipv4-not-found"
+                  << " request=" << reason
+                  << std::endl;
+        return nullptr;
+    }
+
+    Ptr<Ipv4RoutingProtocol> topRouting = ipv4->GetRoutingProtocol();
+    Ptr<Ipv4ListRouting> listRouting = DynamicCast<Ipv4ListRouting>(topRouting);
+    if (!listRouting)
+    {
+        std::cout << "[源端专用路由-WARN]"
+                  << " nodeId=" << node->GetId()
+                  << " install=false reason=top-level-not-list-routing"
+                  << " topLevelRoutingProtocol="
+                  << (topRouting ? topRouting->GetInstanceTypeId().GetName() : "none")
+                  << " request=" << reason
+                  << std::endl;
+        return nullptr;
+    }
+
+    Ptr<TargetMrSourceRoutingProtocol> protocol =
+        FindTargetMrSourceRoutingProtocol(listRouting);
+    if (!protocol)
+    {
+        protocol = CreateObject<TargetMrSourceRoutingProtocol>();
+        listRouting->AddRoutingProtocol(protocol, priority);
+        std::cout << "[源端专用路由]"
+                  << " nodeId=" << node->GetId()
+                  << " install=true priority=" << priority
+                  << " request=" << reason
+                  << std::endl;
+    }
+    return protocol;
+}
+
+struct SourceToTsnFirstHop
+{
+    bool found{false};
+    uint32_t outInterface{RsvpApp::RSVP_INVALID_INTERFACE};
+    Ipv4Address sourceAddress{Ipv4Address::GetAny()};
+    Ipv4Address nextHop{Ipv4Address::GetAny()};
+    uint32_t nextHopNodeId{std::numeric_limits<uint32_t>::max()};
+};
+
+SourceToTsnFirstHop
+ResolveSourceToTsnFirstHop(Ptr<Node> sourceNode,
+                           const std::unordered_set<uint32_t>& tsnNodeIds)
+{
+    SourceToTsnFirstHop result;
+    Ptr<Ipv4> sourceIpv4 = sourceNode ? sourceNode->GetObject<Ipv4>() : nullptr;
+    if (!sourceNode || !sourceIpv4)
+    {
+        return result;
+    }
+
+    for (uint32_t devIndex = 0; devIndex < sourceNode->GetNDevices(); ++devIndex)
+    {
+        Ptr<NetDevice> localDev = sourceNode->GetDevice(devIndex);
+        Ptr<Channel> channel = localDev ? localDev->GetChannel() : nullptr;
+        if (!channel || !DynamicCast<PointToPointChannel>(channel))
+        {
+            continue;
+        }
+
+        const int32_t localIfSigned = sourceIpv4->GetInterfaceForDevice(localDev);
+        if (localIfSigned < 0)
+        {
+            continue;
+        }
+        const uint32_t localIf = static_cast<uint32_t>(localIfSigned);
+        if (localIf >= sourceIpv4->GetNInterfaces() ||
+            sourceIpv4->GetNAddresses(localIf) == 0)
+        {
+            continue;
+        }
+
+        for (uint32_t peerIndex = 0; peerIndex < channel->GetNDevices(); ++peerIndex)
+        {
+            Ptr<NetDevice> peerDev = channel->GetDevice(peerIndex);
+            if (!peerDev || peerDev == localDev)
+            {
+                continue;
+            }
+            Ptr<Node> peerNode = peerDev->GetNode();
+            if (!peerNode || tsnNodeIds.find(peerNode->GetId()) == tsnNodeIds.end())
+            {
+                continue;
+            }
+
+            Ptr<Ipv4> peerIpv4 = peerNode->GetObject<Ipv4>();
+            const int32_t peerIfSigned = peerIpv4 ? peerIpv4->GetInterfaceForDevice(peerDev) : -1;
+            if (peerIfSigned < 0)
+            {
+                continue;
+            }
+            const uint32_t peerIf = static_cast<uint32_t>(peerIfSigned);
+            if (peerIf >= peerIpv4->GetNInterfaces() || peerIpv4->GetNAddresses(peerIf) == 0)
+            {
+                continue;
+            }
+
+            const Ipv4Address nextHop = peerIpv4->GetAddress(peerIf, 0).GetLocal();
+            if (nextHop == Ipv4Address::GetAny() || nextHop == Ipv4Address::GetLoopback())
+            {
+                continue;
+            }
+
+            result.found = true;
+            result.outInterface = localIf;
+            result.sourceAddress = sourceIpv4->GetAddress(localIf, 0).GetLocal();
+            result.nextHop = nextHop;
+            result.nextHopNodeId = peerNode->GetId();
+            return result;
+        }
+    }
+
+    return result;
+}
+
+struct HighPriorityUserSourceRouteInstallSummary
+{
+    uint32_t candidateFlowCount{0};
+    uint32_t installedFlowCount{0};
+    uint32_t failedFlowCount{0};
+    std::vector<std::string> lines;
+};
+
+HighPriorityUserSourceRouteInstallSummary
+InstallHighPrioritySourceFlowRoutes(const NodeContainer& allNodes,
+                                    const NodeContainer& tsnSatellites,
+                                    const std::vector<HighPriorityRsvpFlowContext>& highPriorityFlows,
+                                    uint32_t satelliteCount,
+                                    uint32_t userCount,
+                                    bool enableMrRsvp)
+{
+    HighPriorityUserSourceRouteInstallSummary summary;
+    const std::unordered_set<uint32_t> tsnNodeIds = BuildNodeIdSet(tsnSatellites);
+    const uint32_t firstUserNodeId = satelliteCount;
+    const uint32_t pastLastUserNodeId = satelliteCount + userCount;
+
+    for (const auto& flow : highPriorityFlows)
+    {
+        const bool isUserDestination =
+            flow.dstNodeId >= firstUserNodeId && flow.dstNodeId < pastLastUserNodeId;
+        if (!isUserDestination)
+        {
+            continue;
+        }
+
+        ++summary.candidateFlowCount;
+        std::ostringstream line;
+        line << "baseFlowId=" << flow.flowId
+             << " srcNodeId=" << flow.srcNodeId
+             << " dstNodeId=" << flow.dstNodeId
+             << " mode=" << (enableMrRsvp ? "MR-RSVP" : "FIFO");
+
+        Ptr<Node> sourceNode = FindNodeById(allNodes, flow.srcNodeId);
+        if (!sourceNode)
+        {
+            ++summary.failedFlowCount;
+            line << " installed=false reason=source-node-not-found";
+            summary.lines.push_back(line.str());
+            continue;
+        }
+
+        const SourceToTsnFirstHop firstHop =
+            ResolveSourceToTsnFirstHop(sourceNode, tsnNodeIds);
+        if (!firstHop.found)
+        {
+            ++summary.failedFlowCount;
+            line << " installed=false reason=source-to-tsn-first-hop-not-found";
+            summary.lines.push_back(line.str());
+            continue;
+        }
+
+        Ptr<TargetMrSourceRoutingProtocol> protocol =
+            GetOrInstallTargetMrSourceRoutingProtocol(sourceNode,
+                                                      100,
+                                                      enableMrRsvp ? "mr-high-priority-user-child-flow"
+                                                                   : "fifo-high-priority-user-flow");
+        if (!protocol)
+        {
+            ++summary.failedFlowCount;
+            line << " installed=false reason=source-routing-protocol-install-failed"
+                 << " outInterface=" << firstHop.outInterface
+                 << " nextHop=" << firstHop.nextHop
+                 << " nextHopNodeId=" << firstHop.nextHopNodeId;
+            summary.lines.push_back(line.str());
+            continue;
+        }
+
+        std::vector<uint32_t> routeFlowIds;
+        if (enableMrRsvp)
+        {
+            for (uint32_t pathId : flow.installResult.installedPathIds)
+            {
+                routeFlowIds.push_back(GetMrDataPlaneFlowIdLocal(flow.flowId, pathId));
+            }
+        }
+        else
+        {
+            routeFlowIds.push_back(flow.flowId);
+        }
+
+        std::sort(routeFlowIds.begin(), routeFlowIds.end());
+        routeFlowIds.erase(std::unique(routeFlowIds.begin(), routeFlowIds.end()),
+                           routeFlowIds.end());
+        if (routeFlowIds.empty())
+        {
+            ++summary.failedFlowCount;
+            line << " installed=false reason=no-route-flow-ids";
+            if (enableMrRsvp)
+            {
+                line << " installedPathIds="
+                     << JoinUint32Vector(flow.installResult.installedPathIds);
+            }
+            summary.lines.push_back(line.str());
+            continue;
+        }
+
+        for (uint32_t routeFlowId : routeFlowIds)
+        {
+            protocol->AddFlowRoute(routeFlowId,
+                                   firstHop.outInterface,
+                                   firstHop.nextHop,
+                                   firstHop.nextHopNodeId);
+            ++summary.installedFlowCount;
+        }
+        line << " installed=true"
+             << " priority=100"
+             << " routeFlowIds=" << JoinUint32Vector(routeFlowIds);
+        if (enableMrRsvp)
+        {
+            line << " installedPathIds=" << JoinUint32Vector(flow.installResult.installedPathIds);
+        }
+        line
+             << " outInterface=" << firstHop.outInterface
+             << " sourceAddress=" << firstHop.sourceAddress
+             << " nextHop=" << firstHop.nextHop
+             << " nextHopNodeId=" << firstHop.nextHopNodeId;
+        summary.lines.push_back(line.str());
+
+        std::cout << "[高优先级用户源端路由] " << line.str() << std::endl;
+    }
+
+    std::cout << "[高优先级用户源端路由] mode=" << (enableMrRsvp ? "MR-RSVP" : "FIFO")
+              << " candidateFlowCount="
+              << summary.candidateFlowCount
+              << " installedFlowCount=" << summary.installedFlowCount
+              << " failedFlowCount=" << summary.failedFlowCount
+              << " priority=100"
+              << std::endl;
+    return summary;
+}
+
+void
+WriteHighPriorityUserSourceRouteSummary(
+    const std::filesystem::path& outputPath,
+    const HighPriorityUserSourceRouteInstallSummary& summary,
+    bool enabled)
+{
+    std::ofstream out(outputPath, std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        std::cerr << "无法写入高优先级用户源端路由总结文件: "
+                  << outputPath << std::endl;
+        return;
+    }
+
+    out << "enabled=" << (enabled ? "true" : "false") << "\n";
+    out << "priority=100\n";
+    out << "candidateFlowCount=" << summary.candidateFlowCount << "\n";
+    out << "installedFlowCount=" << summary.installedFlowCount << "\n";
+    out << "failedFlowCount=" << summary.failedFlowCount << "\n";
+    out << "matchingPolicy=HighPriority flow whose dstNodeId is in user node range\n";
+    out << "fifoRoutePolicy=install original base flowId only\n";
+    out << "mrRoutePolicy=install dataPlaneFlowId=flowId*100+pathId for installed MR path IDs only\n";
+    out << "firstHopPolicy=source node PointToPoint link whose peer node is in TSN satellite set\n";
+    for (const std::string& line : summary.lines)
+    {
+        out << line << "\n";
+    }
+}
+
 Ptr<TargetMrSourceRoutingProtocol>
 InstallTargetMrSourceRoutingProtocol(const NodeContainer& allNodes, uint32_t nodeId)
 {
@@ -8117,6 +8643,10 @@ InstallTargetMrSourceRoutingProtocol(const NodeContainer& allNodes, uint32_t nod
         return nullptr;
     }
 
+    // Legacy targeted MR source fix for the old nodeId=158 / flowId=30001..30003
+    // MR-RSVP child-flow scenario.  The FIFO high-priority user flow fix below
+    // uses InstallHighPrioritySourceFlowRoutes() and derives source,
+    // flowId, out interface and next hop from the current scenario.
     Ptr<TargetMrSourceRoutingProtocol> protocol = CreateObject<TargetMrSourceRoutingProtocol>();
     protocol->AddFlowRoute(30001u, 7u, Ipv4Address("10.1.3.91"), 143u);
     protocol->AddFlowRoute(30002u, 8u, Ipv4Address("10.1.3.187"), 159u);
@@ -8955,7 +9485,7 @@ main(int argc, char* argv[])
     double mrRsvpStartTime = 31.0;                  // MR-RSVP安装/启动时间，默认在OSPF预热结束点启动，使RSVP先于业务发包建立控制面
     double mrRsvpStopTime = -1.0;                   // MR-RSVP停止时间，负值表示业务结束时停止；如果需要在业务阶段内测试MR-RSVP的停止行为，可以设置为一个具体的时间点，例如90.0秒
     uint32_t mrRsvpPathCount = 3;                   // 请求的MR-RSVP路径数量；固定速率模型下高优先级业务默认使用3条MR-RSVP路径
-    double highPriorityRsvpBandwidthKbps = g_highPriorityTrafficRateKbps;     // 高优先级MR-RSVP预留/发送带宽，单位Kbps；默认20Mbps
+    double highPriorityRsvpBandwidthKbps = g_highPriorityTrafficRateKbps;     // 高优先级MR-RSVP预留/发送带宽，单位Kbps；默认100Mbps
     double highPriorityRsvpReceiverDrainSeconds = 5.0; // 高优先级MR-RSVP接收端额外保留时间，用于排空在途副本和设备层队列
     uint32_t highPriorityRsvpSessionBase = 100000;      // 高优先级MR-RSVP会话ID基数，实际会话ID为 base + flowId
     uint16_t highPriorityRsvpControlPortBase = 10000;    // 高优先级MR-RSVP控制UDP端口基数，实际控制端口按高优先级流序号递增
@@ -8965,6 +9495,9 @@ main(int argc, char* argv[])
     double normalUdpRateMbps = -1.0; // 可选别名；>0 时覆盖 normalUdpRateKbps
     double normalUdpRateScale = 1.0; // 兼容旧命令行参数；固定速率模型不再使用该缩放系数
     double normalUdpRateCapMbps = 0.0; // 兼容旧命令行参数；固定速率模型不再使用该上限
+    uint32_t highPrioritySourceDgmLocalIndex = 0; // 产生2条高优先级业务的DGM本地索引
+    uint32_t highPriorityGatewayIndex = 0;        // 第1条高优先级业务目的地面站索引
+    uint32_t highPriorityUserIndex = 0;           // 第2条高优先级业务目的用户索引
     uint32_t deprecatedNormalTaskPacketCount = 0;
     double deprecatedNormalTaskPeriodSeconds = 0.0;
     uint32_t deprecatedHighPriorityTaskPacketCount = 0;
@@ -9028,7 +9561,7 @@ main(int argc, char* argv[])
                  mrRsvpStopTime);
     cmd.AddValue("mrRsvpPathCount", "Requested MR-RSVP path count", mrRsvpPathCount);
     cmd.AddValue("normalUdpRateKbps",
-                 "普通UDP业务固定发送速率 normalUdpRateKbps，单位Kbps；默认10Kbps/流",
+                 "普通UDP业务固定发送速率 normalUdpRateKbps，单位Kbps；默认100Kbps/流",
                  g_normalUdpRateKbps);
     cmd.AddValue("normalUdpRateMbps",
                  "普通UDP业务固定发送速率别名 normalUdpRateMbps，单位Mbps；>0 时覆盖 normalUdpRateKbps",
@@ -9058,7 +9591,7 @@ main(int argc, char* argv[])
                  "Normal traffic send jitter fraction; 0.05 means +/-5%",
                  normalSendJitterFraction);
     cmd.AddValue("highPriorityTrafficRateKbps",
-                 "高优先级业务固定发送/预留速率 highPriorityTrafficRateKbps，单位Kbps；默认20000Kbps=20Mbps",
+                 "高优先级业务固定发送/预留速率 highPriorityTrafficRateKbps，单位Kbps；默认100000Kbps=100Mbps",
                  highPriorityRsvpBandwidthKbps);
     cmd.AddValue("highPriorityPacketSizeBytes",
                  "高优先级业务包长 highPriorityPacketSizeBytes，单位Byte；默认1000Byte",
@@ -9070,11 +9603,20 @@ main(int argc, char* argv[])
                  "DEPRECATED alias: 未设置 businessTrafficStopSeconds 且该值>0时，作为两类业务统一持续时间",
                  g_highPriorityTrafficDurationSeconds);
     cmd.AddValue("highPriorityFlowCount",
-                 "DEPRECATED/not used: 新模型下每颗DGM卫星固定产生1条高优先级业务",
+                 "DEPRECATED/not used: 新模型下固定只产生2条高优先级业务",
                  g_highPriorityFlowCount);
     cmd.AddValue("highPriorityTaskSliceSizeBytes",
                  "DEPRECATED alias: 等同于 highPriorityPacketSizeBytes；固定速率模型不再使用任务切片概念",
                  g_highPriorityPacketSizeBytes);
+    cmd.AddValue("highPrioritySourceDgmLocalIndex",
+                 "DGM local index that generates the two high-priority flows",
+                 highPrioritySourceDgmLocalIndex);
+    cmd.AddValue("highPriorityGatewayIndex",
+                 "Gateway index used as the destination of the first high-priority flow",
+                 highPriorityGatewayIndex);
+    cmd.AddValue("highPriorityUserIndex",
+                 "User index used as the destination of the second high-priority flow",
+                 highPriorityUserIndex);
     cmd.AddValue("highPriorityTaskPacketCount",
                  "DEPRECATED/not used: 固定速率模型按速率和持续时间自动计算MaxPackets",
                  deprecatedHighPriorityTaskPacketCount);
@@ -9304,7 +9846,7 @@ main(int argc, char* argv[])
     TSN.tle = "TSN_TLE.txt";
     TSN.commParams.minElevation = 25.0;
     TSN.commParams.beamCount = 4;
-    TSN.commParams.islRate = 1000000000;     // 1Gbps
+    TSN.commParams.islRate = 10000000000ULL;  // 10Gbps
     TSN.commParams.beamCapacity = 500000000; // 500Mbps
     TSN.orbitNum = 8;
     TSN.orbitSat = 1;
@@ -9326,7 +9868,7 @@ main(int argc, char* argv[])
     DGM.tle = "DGM_300.txt";
     DGM.commParams.minElevation = 25.0;
     DGM.commParams.beamCount = 4;
-    DGM.commParams.islRate = 5000000000;     // 5Gbps
+    DGM.commParams.islRate = 300000000;      // 300Mbps
     DGM.commParams.beamCapacity = 500000000; // 500Mbps
     DGM.orbitNum = 20;
     DGM.orbitSat = 15;
@@ -9349,8 +9891,8 @@ main(int argc, char* argv[])
                                    1000000000};
 
     UserConfig user;
-    user.communication.uplink = 500000000;   // 500Mbps
-    user.communication.downlink = 500000000; // 500Mbps
+    user.communication.uplink = 500000000;   // int字段占位；真实TSN-User链路速率通过tsnUserGslRate=5Gbps设置
+    user.communication.downlink = 500000000; // int字段占位；真实TSN-User链路速率通过tsnUserGslRate=5Gbps设置
     user.communication.minElevation = 10.0;
     user.communication.maxElevation = 90.0;
     user.communication.interferenceGEO = 0.0;
@@ -9436,8 +9978,11 @@ main(int argc, char* argv[])
     satellites.Add(satellites_TSN);
     satellites.Add(satellites_DGM);
 
-    NodeContainer satellites_have_gsl;
-    satellites_have_gsl.Add(satellites);
+    NodeContainer tsnSatellitesHaveGsl;
+    tsnSatellitesHaveGsl.Add(satellites_TSN);
+    NodeContainer dgmSatellitesHaveGsl;
+    dgmSatellitesHaveGsl.Add(satellites_DGM);
+    NodeContainer emptyUsersForDgmAccess;
 
     UserManagerHelper userMgr;
     NoccManagerHelper noccMgr;
@@ -9458,18 +10003,18 @@ main(int argc, char* argv[])
                        << ", user.uplink=" << user.communication.uplink);
     }
     userMgr.SetGatewayBps(DataRate(gateway.uplink), DataRate(gateway.downlink));
-    userMgr.SetUserLinkRate(DataRate(user.communication.uplink));
+    const DataRate tsnUserGslRate("5Gbps");
+    userMgr.SetUserLinkRate(tsnUserGslRate);
     std::cout << "[链路速率配置] DGM-Gateway GSL configured rate = 1Gbps"
               << " (DGM satellite gateway-facing GSL endpoints and gateway GSL endpoints)"
               << std::endl;
-    std::cout << "[链路速率配置] user uplink/downlink rate = "
-              << DataRate(user.communication.uplink) << "/"
-              << DataRate(user.communication.downlink) << std::endl;
+    std::cout << "[链路速率配置] TSN-User GSL rate = "
+              << tsnUserGslRate << std::endl;
     std::cout << "[链路速率配置] DGM ISL rate = " << DataRate(DGM.commParams.islRate)
               << std::endl;
     std::cout << "[链路速率配置] TSN ISL rate = " << DataRate(TSN.commParams.islRate)
               << std::endl;
-    std::cout << "[链路速率配置] TSN-DGM crosslink rate = " << DataRate("1Gbps")
+    std::cout << "[链路速率配置] TSN-DGM crosslink rate = " << DataRate("300Mbps")
               << std::endl;
     NodeContainer users = userMgr.GenerateUser();
     NodeContainer gateways = userMgr.GenerateGateway();
@@ -9494,7 +10039,19 @@ main(int argc, char* argv[])
 
     // 4. 创建仿真链路并分配 IP。删除 Python/NOCC 路由流程后，NOCC 节点仅作为拓扑兼容节点保留，
     // 不再向 Python 发送图和业务，也不再等待 Python 回传路径。
-    NetDeviceContainer gsl = userMgr.GenerateGSLLink(satellites_have_gsl, users, gateways);
+    NetDeviceContainer gslTsn =
+        userMgr.GenerateGSLLink(tsnSatellitesHaveGsl, users, gateways);
+    NetDeviceContainer gslDgm =
+        userMgr.GenerateGSLLink(dgmSatellitesHaveGsl, emptyUsersForDgmAccess, gateways);
+    NetDeviceContainer gsl;
+    gsl.Add(gslTsn);
+    gsl.Add(gslDgm);
+    std::cout << "[GSL接入范围] TSN satellites connect to users and gateways; "
+              << "DGM satellites connect to gateways only. "
+              << "tsnGslDevices=" << gslTsn.GetN()
+              << " dgmGslDevices=" << gslDgm.GetN()
+              << " mergedGslDevices=" << gsl.GetN() << std::endl;
+
     const DgmGatewayGslRateFixSummary dgmGatewayGslRateFixSummary =
         ConfigureDgmGatewayGslRates(gsl,
                                     satellites_TSN.GetN(),
@@ -9508,17 +10065,24 @@ main(int argc, char* argv[])
               << " gatewayEndpointCount=" << dgmGatewayGslRateFixSummary.gatewayEndpointCount
               << " unresolvedEndpointCount="
               << dgmGatewayGslRateFixSummary.unresolvedEndpointCount
-              << " unchanged=user_GSL,TSN_GSL,GNLink,ISL,business_rates" << std::endl;
+              << " splitGslLayout=TSN(users+gateways),DGM(gatewaysOnly)"
+              << " unchanged=TSN_User_GSL,GNLink,ISL,business_rates" << std::endl;
     {
-        const uint32_t gatewayGslBaseIndex =
-            satellites_have_gsl.GetN() * 6u + users.GetN();
+        constexpr uint32_t kGslPortsPerSatellite = 6;
+        const uint32_t tsnGatewayGslBaseIndex =
+            satellites_TSN.GetN() * kGslPortsPerSatellite + users.GetN();
+        const uint32_t dgmGslBaseIndex =
+            satellites_TSN.GetN() * kGslPortsPerSatellite + users.GetN() + gateways.GetN();
+        const uint32_t dgmGatewayGslBaseIndex =
+            dgmGslBaseIndex + satellites_DGM.GetN() * kGslPortsPerSatellite;
         std::cout << "[DGM-Gateway对地链路] 验证GSL gateway端设备速率 gatewayCount="
                   << gateways.GetN()
-                  << " gatewayGslBaseIndex=" << gatewayGslBaseIndex
+                  << " tsnGatewayGslBaseIndex=" << tsnGatewayGslBaseIndex
+                  << " dgmGatewayGslBaseIndex=" << dgmGatewayGslBaseIndex
                   << std::endl;
         for (uint32_t gatewayIndex = 0; gatewayIndex < gateways.GetN(); ++gatewayIndex)
         {
-            const uint32_t devIndex = gatewayGslBaseIndex + gatewayIndex;
+            const uint32_t devIndex = dgmGatewayGslBaseIndex + gatewayIndex;
             Ptr<GSLNetDevice> gatewayGslDevice =
                 devIndex < gsl.GetN() ? DynamicCast<GSLNetDevice>(gsl.Get(devIndex)) : nullptr;
             if (!gatewayGslDevice)
@@ -9543,7 +10107,7 @@ main(int argc, char* argv[])
     // 新增 TSN-DGM 跨星座 ISL，使两个星座在 OSPF 控制平面中形成连通图。
     // 采用确定性锚点：每颗 TSN 卫星连接一颗 DGM 卫星，DGM 锚点均匀落在 DGM 星座中。
     PointToPointHelper crossConstellationP2p;
-    crossConstellationP2p.SetDeviceAttribute("DataRate", DataRateValue(DataRate("1Gbps")));
+    crossConstellationP2p.SetDeviceAttribute("DataRate", DataRateValue(DataRate("300Mbps")));
     crossConstellationP2p.SetChannelAttribute("Delay", TimeValue(MilliSeconds(10)));
     NetDeviceContainer isl_TSN_DGM;
     const uint32_t crossLinkCount =
@@ -9579,6 +10143,53 @@ main(int argc, char* argv[])
     Ipv4AddressHelper address;
     address.SetBase("10.1.0.0", "255.255.0.0");
     Ipv4InterfaceContainer gslIf = userMgr.AssignGSLIp(gsl, address);
+
+    g_preferredGroundDestinationIpv4.clear();
+    {
+        constexpr uint32_t kGslPortsPerSatellite = 6;
+        const uint32_t tsnGatewayGslBaseIndex =
+            satellites_TSN.GetN() * kGslPortsPerSatellite + users.GetN();
+        const uint32_t dgmGslBaseIndex =
+            tsnGatewayGslBaseIndex + gateways.GetN();
+        const uint32_t dgmGatewayGslBaseIndex =
+            dgmGslBaseIndex + satellites_DGM.GetN() * kGslPortsPerSatellite;
+
+        uint32_t gatewayOverrideCount = 0;
+        uint32_t gatewayOverrideFailedCount = 0;
+        for (uint32_t gatewayIndex = 0; gatewayIndex < gateways.GetN(); ++gatewayIndex)
+        {
+            Ptr<Node> gatewayNode = gateways.Get(gatewayIndex);
+            Ptr<NetDevice> dgmGatewayDevice =
+                (dgmGatewayGslBaseIndex + gatewayIndex < gsl.GetN())
+                    ? gsl.Get(dgmGatewayGslBaseIndex + gatewayIndex)
+                    : nullptr;
+
+            Ipv4Address dgmFacingGatewayIp;
+            if (GetIpv4AddressForDevice(gatewayNode, dgmGatewayDevice, dgmFacingGatewayIp))
+            {
+                g_preferredGroundDestinationIpv4[gatewayNode->GetId()] = dgmFacingGatewayIp;
+                ++gatewayOverrideCount;
+                std::cout << "[GSL接入范围] gateway preferred DGM-facing IP override"
+                          << " gatewayIndex=" << gatewayIndex
+                          << " gatewayNodeId=" << gatewayNode->GetId()
+                          << " gslDeviceIndex=" << (dgmGatewayGslBaseIndex + gatewayIndex)
+                          << " preferredIp=" << dgmFacingGatewayIp << std::endl;
+            }
+            else
+            {
+                ++gatewayOverrideFailedCount;
+                std::cout << "[GSL接入范围] gateway preferred DGM-facing IP override failed"
+                          << " gatewayIndex=" << gatewayIndex
+                          << " gslDeviceIndex=" << (dgmGatewayGslBaseIndex + gatewayIndex)
+                          << std::endl;
+            }
+        }
+
+        std::cout << "[GSL接入范围] gatewayPreferredDestinationIpOverrides="
+                  << gatewayOverrideCount
+                  << " failed=" << gatewayOverrideFailedCount << std::endl;
+    }
+
     address.SetBase("100.1.0.0", "255.255.0.0");
     Ipv4InterfaceContainer gnlIf = userMgr.AssignGNLIp(gnl, address);
     address.SetBase("192.1.0.0", "255.255.0.0");
@@ -9764,16 +10375,43 @@ main(int argc, char* argv[])
     }
 
     const uint32_t estimatedNormalBusinessCount = dgmSourceSatelliteCount;
-    const uint32_t estimatedHighPriorityBusinessCount = dgmSourceSatelliteCount;
+    const uint32_t estimatedHighPriorityBusinessCount = 2;
     businessesExt.reserve(estimatedNormalBusinessCount + estimatedHighPriorityBusinessCount);
     businessWindows.reserve(estimatedNormalBusinessCount + estimatedHighPriorityBusinessCount);
+
+    if (userCount == 0)
+    {
+        std::cerr << "无法创建高优先级用户目的业务: 用户数量 userCount=0" << std::endl;
+        return 1;
+    }
+    if (highPrioritySourceDgmLocalIndex >= dgmSourceSatelliteCount)
+    {
+        std::cerr << "无法创建高优先级业务: highPrioritySourceDgmLocalIndex="
+                  << highPrioritySourceDgmLocalIndex
+                  << " 超出DGM卫星数量 dgmSourceSatelliteCount="
+                  << dgmSourceSatelliteCount << std::endl;
+        return 1;
+    }
+    if (highPriorityGatewayIndex >= gatewayCount)
+    {
+        std::cerr << "无法创建高优先级地面站目的业务: highPriorityGatewayIndex="
+                  << highPriorityGatewayIndex
+                  << " 超出信关站数量 gatewayCount=" << gatewayCount << std::endl;
+        return 1;
+    }
+    if (highPriorityUserIndex >= userCount)
+    {
+        std::cerr << "无法创建高优先级用户目的业务: highPriorityUserIndex="
+                  << highPriorityUserIndex
+                  << " 超出用户数量 userCount=" << userCount << std::endl;
+        return 1;
+    }
 
     uint32_t normalCreated = 0;
     uint32_t highCreated = 0;
     uint32_t nextBusinessId = 0;
 
-    // 固定速率发包业务模型：每颗 DGM 卫星同时创建1条普通UDP业务和1条高优先级业务。
-    // 两类业务共用同一个发包时间窗 [businessTrafficStartSeconds, businessTrafficStopSeconds)。
+    // 普通业务：每颗 DGM 卫星创建1条普通UDP业务，均发往信关站，共300条。
     for (uint32_t dgmLocalIndex = 0; dgmLocalIndex < dgmSourceSatelliteCount; ++dgmLocalIndex)
     {
         const int sourceSatelliteIndex =
@@ -9800,27 +10438,55 @@ main(int argc, char* argv[])
         businessesExt.push_back(normalBusinessItem);
         businessWindows.emplace_back(businessTrafficStartSeconds, businessTrafficStopSeconds);
         ++normalCreated;
-
-        const uint32_t highBusinessId = nextBusinessId++;
-        BusinessExt highBusinessItem = {
-            static_cast<int>(highBusinessId),       // FlowID
-            static_cast<int>(highBusinessId),       // BusinessID
-            sourceSatelliteIndex,                   // 源节点：同一颗DGM卫星
-            destinationGatewayIndex,                // 目的节点：同一映射信关站
-            highPriorityRequiredBandwidthMbps,      // RequiredBandwidth Mbps = highPriorityTrafficRateKbps / 1000
-            20.0,                                   // Weight
-            0.0,                                    // UplinkRatio
-            0.0,                                    // DownlinkRatio
-            UserToGateway,                          // Type
-            HighPriority,                           // MajorType
-            0,                                      // QoSLevel
-            Command,                                // Subtype
-            -1                                      // PairID
-        };
-        businessesExt.push_back(highBusinessItem);
-        businessWindows.emplace_back(businessTrafficStartSeconds, businessTrafficStopSeconds);
-        ++highCreated;
     }
+
+    // 高优先级业务：同一颗 DGM 源星同时产生2条100Mbps业务。
+    const int highPrioritySourceSatelliteIndex =
+        static_cast<int>(satellites_DGM.Get(highPrioritySourceDgmLocalIndex)->GetId());
+    const int highPriorityGatewayDestinationIndex =
+        static_cast<int>(gatewayStartIndex + highPriorityGatewayIndex);
+    const int highPriorityUserDestinationIndex =
+        static_cast<int>(satelliteCount + highPriorityUserIndex);
+
+    const uint32_t highGatewayBusinessId = nextBusinessId++;
+    BusinessExt highGatewayBusinessItem = {
+        static_cast<int>(highGatewayBusinessId),     // FlowID
+        static_cast<int>(highGatewayBusinessId),     // BusinessID
+        highPrioritySourceSatelliteIndex,            // 源节点：指定DGM卫星
+        highPriorityGatewayDestinationIndex,         // 目的节点：指定信关站
+        highPriorityRequiredBandwidthMbps,           // RequiredBandwidth Mbps = highPriorityTrafficRateKbps / 1000
+        20.0,                                        // Weight
+        0.0,                                         // UplinkRatio
+        0.0,                                         // DownlinkRatio
+        UserToGateway,                               // Type
+        HighPriority,                                // MajorType
+        0,                                           // QoSLevel
+        Command,                                     // Subtype
+        -1                                           // PairID
+    };
+    businessesExt.push_back(highGatewayBusinessItem);
+    businessWindows.emplace_back(businessTrafficStartSeconds, businessTrafficStopSeconds);
+    ++highCreated;
+
+    const uint32_t highUserBusinessId = nextBusinessId++;
+    BusinessExt highUserBusinessItem = {
+        static_cast<int>(highUserBusinessId),        // FlowID
+        static_cast<int>(highUserBusinessId),        // BusinessID
+        highPrioritySourceSatelliteIndex,            // 源节点：与第1条高优先级业务相同的DGM卫星
+        highPriorityUserDestinationIndex,            // 目的节点：指定用户
+        highPriorityRequiredBandwidthMbps,           // RequiredBandwidth Mbps = highPriorityTrafficRateKbps / 1000
+        20.0,                                        // Weight
+        0.0,                                         // UplinkRatio
+        0.0,                                         // DownlinkRatio
+        UserToGateway,                               // Type：InstallMixedBusinessApplications不依赖该字段区分目的类型
+        HighPriority,                                // MajorType
+        0,                                           // QoSLevel
+        Command,                                     // Subtype
+        -1                                           // PairID
+    };
+    businessesExt.push_back(highUserBusinessItem);
+    businessWindows.emplace_back(businessTrafficStartSeconds, businessTrafficStopSeconds);
+    ++highCreated;
 
     std::ofstream taskModelOut(dirName / "multi_fixed_rate_business_model.txt",
                                std::ios::out | std::ios::trunc);
@@ -9950,8 +10616,88 @@ main(int argc, char* argv[])
     std::cout << "TSN星座OSPF图构建完成，包含 " << allNodes_vector[0].GetN()
               << " 颗卫星" << std::endl;
 
+    // TSN可以接入地面站和用户：这里保证所有用户都被接入TSN图。
+    // 原始可见性已经映射的用户保持不变；未映射用户补接到最近TSN卫星。
+    // DGM图仍使用 emptyUsersForDgmAccess，不生成DGM-用户接入映射。
+    {
+        const uint32_t initialTsnUserMappings =
+            static_cast<uint32_t>(graph_TSN.GetUserToSatelliteMap().size());
+        uint32_t fallbackNearestTsnUserMappings = 0;
+        uint32_t fallbackFailedTsnUserMappings = 0;
+
+        for (uint32_t userIndex = 0; userIndex < users.GetN(); ++userIndex)
+        {
+            Ptr<Node> userNode = users.Get(userIndex);
+            if (!userNode)
+            {
+                ++fallbackFailedTsnUserMappings;
+                continue;
+            }
+
+            const int userNodeId = static_cast<int>(userNode->GetId());
+            if (graph_TSN.GetUserToSatelliteMap().find(userNodeId) !=
+                graph_TSN.GetUserToSatelliteMap().end())
+            {
+                continue;
+            }
+
+            Ptr<MobilityModel> userMobility = userNode->GetObject<MobilityModel>();
+            if (!userMobility)
+            {
+                ++fallbackFailedTsnUserMappings;
+                continue;
+            }
+
+            int bestTsnSatNodeId = -1;
+            double bestDistance = std::numeric_limits<double>::infinity();
+            const Vector3D userPosition = userMobility->GetPosition();
+
+            for (uint32_t tsnIndex = 0; tsnIndex < satellites_TSN.GetN(); ++tsnIndex)
+            {
+                Ptr<Node> tsnSatellite = satellites_TSN.Get(tsnIndex);
+                if (!tsnSatellite)
+                {
+                    continue;
+                }
+
+                Ptr<SatellitePositionMobilityModel> satMobility =
+                    tsnSatellite->GetObject<SatellitePositionMobilityModel>();
+                if (!satMobility)
+                {
+                    continue;
+                }
+
+                const double distance = Magnitude(satMobility->GetPosition() - userPosition);
+                if (distance < bestDistance)
+                {
+                    bestDistance = distance;
+                    bestTsnSatNodeId = static_cast<int>(tsnSatellite->GetId());
+                }
+            }
+
+            if (bestTsnSatNodeId < 0 || !std::isfinite(bestDistance))
+            {
+                ++fallbackFailedTsnUserMappings;
+                continue;
+            }
+
+            graph_TSN.addEdge(bestTsnSatNodeId, userNodeId, bestDistance);
+            graph_TSN.addEdge(userNodeId, bestTsnSatNodeId, bestDistance);
+            graph_TSN.UserToSatelliteMap[userNodeId] = bestTsnSatNodeId;
+            ++fallbackNearestTsnUserMappings;
+        }
+
+        std::cout << "[TSN用户接入图] initialUserMappings=" << initialTsnUserMappings
+                  << " fallbackNearestTsnUserMappings=" << fallbackNearestTsnUserMappings
+                  << " fallbackFailedTsnUserMappings=" << fallbackFailedTsnUserMappings
+                  << " finalUserMappings=" << graph_TSN.GetUserToSatelliteMap().size()
+                  << " requiredUsers=" << users.GetN()
+                  << " dgmUserAccessAllowed=false"
+                  << std::endl;
+    }
+
     Graph graph_DGM = GenerateGraphDGM(allNodes_vector[1],
-                                       allNodes_vector[2],
+                                       emptyUsersForDgmAccess,
                                        allNodes_vector[3],
                                        allNodes_vector[4],
                                        DGM);
@@ -9970,9 +10716,12 @@ main(int argc, char* argv[])
       {
           UserToSatelliteMap[userNodeId] = satNodeId;
       }
-      for (const auto& [userNodeId, satNodeId] : graph_DGM.GetUserToSatelliteMap())
+      const uint32_t suppressedDgmUserMappings =
+          static_cast<uint32_t>(graph_DGM.GetUserToSatelliteMap().size());
+      if (suppressedDgmUserMappings != 0)
       {
-          UserToSatelliteMap[userNodeId] = satNodeId;
+          std::cout << "[GSL接入范围] 已屏蔽DGM用户映射 suppressedDgmUserMappings="
+                    << suppressedDgmUserMappings << std::endl;
       }
 
       GatewayToSatelliteMap.clear();
@@ -10193,6 +10942,27 @@ main(int argc, char* argv[])
     WriteMrSourceRouteFixSummary(dirName / "mr_source_route_fix_summary.txt",
                                  targetMrSourceRouting,
                                  targetMrSourceRoutingInstalled);
+
+    HighPriorityUserSourceRouteInstallSummary highPriorityUserSourceRouteSummary;
+    if (!enableMrRsvp)
+    {
+        highPriorityUserSourceRouteSummary =
+            InstallHighPrioritySourceFlowRoutes(allNodes,
+                                                satellites_TSN,
+                                                mixedApps.highPriorityFlows,
+                                                satelliteCount,
+                                                userCount,
+                                                false);
+    }
+    else
+    {
+        std::cout << "[高优先级用户源端路由] enableMrRsvp=true，等待MR-RSVP显式数据面刷新后"
+                  << "按已安装pathId为用户目的MR子流安装源端专用路由。" << std::endl;
+    }
+    WriteHighPriorityUserSourceRouteSummary(
+        dirName / "fifo_high_priority_user_source_route_summary.txt",
+        highPriorityUserSourceRouteSummary,
+        !enableMrRsvp);
 
 
     // [SCHEDULED-LINK-FAILURE] OSPF 应用启动后，按统一概率调度 ISL 链路周期性断开与恢复。
@@ -10421,7 +11191,8 @@ main(int argc, char* argv[])
           return 1;
       }
 
-    uint32_t unsupportedUserDestinations = 0;
+    uint32_t unsupportedNormalUserDestinations = 0;
+    uint32_t allowedHighPriorityUserDestinations = 0;
     uint32_t unsupportedGroundSources = 0;
     for (const auto& business : businessesExt)
     {
@@ -10429,18 +11200,30 @@ main(int argc, char* argv[])
         {
             ++unsupportedGroundSources;
         }
-        if (business.DestinationUserID >= static_cast<int>(satellites.GetN()) &&
+        const bool destinationIsUser =
+            business.DestinationUserID >= static_cast<int>(satellites.GetN()) &&
             business.DestinationUserID <
-                static_cast<int>(satellites.GetN() + users.GetN()))
+                static_cast<int>(satellites.GetN() + users.GetN());
+        if (destinationIsUser && business.MajorType == HighPriority)
         {
-            ++unsupportedUserDestinations;
+            ++allowedHighPriorityUserDestinations;
+        }
+        else if (destinationIsUser)
+        {
+            ++unsupportedNormalUserDestinations;
         }
     }
-    if (unsupportedUserDestinations != 0)
+    if (unsupportedNormalUserDestinations != 0)
     {
-        std::cerr << "当前 full satellite FIB 初始版本不覆盖用户目的节点，检测到 "
-                  << unsupportedUserDestinations << " 条用户目的业务。" << std::endl;
+        std::cerr << "当前场景只允许高优先级业务以用户为目的节点，检测到 "
+                  << unsupportedNormalUserDestinations << " 条普通用户目的业务。" << std::endl;
         return 1;
+    }
+    if (allowedHighPriorityUserDestinations != 0)
+    {
+        std::cout << "[业务模型] 允许高优先级用户目的业务数量 allowedHighPriorityUserDestinations="
+                  << allowedHighPriorityUserDestinations
+                  << "，后续将由用户接入卫星路由补齐逻辑承载。" << std::endl;
     }
     if (unsupportedGroundSources != 0)
     {
@@ -10453,8 +11236,20 @@ main(int argc, char* argv[])
     // full-FIB 与 MR-RSVP 显式数据面流表都通过 SetFlowTable 下发到这些设备。
     NetDeviceContainer switches = CollectSatelliteSwitchDevicesInSatelliteOrder(satellites);
     const auto gatewayAttachments = BuildGatewayAttachmentInfo(gateways, GatewayToSatelliteMap);
+    const auto userAttachments = BuildUserAttachmentInfo(users, UserToSatelliteMap);
     auto fullFibResult = BuildFullSatelliteFibFromBridgeTable(
-        satellites, gateways, bridgeTable, GatewayToSatelliteMap, gatewayAttachments);
+        satellites,
+        gateways,
+        users,
+        bridgeTable,
+        GatewayToSatelliteMap,
+        UserToSatelliteMap,
+        gatewayAttachments,
+        userAttachments);
+    std::cout << "[full-FIB] gatewayProjectionEntries=" << fullFibResult.gatewayProjectionEntries
+              << " gatewayProjectionSkipped=" << fullFibResult.gatewayProjectionSkipped
+              << " userProjectionEntries=" << fullFibResult.userProjectionEntries
+              << " userProjectionSkipped=" << fullFibResult.userProjectionSkipped << std::endl;
     if (enableMrRsvp)
     {
         RefreshHighPriorityMrDataPlaneFromExplicitPaths(
@@ -10465,6 +11260,17 @@ main(int argc, char* argv[])
             fullFibResult.satelliteFlowtables,
             dirName / "multi_high_priority_mr_rsvp_dataplane_refresh.txt",
             allowTopologyFallbackMrPaths);
+        HighPriorityUserSourceRouteInstallSummary mrUserSourceRouteSummary =
+            InstallHighPrioritySourceFlowRoutes(allNodes,
+                                                satellites_TSN,
+                                                mixedApps.highPriorityFlows,
+                                                satelliteCount,
+                                                userCount,
+                                                true);
+        WriteHighPriorityUserSourceRouteSummary(
+            dirName / "mr_high_priority_user_source_route_summary.txt",
+            mrUserSourceRouteSummary,
+            true);
         WriteHighPriorityMrRsvpInstallSummary(dirName / "multi_high_priority_mr_rsvp_install_summary.txt",
                                               rsvpQosState,
                                               mixedApps.highPriorityFlows,
@@ -10640,7 +11446,8 @@ main(int argc, char* argv[])
              &rsvpQosState,
              &gatewayAttachments,
              dirName,
-             allowTopologyFallbackMrPaths](const std::string& state,
+             allowTopologyFallbackMrPaths,
+             userAttachments](const std::string& state,
                                   double eventTimeSeconds,
                                   uint32_t nodeId,
                                   uint32_t ifIndex) {
@@ -10705,6 +11512,7 @@ main(int argc, char* argv[])
                             &gatewayAttachments,
                             dirName,
                             allowTopologyFallbackMrPaths,
+                            userAttachments,
                             probeFn]() mutable {
                     if (epoch != linkEventRefreshRuntime->latestEpoch)
                     {
@@ -10810,9 +11618,12 @@ main(int argc, char* argv[])
                         auto refreshedFibResult = BuildFullSatelliteFibFromBridgeTable(
                             satellites,
                             gateways,
+                            users,
                             bridgeTable,
                             GatewayToSatelliteMap,
-                            gatewayAttachments);
+                            UserToSatelliteMap,
+                            gatewayAttachments,
+                            userAttachments);
                         const uint64_t refreshedFlowtableHash =
                             HashSatelliteFlowtables(refreshedFibResult.satelliteFlowtables);
                         if (refreshedFlowtableHash ==
@@ -11053,10 +11864,6 @@ main(int argc, char* argv[])
         WriteHighPriorityMrRsvpQosDiagnosis(dirName / "multi_high_priority_mr_rsvp_qos_diagnosis.txt",
                                                   mixedApps.highPriorityFlows,
                                                   rsvpQosState);
-        WriteHighPriorityForwardTrace(
-            dirName / "multi_high_priority_forward_trace.csv",
-            dirName / "multi_high_priority_forward_trace_summary.txt",
-            g_highPriorityForwardTraceRecords);
         WriteHighPriorityQdiscQueueTrace(
             dirName / "multi_high_priority_qdisc_queue_trace.csv",
             dirName / "multi_high_priority_qdisc_queue_trace_summary.txt",
@@ -11067,6 +11874,11 @@ main(int argc, char* argv[])
         std::cout << "[MR-RSVP关闭] 未安装RSVP QoS状态，跳过 high_priority_mr_rsvp_qos_diagnosis.txt"
                   << std::endl;
     }
+
+    WriteHighPriorityForwardTrace(
+        dirName / "multi_high_priority_forward_trace.csv",
+        dirName / "multi_high_priority_forward_trace_summary.txt",
+        g_highPriorityForwardTraceRecords);
 
     std::cout << "端到端每流业务统计CSV: " << e2eFlowCsvPath.string() << std::endl;
     PrintTrafficClassSummary(twoClassStats.highPriorityRsvp);

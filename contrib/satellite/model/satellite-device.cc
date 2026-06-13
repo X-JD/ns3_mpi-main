@@ -842,6 +842,70 @@ satelliteNetDevice::SearchRoute(Ptr<Packet> packet)
                                          << " outport=" << outport
                                          << " gw=" << gw);
 
+    if (m_forwardTraceCallback)
+    {
+        uint32_t sequence = 0;
+        const bool hasSequence = TryGetPacketSequence(packet, sequence);
+        const auto debugMatch = m_flowTable->LookupFlowForDebug(dstIp, flowId, true);
+
+        std::string action = "unknown";
+        std::string reason = "unknown";
+        if (outport >= 0)
+        {
+            action = "forward";
+            reason = debugMatch.matched ? "search_route_matched_flow_entry"
+                                        : "search_route_forward_without_debug_match";
+        }
+        else if (outport == -1)
+        {
+            action = "drop";
+            reason = "search_route_matched_drop_rule";
+        }
+        else if (outport == -3)
+        {
+            action = "change";
+            reason = "search_route_matched_change_rule";
+        }
+        else if (outport == -4)
+        {
+            action = "drop";
+            reason = "search_route_old_flow_blocked_on_satellite_downlink";
+        }
+        else if (outport == -100)
+        {
+            action = "drop";
+            reason = "search_route_no_matching_flow_entry";
+        }
+        else
+        {
+            action = "drop";
+            reason = "search_route_unknown_negative_outport";
+        }
+
+        ForwardDecisionTrace trace;
+        trace.timeSeconds = Simulator::Now().GetSeconds();
+        trace.packetUid = packet ? packet->GetUid() : 0;
+        trace.flowId = flowId;
+        trace.hasFlowTag = (flowId != 9999999);
+        trace.sequence = sequence;
+        trace.hasSequence = hasSequence;
+        trace.currentNodeId = m_node ? m_node->GetId() : UINT32_MAX;
+        trace.srcIp = srcIp;
+        trace.dstIp = dstIp;
+        trace.matched = debugMatch.matched;
+        trace.matchedByFlowId = debugMatch.matchedByFlowId;
+        trace.matchedFromOldTable = debugMatch.fromOldTable;
+        trace.blockedOldSatelliteDownlink = debugMatch.blockedOldSatelliteDownlink;
+        trace.matchedKey = debugMatch.matchedKey;
+        trace.action = action;
+        trace.outputPort = outport;
+        trace.outNodeIndex = debugMatch.matched ? debugMatch.entry.outNodeIndex : -1;
+        trace.nextHopIp = (outport >= 0) ? gw : (debugMatch.matched ? debugMatch.entry.gwIp
+                                                                   : Ipv4Address::GetZero());
+        trace.reason = reason;
+        m_forwardTraceCallback(trace);
+    }
+
     if (outport >= 0)
     {
         Ptr<Ipv4Route> route = Create<Ipv4Route>();
