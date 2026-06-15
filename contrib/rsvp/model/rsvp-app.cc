@@ -1242,6 +1242,134 @@ RsvpApp::CleanupMrPathsForSession(uint32_t baseSessionId, uint32_t groupId)
     m_mrInstallAttemptedKeys.erase(installKey);
 }
 
+std::vector<uint32_t>
+RsvpApp::CollectMrGroupIdsForBaseSession(uint32_t baseSessionId, uint32_t mrGroupId) const
+{
+    std::vector<uint32_t> groupIds;
+    auto addGroupId = [&groupIds](uint32_t groupId) {
+        if (groupId == 0)
+        {
+            return;
+        }
+        if (std::find(groupIds.begin(), groupIds.end(), groupId) == groupIds.end())
+        {
+            groupIds.push_back(groupId);
+        }
+    };
+
+    if (baseSessionId == 0)
+    {
+        return groupIds;
+    }
+    if (mrGroupId != 0)
+    {
+        addGroupId(mrGroupId);
+        return groupIds;
+    }
+
+    for (const auto& entry : m_mrInstalledPathIdsBySessionGroup)
+    {
+        const uint32_t entryBaseSessionId = static_cast<uint32_t>(entry.first >> 32);
+        const uint32_t entryGroupId = static_cast<uint32_t>(entry.first & 0xFFFFFFFFu);
+        if (entryBaseSessionId == baseSessionId)
+        {
+            addGroupId(entryGroupId);
+        }
+    }
+    for (uint64_t key : m_mrInstallAttemptedKeys)
+    {
+        const uint32_t entryBaseSessionId = static_cast<uint32_t>(key >> 32);
+        const uint32_t entryGroupId = static_cast<uint32_t>(key & 0xFFFFFFFFu);
+        if (entryBaseSessionId == baseSessionId)
+        {
+            addGroupId(entryGroupId);
+        }
+    }
+    for (const auto& state : m_pathStates)
+    {
+        if (state.mrEnabled && state.baseSessionId == baseSessionId)
+        {
+            addGroupId(state.mrGroupId);
+        }
+    }
+    for (const auto& state : m_resvStates)
+    {
+        if (state.mrEnabled && state.baseSessionId == baseSessionId)
+        {
+            addGroupId(state.mrGroupId);
+        }
+    }
+
+    if (groupIds.empty())
+    {
+        addGroupId(m_mrGroupId);
+    }
+    std::sort(groupIds.begin(), groupIds.end());
+    return groupIds;
+}
+
+void
+RsvpApp::ClearInstalledMrPathsForSession(uint32_t baseSessionId, uint32_t mrGroupId)
+{
+    NS_LOG_INFO(NowString() << " [RsvpApp] ClearInstalledMrPathsForSession baseSessionId="
+                            << baseSessionId << " mrGroupId=" << mrGroupId);
+    if (baseSessionId == 0)
+    {
+        return;
+    }
+
+    const auto groupIds = CollectMrGroupIdsForBaseSession(baseSessionId, mrGroupId);
+    for (uint32_t groupId : groupIds)
+    {
+        CleanupMrPathsForSession(baseSessionId, groupId);
+    }
+}
+
+void
+RsvpApp::RemoveSession(uint32_t baseSessionId, uint32_t mrGroupId)
+{
+    NS_LOG_INFO(NowString() << " [RsvpApp] RemoveSession baseSessionId=" << baseSessionId
+                            << " mrGroupId=" << mrGroupId);
+    if (baseSessionId == 0)
+    {
+        return;
+    }
+
+    const auto groupIds = CollectMrGroupIdsForBaseSession(baseSessionId, mrGroupId);
+
+    std::vector<uint32_t> sessionIds;
+    sessionIds.push_back(baseSessionId);
+    for (uint32_t pathId = 1u; pathId <= 3u; ++pathId)
+    {
+        sessionIds.push_back(MakeMrSubSessionId(baseSessionId, pathId));
+    }
+
+    for (uint32_t sessionId : sessionIds)
+    {
+        StopPathRefresh(sessionId);
+        ReleaseSessionState(sessionId, true);
+        EraseSessionId(m_establishedReservations, sessionId);
+        EraseSessionId(m_receivedResvErrSessions, sessionId);
+        EraseSessionId(m_autoTeardownSessions, sessionId);
+        m_senderSessions.erase(sessionId);
+        m_receiverReservations.erase(sessionId);
+        if (m_qosForwarder)
+        {
+            m_qosForwarder->RemoveProtectedSession(sessionId);
+            m_qosForwarder->UnregisterSessionReceiver(sessionId);
+        }
+        if (m_qosState)
+        {
+            m_qosState->RemoveReservation(sessionId);
+        }
+    }
+
+    for (uint32_t groupId : groupIds)
+    {
+        CleanupMrPathsForSession(baseSessionId, groupId);
+    }
+}
+
 bool
 RsvpApp::BuildAndInstallMrPathsFromRouteProvider(uint32_t baseSessionId,
                                                  uint32_t groupId,

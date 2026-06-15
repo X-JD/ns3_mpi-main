@@ -285,6 +285,8 @@ class RsvpApp : public Application
                                  uint32_t pathId,
                                  Ipv4Address downstreamNextHop);
     bool ReinstallMrPathsForSession(uint32_t baseSessionId, uint32_t groupId = 0);
+    void RemoveSession(uint32_t baseSessionId, uint32_t mrGroupId = 0);
+    void ClearInstalledMrPathsForSession(uint32_t baseSessionId, uint32_t mrGroupId = 0);
 
   protected:
     void DoDispose() override;
@@ -389,6 +391,8 @@ class RsvpApp : public Application
                                uint32_t groupId,
                                const std::vector<uint32_t>& pathIds);
     void CleanupMrPathsForSession(uint32_t baseSessionId, uint32_t groupId = 0);
+    std::vector<uint32_t> CollectMrGroupIdsForBaseSession(uint32_t baseSessionId,
+                                                          uint32_t mrGroupId) const;
     std::string NowString() const;
 
     bool m_running;

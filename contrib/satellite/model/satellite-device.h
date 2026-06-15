@@ -106,7 +106,7 @@ class satelliteNetDevice : public NetDevice
     Address GetMulticast(Ipv6Address addr) const override;
     std::vector<std::pair<Ipv4Address, Mac48Address>> m_ip2mac;
     void SetIp2MacMappings(std::vector<std::pair<Ipv4Address, Mac48Address>> ip2mac);
-    void RunThroughFlowTable(Ptr<Packet> packet);
+    bool RunThroughFlowTable(Ptr<Packet> packet);
     Ptr<Ipv4Route> SearchRoute(Ptr<Packet> packet);
     int32_t LookupPortIndexForNetDevice(Ptr<NetDevice> dev) const;
 
@@ -126,7 +126,10 @@ class satelliteNetDevice : public NetDevice
                            const Address& dst,
                            PacketType packetType);
 
-    void OutputPacket(Ptr<const Packet> packet, int out_port, Ipv4Address gw);
+    bool OutputPacket(Ptr<const Packet> packet,
+                      int out_port,
+                      Ipv4Address gw,
+                      int expectedNextNodeId = -1);
     Mac48Address LookupNextHopMac(Ipv4Address gw) const;
     void RebuildIp2MacCache() const;
 

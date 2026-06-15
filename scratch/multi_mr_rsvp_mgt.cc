@@ -1,6 +1,7 @@
 #include "ns3/applications-module.h"
 #include "ns3/core-module.h"
 #include "ns3/evaluation-module.h"
+#include "ns3/fd-net-device-module.h"
 #include "ns3/internet-module.h"
 #include "ns3/manager-module.h"
 #include "ns3/network-module.h"
@@ -29,6 +30,7 @@
 #include "ns3/ipv4-list-routing.h"
 #include "ns3/ipv4-route.h"
 #include "ns3/ipv4-header.h"
+#include "ns3/udp-header.h"
 #include "ns3/socket.h"
 #include "ns3/data-rate.h"
 #include "ns3/inet-socket-address.h"
@@ -39,10 +41,13 @@
 
 #include <iostream>
 #include <algorithm>
+#include <arpa/inet.h>
 #include <queue>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cctype>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -4503,6 +4508,2539 @@ struct MixedBusinessApps
     std::vector<HighPriorityRsvpFlowContext> highPriorityFlows;
 };
 
+enum class ExternalMrState
+{
+    DISABLED,
+    WAITING_INSTALL_TIME,
+    IDLE,
+    BUILDING_MR_RSVP,
+    ACTIVE,
+    TEARING_DOWN,
+    FAILED
+};
+
+std::string
+ToString(ExternalMrState state)
+{
+    switch (state)
+    {
+    case ExternalMrState::DISABLED:
+        return "DISABLED";
+    case ExternalMrState::WAITING_INSTALL_TIME:
+        return "WAITING_INSTALL_TIME";
+    case ExternalMrState::IDLE:
+        return "IDLE";
+    case ExternalMrState::BUILDING_MR_RSVP:
+        return "BUILDING_MR_RSVP";
+    case ExternalMrState::ACTIVE:
+        return "ACTIVE";
+    case ExternalMrState::TEARING_DOWN:
+        return "TEARING_DOWN";
+    case ExternalMrState::FAILED:
+        return "FAILED";
+    }
+    return "UNKNOWN";
+}
+
+std::string
+AddressToMac48TextOrNa(const Address& address)
+{
+    if (!Mac48Address::IsMatchingType(address))
+    {
+        return "NA";
+    }
+    std::ostringstream oss;
+    oss << Mac48Address::ConvertFrom(address);
+    return oss.str();
+}
+
+bool
+TryGetMac48Address(const Address& address, Mac48Address& mac)
+{
+    if (!Mac48Address::IsMatchingType(address))
+    {
+        return false;
+    }
+    mac = Mac48Address::ConvertFrom(address);
+    return true;
+}
+
+std::string
+Mac48ToText(const Mac48Address& address)
+{
+    std::ostringstream oss;
+    oss << address;
+    return oss.str();
+}
+
+std::string
+PacketTypeToString(NetDevice::PacketType packetType)
+{
+    switch (packetType)
+    {
+    case NetDevice::PACKET_HOST:
+        return "HOST";
+    case NetDevice::PACKET_BROADCAST:
+        return "BROADCAST";
+    case NetDevice::PACKET_MULTICAST:
+        return "MULTICAST";
+    case NetDevice::PACKET_OTHERHOST:
+        return "OTHERHOST";
+    }
+    return "UNKNOWN";
+}
+
+std::string
+Ipv4ToText(const Ipv4Address& address)
+{
+    std::ostringstream oss;
+    oss << address;
+    return oss.str();
+}
+
+struct ExternalRawIpv4Packet
+{
+    uint64_t globalSeq{1};
+    double ingressTimeSeconds{0.0};
+
+    Ipv4Address originalSrcIp{Ipv4Address::GetZero()};
+    Ipv4Address originalDstIp{Ipv4Address::GetZero()};
+    uint16_t originalSrcPort{0};
+    uint16_t originalDstPort{0};
+
+    std::vector<uint8_t> originalIpv4PacketBytes;
+    std::vector<uint8_t> originalUdpPayloadBytes;
+};
+
+struct ExternalEmuMrRuntime
+{
+    ExternalMrState state{ExternalMrState::DISABLED};
+
+    Ptr<Node> sourceSatelliteNode;
+    Ptr<Node> destinationGatewayNode;
+
+    Ptr<NetDevice> ingressEmuDev;
+    Ptr<NetDevice> egressEmuDev;
+
+    Mac48Address ingressEmuMac;
+    Mac48Address egressEmuMac;
+    Mac48Address egressDstMac;
+
+    Ipv4Address recommendedTargetGroundIp{Ipv4Address::GetAny()};
+    Ipv4Address egressSrcIp{Ipv4Address::GetAny()};
+    Ipv4Address egressDstIp{Ipv4Address::GetAny()};
+    uint16_t egressSrcPortOverride{0};
+    uint16_t egressDstPortOverride{0};
+
+    MixedBusinessApps mixedApps;
+    HighPriorityRsvpFlowContext* externalFlow{nullptr};
+
+    std::deque<ExternalRawIpv4Packet> pendingQueue;
+
+    uint64_t nextGlobalSeq{1};
+
+    uint64_t ingressRxPackets{0};
+    uint64_t ingressAcceptedPackets{0};
+    uint64_t ingressDroppedPackets{0};
+    uint64_t ingressDropDetailedLogCount{0};
+    uint64_t dropNotIpv4{0};
+    uint64_t dropNotUdp{0};
+    uint64_t dropTargetIpMismatch{0};
+    uint64_t dropUdpDstPortMismatch{0};
+    uint64_t dropFrameTooLarge{0};
+    uint64_t dropQueueFull{0};
+
+    uint64_t mrBuildCount{0};
+    uint64_t mrTeardownCount{0};
+    uint64_t mrOriginalTxPackets{0};
+    uint64_t mrReplicaTxPackets{0};
+    uint64_t mrPayloadBuildDropPackets{0};
+    EventId pendingFlushRetryEvent;
+    uint64_t pendingFlushDeferredCount{0};
+    uint64_t groundUniqueRxPackets{0};
+    uint64_t groundInvalidPayloadPackets{0};
+    uint64_t egressTxPackets{0};
+    uint64_t egressTxFailedPackets{0};
+    uint64_t egressBuildFailedPackets{0};
+
+    double lastGroundUniqueRxTimeSeconds{-1.0};
+};
+
+void
+FlushExternalPendingQueueToMr(ExternalEmuMrRuntime* runtime);
+
+void
+ScheduleExternalPendingFlush(ExternalEmuMrRuntime* runtime, Time delay)
+{
+    if (!runtime)
+    {
+        return;
+    }
+    if (runtime->pendingFlushRetryEvent.IsRunning())
+    {
+        return;
+    }
+    runtime->pendingFlushRetryEvent =
+        Simulator::Schedule(delay, &FlushExternalPendingQueueToMr, runtime);
+}
+
+struct ExternalMrBuildContext
+{
+    NodeContainer* allNodes{nullptr};
+    NodeContainer* satellites{nullptr};
+    NodeContainer* gateways{nullptr};
+
+    Ptr<RsvpQosState> qosState;
+
+    std::vector<std::vector<std::string>>* satelliteFlowtables{nullptr};
+    NetDeviceContainer* satelliteSwitches{nullptr};
+    uint32_t satelliteCount{0};
+
+    std::unordered_map<int, std::vector<int>>* externalOspfBusinessPaths{nullptr};
+
+    std::filesystem::path resultsDir;
+    bool allowTopologyFallbackMrPaths{false};
+
+    std::vector<OspfRsvpRouteProvider::OspfAlternateGraphEdge> aggregatedOspfGraphEdges;
+    const OspfReadonlyBridgeHelper::BridgeTable* bridgeTable{nullptr};
+};
+
+void
+RefreshHighPriorityMrDataPlaneFromExplicitPaths(
+    MixedBusinessApps& mixedApps,
+    const std::unordered_map<int, std::vector<int>>& ospfBusinessPaths,
+    NodeContainer& allNodes,
+    Ptr<RsvpQosState> qosState,
+    std::vector<std::vector<std::string>>& satelliteFlowtables,
+    const std::filesystem::path& detailPath,
+    bool allowTopologyFallbackMrPaths);
+
+std::string
+JoinExternalIntPath(const std::vector<int>& path)
+{
+    if (path.empty())
+    {
+        return "none";
+    }
+    std::ostringstream oss;
+    for (size_t i = 0; i < path.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << "->";
+        }
+        oss << path[i];
+    }
+    return oss.str();
+}
+
+std::string
+JoinExternalPathIds(const std::vector<uint32_t>& pathIds)
+{
+    if (pathIds.empty())
+    {
+        return "none";
+    }
+    std::ostringstream oss;
+    for (size_t i = 0; i < pathIds.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << ",";
+        }
+        oss << pathIds[i];
+    }
+    return oss.str();
+}
+
+std::string
+JoinExternalUintPath(const std::vector<uint32_t>& path)
+{
+    if (path.empty())
+    {
+        return "none";
+    }
+    std::ostringstream oss;
+    for (size_t i = 0; i < path.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << "->";
+        }
+        oss << path[i];
+    }
+    return oss.str();
+}
+
+Ptr<Node>
+FindNodeByIdLocal(const NodeContainer& nodes, uint32_t nodeId);
+
+Ptr<TargetMrSourceRoutingProtocol>
+GetOrInstallTargetMrSourceRoutingProtocol(Ptr<Node> node,
+                                          int16_t priority,
+                                          const std::string& reason);
+
+static constexpr uint32_t kExternalMrPayloadMagic = 0x4d475445;
+static constexpr uint16_t kExternalMrPayloadVersion = 1;
+static constexpr uint16_t kExternalMrPayloadHeaderLength = 32;
+
+void
+AppendBe16(std::vector<uint8_t>& out, uint16_t v)
+{
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+    out.push_back(static_cast<uint8_t>(v & 0xffu));
+}
+
+void
+AppendBe32(std::vector<uint8_t>& out, uint32_t v)
+{
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+    out.push_back(static_cast<uint8_t>(v & 0xffu));
+}
+
+void
+AppendBe64(std::vector<uint8_t>& out, uint64_t v)
+{
+    for (int shift = 56; shift >= 0; shift -= 8)
+    {
+        out.push_back(static_cast<uint8_t>((v >> shift) & 0xffull));
+    }
+}
+
+bool
+ReadBe16(const std::vector<uint8_t>& bytes, size_t& offset, uint16_t& out)
+{
+    if (offset + 2 > bytes.size())
+    {
+        return false;
+    }
+    out = (static_cast<uint16_t>(bytes[offset]) << 8) |
+          static_cast<uint16_t>(bytes[offset + 1]);
+    offset += 2;
+    return true;
+}
+
+bool
+ReadBe32(const std::vector<uint8_t>& bytes, size_t& offset, uint32_t& out)
+{
+    if (offset + 4 > bytes.size())
+    {
+        return false;
+    }
+    out = (static_cast<uint32_t>(bytes[offset]) << 24) |
+          (static_cast<uint32_t>(bytes[offset + 1]) << 16) |
+          (static_cast<uint32_t>(bytes[offset + 2]) << 8) |
+          static_cast<uint32_t>(bytes[offset + 3]);
+    offset += 4;
+    return true;
+}
+
+bool
+ReadBe64(const std::vector<uint8_t>& bytes, size_t& offset, uint64_t& out)
+{
+    if (offset + 8 > bytes.size())
+    {
+        return false;
+    }
+    out = 0;
+    for (uint32_t i = 0; i < 8; ++i)
+    {
+        out = (out << 8) | static_cast<uint64_t>(bytes[offset + i]);
+    }
+    offset += 8;
+    return true;
+}
+
+bool
+IsValidIpv4Text(const std::string& text)
+{
+    in_addr addr;
+    return inet_pton(AF_INET, text.c_str(), &addr) == 1;
+}
+
+bool
+IsValidMac48Text(const std::string& text)
+{
+    if (text.size() != 17)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < text.size(); ++i)
+    {
+        if ((i + 1) % 3 == 0)
+        {
+            if (text[i] != ':')
+            {
+                return false;
+            }
+        }
+        else if (!std::isxdigit(static_cast<unsigned char>(text[i])))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+double
+ResolveExternalInstallTimeSeconds(double mgtExternalInstallTimeSeconds,
+                                  double businessTrafficStartSeconds,
+                                  double businessStartOffsetSeconds)
+{
+    if (mgtExternalInstallTimeSeconds >= 0.0)
+    {
+        return mgtExternalInstallTimeSeconds;
+    }
+    if (businessTrafficStartSeconds >= 0.0)
+    {
+        return businessTrafficStartSeconds;
+    }
+    return businessStartOffsetSeconds;
+}
+
+bool
+BuildExternalOspfPrimaryPathForMr(const ExternalEmuMrRuntime& runtime,
+                                  const ExternalMrBuildContext& context,
+                                  uint32_t businessId,
+                                  std::vector<int>& outPath,
+                                  std::string& reason)
+{
+    outPath.clear();
+    if (!runtime.sourceSatelliteNode || !runtime.destinationGatewayNode)
+    {
+        reason = "source_or_destination_node_missing";
+        return false;
+    }
+    if (!context.bridgeTable)
+    {
+        reason = "bridge_table_not_ready";
+        return false;
+    }
+
+    const uint32_t sourceSatId = runtime.sourceSatelliteNode->GetId();
+    const uint32_t gatewayNodeId = runtime.destinationGatewayNode->GetId();
+    auto egressIt = GatewayToSatelliteMap.find(static_cast<int>(gatewayNodeId));
+    if (egressIt == GatewayToSatelliteMap.end() || egressIt->second < 0)
+    {
+        reason = "gateway_to_satellite_mapping_missing";
+        return false;
+    }
+
+    const uint32_t egressSatId = static_cast<uint32_t>(egressIt->second);
+    const uint32_t maxHops = context.satelliteCount == 0 ? 4096u : context.satelliteCount + 8u;
+    auto recovered = OspfReadonlyBridgeHelper::RecoverSatellitePath(*context.bridgeTable,
+                                                                    sourceSatId,
+                                                                    egressSatId,
+                                                                    maxHops);
+    if (!recovered.success || recovered.satellitePath.empty())
+    {
+        reason = "recover_satellite_path_failed businessId=" + std::to_string(businessId) +
+                 " sourceSatId=" + std::to_string(sourceSatId) +
+                 " egressSatId=" + std::to_string(egressSatId) +
+                 " failureReason=" + recovered.failureReason +
+                 " failureDetail=" + recovered.failureDetail;
+        return false;
+    }
+
+    if (recovered.satellitePath.front() != static_cast<int>(sourceSatId))
+    {
+        reason = "recovered_path_source_mismatch";
+        return false;
+    }
+    if (recovered.satellitePath.back() != static_cast<int>(egressSatId))
+    {
+        reason = "recovered_path_egress_mismatch";
+        return false;
+    }
+
+    outPath = recovered.satellitePath;
+    outPath.push_back(static_cast<int>(gatewayNodeId));
+    reason = "source=OspfReadonlyBridgeHelper::RecoverSatellitePath";
+    return true;
+}
+
+bool
+CreateExternalHighPriorityFlow(ExternalEmuMrRuntime& runtime,
+                               uint32_t businessId,
+                               uint32_t flowId,
+                               uint32_t sessionId,
+                               uint32_t mrGroupId,
+                               uint16_t controlPort,
+                               uint16_t dataPort,
+                               uint32_t requestedPathCount,
+                               double reservedBandwidthKbps,
+                               double startSeconds,
+                               double stopSeconds,
+                               std::string& reason)
+{
+    if (!runtime.sourceSatelliteNode || !runtime.destinationGatewayNode)
+    {
+        reason = "source_or_destination_node_missing";
+        return false;
+    }
+
+    Ipv4Address srcAddress = GetFirstNonLoopbackAddressLocal(runtime.sourceSatelliteNode);
+    if (srcAddress == Ipv4Address::GetAny())
+    {
+        reason = "source_ipv4_unavailable";
+        return false;
+    }
+    if (runtime.recommendedTargetGroundIp == Ipv4Address::GetAny() ||
+        runtime.recommendedTargetGroundIp == Ipv4Address::GetZero())
+    {
+        reason = "recommended_target_ground_ip_unavailable";
+        return false;
+    }
+
+    const uint32_t pathCount = std::max<uint32_t>(1u, std::min<uint32_t>(requestedPathCount, 3u));
+    const uint32_t reservedKbps =
+        static_cast<uint32_t>(std::max(1.0, reservedBandwidthKbps));
+
+    auto applyFlowFields = [&](HighPriorityRsvpFlowContext& flow) {
+        flow.businessId = businessId;
+        flow.flowId = flowId;
+        flow.highPriorityIndex = 0;
+        flow.srcNodeId = runtime.sourceSatelliteNode->GetId();
+        flow.dstNodeId = runtime.destinationGatewayNode->GetId();
+        flow.srcAddress = srcAddress;
+        flow.dstAddress = runtime.recommendedTargetGroundIp;
+        flow.sessionId = sessionId;
+        flow.controlPort = controlPort;
+        flow.dataPort = dataPort;
+        flow.mrGroupId = mrGroupId;
+        flow.pathCount = pathCount;
+        flow.reservedBandwidthKbps = reservedKbps;
+        flow.startSeconds = startSeconds;
+        flow.stopSeconds = stopSeconds;
+        flow.packetSizeBytes =
+            g_highPriorityPacketSizeBytes > 0 ? g_highPriorityPacketSizeBytes : 1000u;
+        flow.maxPackets = 0;
+        flow.intervalSeconds = 1.0;
+        flow.deadlineSeconds = std::max(0.0, flow.stopSeconds - flow.startSeconds);
+        flow.installResult.requestedPathCount = flow.pathCount;
+    };
+
+    if (runtime.externalFlow)
+    {
+        HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
+        if (flow.businessId == businessId && flow.flowId == flowId &&
+            flow.sessionId == sessionId && flow.mrGroupId == mrGroupId)
+        {
+            applyFlowFields(flow);
+            reason = "reused_existing_external_flow";
+            return true;
+        }
+        reason = "external_flow_identity_mismatch";
+        return false;
+    }
+
+    for (auto& flow : runtime.mixedApps.highPriorityFlows)
+    {
+        if (flow.businessId == businessId && flow.flowId == flowId &&
+            flow.sessionId == sessionId && flow.mrGroupId == mrGroupId)
+        {
+            runtime.externalFlow = &flow;
+            applyFlowFields(flow);
+            reason = "reused_existing_external_flow";
+            return true;
+        }
+    }
+
+    HighPriorityRsvpFlowContext flow;
+    applyFlowFields(flow);
+
+    runtime.mixedApps.highPriorityFlows.push_back(flow);
+    runtime.externalFlow = &runtime.mixedApps.highPriorityFlows.back();
+    reason = "created";
+    return true;
+}
+
+Ptr<Packet>
+BuildExternalMrPayloadPacket(const ExternalRawIpv4Packet& item, std::string& reason)
+{
+    if (item.originalIpv4PacketBytes.empty())
+    {
+        reason = "original_ipv4_packet_empty";
+        return nullptr;
+    }
+    const uint32_t originalIpv4Length =
+        static_cast<uint32_t>(item.originalIpv4PacketBytes.size());
+    std::vector<uint8_t> bytes;
+    bytes.reserve(kExternalMrPayloadHeaderLength + originalIpv4Length);
+    AppendBe32(bytes, kExternalMrPayloadMagic);
+    AppendBe16(bytes, kExternalMrPayloadVersion);
+    AppendBe16(bytes, kExternalMrPayloadHeaderLength);
+    AppendBe64(bytes, item.globalSeq);
+    AppendBe32(bytes, originalIpv4Length);
+    AppendBe32(bytes, item.originalSrcIp.Get());
+    AppendBe32(bytes, item.originalDstIp.Get());
+    AppendBe16(bytes, item.originalSrcPort);
+    AppendBe16(bytes, item.originalDstPort);
+    bytes.insert(bytes.end(),
+                 item.originalIpv4PacketBytes.begin(),
+                 item.originalIpv4PacketBytes.end());
+    if (bytes.size() != kExternalMrPayloadHeaderLength + originalIpv4Length)
+    {
+        reason = "encoded_length_mismatch";
+        return nullptr;
+    }
+    reason = "ok";
+    return Create<Packet>(bytes.data(), bytes.size());
+}
+
+bool
+ParseExternalMrPayloadPacket(Ptr<const Packet> packet,
+                             ExternalRawIpv4Packet& out,
+                             std::string& reason)
+{
+    if (!packet)
+    {
+        reason = "packet_null";
+        return false;
+    }
+    std::vector<uint8_t> bytes(packet->GetSize());
+    if (!bytes.empty())
+    {
+        packet->CopyData(bytes.data(), bytes.size());
+    }
+    if (bytes.size() < kExternalMrPayloadHeaderLength)
+    {
+        reason = "packet_too_short";
+        return false;
+    }
+
+    size_t offset = 0;
+    uint32_t magic = 0;
+    uint16_t version = 0;
+    uint16_t headerLength = 0;
+    uint64_t globalSeq = 0;
+    uint32_t originalIpv4Length = 0;
+    uint32_t originalSrcIp = 0;
+    uint32_t originalDstIp = 0;
+    uint16_t originalSrcPort = 0;
+    uint16_t originalDstPort = 0;
+    if (!ReadBe32(bytes, offset, magic) ||
+        !ReadBe16(bytes, offset, version) ||
+        !ReadBe16(bytes, offset, headerLength) ||
+        !ReadBe64(bytes, offset, globalSeq) ||
+        !ReadBe32(bytes, offset, originalIpv4Length) ||
+        !ReadBe32(bytes, offset, originalSrcIp) ||
+        !ReadBe32(bytes, offset, originalDstIp) ||
+        !ReadBe16(bytes, offset, originalSrcPort) ||
+        !ReadBe16(bytes, offset, originalDstPort))
+    {
+        reason = "header_read_failed";
+        return false;
+    }
+    if (magic != kExternalMrPayloadMagic)
+    {
+        reason = "magic_mismatch";
+        return false;
+    }
+    if (version != kExternalMrPayloadVersion)
+    {
+        reason = "version_mismatch";
+        return false;
+    }
+    if (headerLength != kExternalMrPayloadHeaderLength)
+    {
+        reason = "header_length_mismatch";
+        return false;
+    }
+    if (bytes.size() < static_cast<size_t>(headerLength) + originalIpv4Length)
+    {
+        reason = "original_ipv4_length_exceeds_payload";
+        return false;
+    }
+
+    out = ExternalRawIpv4Packet{};
+    out.globalSeq = globalSeq;
+    out.ingressTimeSeconds = Simulator::Now().GetSeconds();
+    out.originalSrcIp = Ipv4Address(originalSrcIp);
+    out.originalDstIp = Ipv4Address(originalDstIp);
+    out.originalSrcPort = originalSrcPort;
+    out.originalDstPort = originalDstPort;
+    out.originalIpv4PacketBytes.assign(bytes.begin() + headerLength,
+                                       bytes.begin() + headerLength + originalIpv4Length);
+
+    if (!out.originalIpv4PacketBytes.empty())
+    {
+        Ptr<Packet> ipPacket =
+            Create<Packet>(out.originalIpv4PacketBytes.data(), out.originalIpv4PacketBytes.size());
+        Ipv4Header ipHeader;
+        if (ipPacket->RemoveHeader(ipHeader) != 0 &&
+            ipHeader.GetProtocol() == UdpL4Protocol::PROT_NUMBER)
+        {
+            UdpHeader udpHeader;
+            if (ipPacket->RemoveHeader(udpHeader) != 0)
+            {
+                const uint32_t payloadBytes = ipPacket->GetSize();
+                out.originalUdpPayloadBytes.resize(payloadBytes);
+                if (payloadBytes != 0)
+                {
+                    ipPacket->CopyData(out.originalUdpPayloadBytes.data(), payloadBytes);
+                }
+            }
+        }
+    }
+
+    reason = "ok";
+    return true;
+}
+
+Ptr<Packet>
+BuildExternalEgressUdpPacket(const ExternalRawIpv4Packet& item,
+                             Ipv4Address egressSrcIp,
+                             Ipv4Address egressDstIp,
+                             uint16_t egressSrcPortOverride,
+                             uint16_t egressDstPortOverride,
+                             std::string& reason)
+{
+    const uint16_t srcPort =
+        egressSrcPortOverride != 0 ? egressSrcPortOverride : item.originalDstPort;
+    const uint16_t dstPort =
+        egressDstPortOverride != 0 ? egressDstPortOverride : item.originalSrcPort;
+    if (egressSrcIp == Ipv4Address::GetAny() || egressSrcIp == Ipv4Address::GetZero() ||
+        egressDstIp == Ipv4Address::GetAny() || egressDstIp == Ipv4Address::GetZero())
+    {
+        reason = "egress_ip_unavailable";
+        return nullptr;
+    }
+    if (srcPort == 0 || dstPort == 0)
+    {
+        reason = "egress_port_unavailable";
+        return nullptr;
+    }
+
+    Ptr<Packet> packet = item.originalUdpPayloadBytes.empty()
+                             ? Create<Packet>()
+                             : Create<Packet>(item.originalUdpPayloadBytes.data(),
+                                              item.originalUdpPayloadBytes.size());
+
+    UdpHeader udpHeader;
+    udpHeader.SetSourcePort(srcPort);
+    udpHeader.SetDestinationPort(dstPort);
+    udpHeader.InitializeChecksum(egressSrcIp, egressDstIp, UdpL4Protocol::PROT_NUMBER);
+    packet->AddHeader(udpHeader);
+
+    if (packet->GetSize() > std::numeric_limits<uint16_t>::max())
+    {
+        reason = "ipv4_payload_too_large";
+        return nullptr;
+    }
+
+    Ipv4Header ipHeader;
+    ipHeader.SetSource(egressSrcIp);
+    ipHeader.SetDestination(egressDstIp);
+    ipHeader.SetProtocol(UdpL4Protocol::PROT_NUMBER);
+    ipHeader.SetPayloadSize(static_cast<uint16_t>(packet->GetSize()));
+    ipHeader.SetTtl(64);
+    ipHeader.SetIdentification(0);
+    ipHeader.EnableChecksum();
+    packet->AddHeader(ipHeader);
+
+    reason = "ok";
+    return packet;
+}
+
+bool
+SendExternalEgressPacket(ExternalEmuMrRuntime* runtime,
+                         const ExternalRawIpv4Packet& item,
+                         std::string& reason)
+{
+    if (!runtime)
+    {
+        reason = "runtime_null";
+        return false;
+    }
+    if (!runtime->egressEmuDev)
+    {
+        reason = "egress_emu_device_missing";
+        runtime->egressTxFailedPackets++;
+        return false;
+    }
+    if (runtime->egressSrcIp == Ipv4Address::GetAny() ||
+        runtime->egressSrcIp == Ipv4Address::GetZero() ||
+        runtime->egressDstIp == Ipv4Address::GetAny() ||
+        runtime->egressDstIp == Ipv4Address::GetZero())
+    {
+        reason = "egress_ip_unavailable";
+        runtime->egressBuildFailedPackets++;
+        return false;
+    }
+
+    Ptr<Packet> packet = BuildExternalEgressUdpPacket(item,
+                                                      runtime->egressSrcIp,
+                                                      runtime->egressDstIp,
+                                                      runtime->egressSrcPortOverride,
+                                                      runtime->egressDstPortOverride,
+                                                      reason);
+    if (!packet)
+    {
+        runtime->egressBuildFailedPackets++;
+        return false;
+    }
+
+    const uint16_t srcPort = runtime->egressSrcPortOverride != 0
+                                 ? runtime->egressSrcPortOverride
+                                 : item.originalDstPort;
+    const uint16_t dstPort = runtime->egressDstPortOverride != 0
+                                 ? runtime->egressDstPortOverride
+                                 : item.originalSrcPort;
+    const uint32_t packetBytes = packet->GetSize();
+    const bool ok = runtime->egressEmuDev->Send(packet,
+                                                runtime->egressDstMac,
+                                                Ipv4L3Protocol::PROT_NUMBER);
+    if (ok)
+    {
+        runtime->egressTxPackets++;
+        if (runtime->egressTxPackets <= 10)
+        {
+            std::cout << "[MGT外部回发] tx seq=" << item.globalSeq
+                      << " src=" << runtime->egressSrcIp << ":" << srcPort
+                      << " dst=" << runtime->egressDstIp << ":" << dstPort
+                      << " payloadBytes=" << item.originalUdpPayloadBytes.size()
+                      << " packetBytes=" << packetBytes
+                      << " dstMac=" << runtime->egressDstMac << std::endl;
+        }
+        reason = "ok";
+        return true;
+    }
+
+    runtime->egressTxFailedPackets++;
+    reason = "egress_send_failed";
+    if (runtime->egressTxFailedPackets <= 10)
+    {
+        std::cerr << "[MGT外部回发][WARN] tx failed seq=" << item.globalSeq
+                  << " reason=" << reason << std::endl;
+    }
+    return false;
+}
+
+void
+FlushExternalPendingQueueToMr(ExternalEmuMrRuntime* runtime)
+{
+    if (!runtime || runtime->state != ExternalMrState::ACTIVE)
+    {
+        return;
+    }
+    if (!runtime->externalFlow || !runtime->externalFlow->client)
+    {
+        std::cerr << "[MGT外部MR][WARN] flush skipped reason=external_client_missing" << std::endl;
+        return;
+    }
+
+    while (!runtime->pendingQueue.empty())
+    {
+        const ExternalRawIpv4Packet& item = runtime->pendingQueue.front();
+
+        std::string reason;
+        Ptr<Packet> payload = BuildExternalMrPayloadPacket(item, reason);
+        if (!payload)
+        {
+            runtime->mrPayloadBuildDropPackets++;
+            std::cerr << "[MGT外部MR][WARN] payload build failed seq=" << item.globalSeq
+                      << " reason=" << reason << std::endl;
+            runtime->pendingQueue.pop_front();
+            continue;
+        }
+
+        const uint32_t payloadBytes = payload->GetSize();
+        HighPriorityRsvpFlowContext& flow = *runtime->externalFlow;
+        const uint64_t beforeOriginal = flow.client->GetOriginalTxPackets();
+        const uint64_t beforeReplica = flow.client->GetReplicaTxPackets();
+
+        flow.client->SendExternalPayload(payload, item.globalSeq);
+
+        const uint64_t afterOriginal = flow.client->GetOriginalTxPackets();
+        const uint64_t afterReplica = flow.client->GetReplicaTxPackets();
+        const uint64_t originalDelta = afterOriginal - beforeOriginal;
+        const uint64_t replicaDelta = afterReplica - beforeReplica;
+        if (afterOriginal <= beforeOriginal)
+        {
+            runtime->pendingFlushDeferredCount++;
+            std::cout << "[MGT外部MR][DEFER] seq=" << item.globalSeq
+                      << " reason=client_not_ready_or_send_failed"
+                      << " queueSize=" << runtime->pendingQueue.size()
+                      << " deferredCount=" << runtime->pendingFlushDeferredCount
+                      << std::endl;
+            ScheduleExternalPendingFlush(runtime, MilliSeconds(100));
+            return;
+        }
+
+        runtime->mrOriginalTxPackets += originalDelta;
+        runtime->mrReplicaTxPackets = afterReplica;
+        if (runtime->mrOriginalTxPackets <= 10)
+        {
+            std::cout << "[MGT外部MR] send seq=" << item.globalSeq
+                      << " payloadBytes=" << payloadBytes
+                      << " originalIpv4Bytes=" << item.originalIpv4PacketBytes.size()
+                      << " clientOriginalTxDelta=" << originalDelta
+                      << " clientReplicaTxDelta=" << replicaDelta
+                      << std::endl;
+        }
+        runtime->pendingQueue.pop_front();
+    }
+}
+
+void
+HandleExternalGroundUniquePacket(ExternalEmuMrRuntime* runtime,
+                                 Ptr<const Packet> packet,
+                                 Address from,
+                                 uint32_t sessionId,
+                                 uint32_t flowId,
+                                 uint64_t mrSequence)
+{
+    (void)from;
+    if (!runtime)
+    {
+        return;
+    }
+    runtime->groundUniqueRxPackets++;
+    runtime->lastGroundUniqueRxTimeSeconds = Simulator::Now().GetSeconds();
+
+    ExternalRawIpv4Packet decoded;
+    std::string reason;
+    if (!ParseExternalMrPayloadPacket(packet, decoded, reason))
+    {
+        runtime->groundInvalidPayloadPackets++;
+        if (runtime->groundInvalidPayloadPackets <= 10)
+        {
+            std::cerr << "[MGT外部MR][WARN] ground unique invalid payload"
+                      << " sessionId=" << sessionId
+                      << " flowId=" << flowId
+                      << " mrSequence=" << mrSequence
+                      << " reason=" << reason << std::endl;
+        }
+        return;
+    }
+
+    if (runtime->groundUniqueRxPackets <= 10)
+    {
+        std::cout << "[MGT外部MR] ground unique seq=" << decoded.globalSeq
+                  << " sessionId=" << sessionId
+                  << " flowId=" << flowId
+                  << " mrSequence=" << mrSequence
+                  << " original=" << decoded.originalSrcIp << ":" << decoded.originalSrcPort
+                  << "->" << decoded.originalDstIp << ":" << decoded.originalDstPort
+                  << " originalIpv4Bytes=" << decoded.originalIpv4PacketBytes.size()
+                  << " udpPayloadBytes=" << decoded.originalUdpPayloadBytes.size()
+                  << std::endl;
+    }
+
+    std::string egressReason;
+    if (!SendExternalEgressPacket(runtime, decoded, egressReason) &&
+        (runtime->egressTxFailedPackets + runtime->egressBuildFailedPackets) <= 10)
+    {
+        std::cerr << "[MGT外部回发][WARN] skipped seq=" << decoded.globalSeq
+                  << " reason=" << egressReason << std::endl;
+    }
+}
+
+bool
+InstallExternalMrRsvpApplications(ExternalEmuMrRuntime& runtime,
+                                  ExternalMrBuildContext& context,
+                                  double startSeconds,
+                                  double stopSeconds,
+                                  std::string& reason)
+{
+    if (!context.allNodes)
+    {
+        reason = "all_nodes_not_ready";
+        return false;
+    }
+    if (!runtime.externalFlow)
+    {
+        reason = "external_flow_missing";
+        return false;
+    }
+
+    HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
+    if (flow.client && flow.receiver && flow.senderRsvp && flow.receiverRsvp)
+    {
+        std::cout << "[MGT外部MR] external apps already installed; reuse" << std::endl;
+        reason = "external_apps_already_installed";
+        return true;
+    }
+    if (flow.client || flow.receiver || flow.senderRsvp || flow.receiverRsvp)
+    {
+        reason = "external_apps_partially_installed";
+        return false;
+    }
+
+    Ptr<Node> srcNode = FindNodeByIdLocal(*context.allNodes, flow.srcNodeId);
+    Ptr<Node> dstNode = FindNodeByIdLocal(*context.allNodes, flow.dstNodeId);
+    if (!srcNode || !dstNode)
+    {
+        reason = "source_or_destination_node_missing";
+        return false;
+    }
+
+    Ptr<OspfApp> srcOspf = FindOspfApp(srcNode);
+    if (!srcOspf)
+    {
+        reason = "source_ospf_app_missing";
+        return false;
+    }
+
+    flow.effectiveMode = HighPriorityEffectiveMode::FAILED;
+    flow.installResult.requestedPathCount = flow.pathCount;
+    flow.qosNodeIds.clear();
+    flow.qosNodeIds.insert(flow.srcNodeId);
+    flow.qosNodeIds.insert(flow.dstNodeId);
+    flow.provider = CreateObject<OspfRsvpRouteProvider>();
+    flow.provider->SetNode(srcNode);
+    flow.provider->SetOspfApp(srcOspf);
+    flow.provider->SetAggregatedOspfControlPlaneGraph(context.aggregatedOspfGraphEdges);
+    flow.provider->SetEnableTopologyFallback(context.allowTopologyFallbackMrPaths);
+
+    const uint32_t rsvpCapacityKbps = std::max<uint32_t>(
+        flow.reservedBandwidthKbps * std::max<uint32_t>(1u, flow.pathCount) * 4u,
+        flow.reservedBandwidthKbps + 1u);
+    const double now = Simulator::Now().GetSeconds();
+    const bool runtimeInstall = now > 1e-9;
+    double absoluteStartSeconds = startSeconds;
+    if (absoluteStartSeconds <= now)
+    {
+        absoluteStartSeconds = now + 0.001;
+        std::cerr << "[MGT外部MR][WARN] external apps requested startTime is not in future"
+                  << " requestedStartTime=" << startSeconds
+                  << " now=" << now
+                  << " adjustedStartTime=" << absoluteStartSeconds << std::endl;
+    }
+    const double absoluteStopSeconds = std::max(absoluteStartSeconds + 1.0, stopSeconds);
+    const double startDelaySeconds =
+        runtimeInstall ? std::max(0.001, absoluteStartSeconds - now) : absoluteStartSeconds;
+    const double stopDelaySeconds =
+        runtimeInstall ? std::max(startDelaySeconds + 0.001, absoluteStopSeconds - now)
+                       : absoluteStopSeconds;
+    std::cout << "[MGT外部MR] external apps timing"
+              << " time=" << now
+              << "s runtimeInstall=" << (runtimeInstall ? "true" : "false")
+              << " absoluteStartTime=" << absoluteStartSeconds
+              << "s absoluteStopTime=" << absoluteStopSeconds
+              << "s startDelay=" << startDelaySeconds
+              << "s stopDelay=" << stopDelaySeconds
+              << "s ExternalDrivenMode=true" << std::endl;
+
+    flow.senderRsvp = CreateObject<RsvpApp>();
+    flow.senderRsvp->SetRole(RsvpApp::SENDER);
+    flow.senderRsvp->SetSessionId(flow.sessionId);
+    flow.senderRsvp->SetReceiverAddress(flow.dstAddress);
+    flow.senderRsvp->SetRequestedBandwidth(flow.reservedBandwidthKbps);
+    flow.senderRsvp->SetEnableMrRsvp(true);
+    flow.senderRsvp->SetMrGroupId(flow.mrGroupId);
+    flow.senderRsvp->SetMrTargetPathCount(flow.pathCount);
+    flow.senderRsvp->SetMrMinActivePaths(1);
+    flow.senderRsvp->SetMrStrictPathCount(false);
+    flow.senderRsvp->SetPathRefreshEnabled(false);
+    flow.senderRsvp->SetRouteProvider(flow.provider);
+    flow.senderRsvp->SetQosState(context.qosState);
+    flow.senderRsvp->AddSenderSession(flow.sessionId,
+                                      flow.srcAddress,
+                                      flow.dstAddress,
+                                      flow.reservedBandwidthKbps);
+    ConfigureRsvpInterfaceCapacities(flow.senderRsvp, srcNode, rsvpCapacityKbps);
+    srcNode->AddApplication(flow.senderRsvp);
+    flow.senderRsvp->SetStartTime(Seconds(startDelaySeconds));
+    flow.senderRsvp->SetStopTime(Seconds(stopDelaySeconds));
+    runtime.mixedApps.rsvpControlApps.Add(flow.senderRsvp);
+
+    flow.receiverRsvp = CreateObject<RsvpApp>();
+    flow.receiverRsvp->SetRole(RsvpApp::RECEIVER);
+    flow.receiverRsvp->SetSessionId(flow.sessionId);
+    flow.receiverRsvp->SetReceiverAddress(flow.dstAddress);
+    flow.receiverRsvp->SetRequestedBandwidth(flow.reservedBandwidthKbps);
+    flow.receiverRsvp->SetEnableMrRsvp(true);
+    flow.receiverRsvp->SetMrGroupId(flow.mrGroupId);
+    flow.receiverRsvp->SetMrTargetPathCount(flow.pathCount);
+    flow.receiverRsvp->SetMrMinActivePaths(1);
+    flow.receiverRsvp->SetMrStrictPathCount(false);
+    flow.receiverRsvp->SetPathRefreshEnabled(false);
+    flow.receiverRsvp->SetQosState(context.qosState);
+    flow.receiverRsvp->AddReceiverReservation(flow.sessionId,
+                                              flow.srcAddress,
+                                              flow.dstAddress,
+                                              flow.reservedBandwidthKbps);
+    ConfigureRsvpInterfaceCapacities(flow.receiverRsvp, dstNode, rsvpCapacityKbps);
+    dstNode->AddApplication(flow.receiverRsvp);
+    flow.receiverRsvp->SetStartTime(Seconds(startDelaySeconds));
+    flow.receiverRsvp->SetStopTime(Seconds(stopDelaySeconds));
+    runtime.mixedApps.rsvpControlApps.Add(flow.receiverRsvp);
+
+    flow.receiver = CreateObject<RsvpMrUdpReceiver>();
+    flow.receiver->SetAttribute("ListenPort", UintegerValue(flow.dataPort));
+    flow.receiver->SetAttribute("WindowSize", UintegerValue(10000));
+    flow.receiver->TraceConnectWithoutContext(
+        "UniquePacketReceived",
+        MakeBoundCallback(&HandleExternalGroundUniquePacket, &runtime));
+    dstNode->AddApplication(flow.receiver);
+    flow.receiver->SetStartTime(Seconds(startDelaySeconds));
+    flow.receiver->SetStopTime(Seconds(stopDelaySeconds));
+    runtime.mixedApps.rsvpReceiverApps.Add(flow.receiver);
+
+    flow.client = CreateObject<RsvpTaggedUdpClient>();
+    flow.client->SetAttribute("RemoteAddress",
+                              AddressValue(InetSocketAddress(flow.dstAddress, flow.dataPort)));
+    flow.client->SetAttribute("RemotePort", UintegerValue(flow.dataPort));
+    flow.client->SetAttribute("PacketSize", UintegerValue(flow.packetSizeBytes));
+    flow.client->SetAttribute("DataRate",
+                              DataRateValue(DataRate(std::to_string(flow.reservedBandwidthKbps) + "Kbps")));
+    flow.client->SetAttribute("MaxPackets", UintegerValue(0));
+    flow.client->SetAttribute("ExternalDrivenMode", BooleanValue(true));
+    flow.client->SetAttribute("SessionId", UintegerValue(flow.sessionId));
+    flow.client->SetAttribute("FlowId", UintegerValue(flow.flowId));
+    flow.client->SetAttribute("IsReserved", BooleanValue(true));
+    flow.client->SetAttribute("EnableMrRsvp", BooleanValue(true));
+    flow.client->SetAttribute("MrGroupId", UintegerValue(flow.mrGroupId));
+    flow.client->SetAttribute("MrReplicaCount", UintegerValue(0));
+    flow.client->SetAttribute("EnableSendJitter", BooleanValue(false));
+    flow.client->SetAttribute("SendJitterFraction", DoubleValue(0.0));
+    flow.client->SetRsvpApp(flow.senderRsvp);
+    srcNode->AddApplication(flow.client);
+    flow.client->SetStartTime(Seconds(startDelaySeconds));
+    flow.client->SetStopTime(Seconds(stopDelaySeconds));
+    runtime.mixedApps.rsvpClientApps.Add(flow.client);
+
+    flow.initialInstallEvaluated = true;
+    flow.initialInstallSuccess = false;
+    flow.initialInstalledPathCount = 0;
+    flow.initialEffectiveMode = HighPriorityEffectiveMode::FAILED;
+    std::cout << "[MGT外部MR] external apps installed time=" << now
+              << "s absoluteStartTime=" << absoluteStartSeconds
+              << "s absoluteStopTime=" << absoluteStopSeconds
+              << "s startDelay=" << startDelaySeconds
+              << "s stopDelay=" << stopDelaySeconds
+              << "s ExternalDrivenMode=true" << std::endl;
+    reason = "installed_external_driven_apps";
+    return true;
+}
+
+struct ExternalMrSourceRouteInstallSummary
+{
+    uint32_t candidateFlowCount{0};
+    uint32_t installedFlowCount{0};
+    uint32_t failedFlowCount{0};
+};
+
+ExternalMrSourceRouteInstallSummary
+InstallExternalMrSourceFlowRoutes(ExternalEmuMrRuntime& runtime,
+                                  ExternalMrBuildContext& context,
+                                  uint32_t priority)
+{
+    ExternalMrSourceRouteInstallSummary summary;
+    const double now = Simulator::Now().GetSeconds();
+
+    if (!runtime.externalFlow)
+    {
+        ++summary.failedFlowCount;
+        std::cerr << "[MGT外部MR][SOURCE-ROUTE][ERROR] external flow missing"
+                  << " time=" << now << "s" << std::endl;
+        return summary;
+    }
+    if (!context.allNodes)
+    {
+        ++summary.failedFlowCount;
+        std::cerr << "[MGT外部MR][SOURCE-ROUTE][ERROR] allNodes not ready"
+                  << " time=" << now << "s" << std::endl;
+        return summary;
+    }
+
+    const HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
+    Ptr<Node> sourceNode = FindNodeByIdLocal(*context.allNodes, flow.srcNodeId);
+    if (!sourceNode)
+    {
+        ++summary.failedFlowCount;
+        std::cerr << "[MGT外部MR][SOURCE-ROUTE][ERROR] source node missing"
+                  << " time=" << now
+                  << "s sourceNodeId=" << flow.srcNodeId
+                  << " baseFlowId=" << flow.flowId << std::endl;
+        return summary;
+    }
+
+    Ptr<TargetMrSourceRoutingProtocol> protocol =
+        GetOrInstallTargetMrSourceRoutingProtocol(sourceNode,
+                                                  static_cast<int16_t>(priority),
+                                                  "external-mgt-mr-child-flow");
+    if (!protocol)
+    {
+        ++summary.failedFlowCount;
+        std::cerr << "[MGT外部MR][SOURCE-ROUTE][ERROR] source routing protocol install failed"
+                  << " time=" << now
+                  << "s sourceNodeId=" << flow.srcNodeId
+                  << " baseFlowId=" << flow.flowId
+                  << " priority=" << priority << std::endl;
+        return summary;
+    }
+
+    for (uint32_t pathId : flow.installResult.installedPathIds)
+    {
+        ++summary.candidateFlowCount;
+        const uint32_t dataPlaneFlowId = GetMrDataPlaneFlowIdLocal(flow.flowId, pathId);
+
+        auto pathIt = flow.pathNodesById.find(pathId);
+        if (pathIt == flow.pathNodesById.end())
+        {
+            ++summary.failedFlowCount;
+            std::cerr << "[MGT外部MR][SOURCE-ROUTE][ERROR] missing explicit path"
+                      << " time=" << now
+                      << "s sourceNodeId=" << flow.srcNodeId
+                      << " baseFlowId=" << flow.flowId
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId << std::endl;
+            continue;
+        }
+
+        const std::vector<uint32_t>& path = pathIt->second;
+        if (path.size() < 2)
+        {
+            ++summary.failedFlowCount;
+            std::cerr << "[MGT外部MR][SOURCE-ROUTE][ERROR] explicit path too short"
+                      << " time=" << now
+                      << "s sourceNodeId=" << flow.srcNodeId
+                      << " baseFlowId=" << flow.flowId
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId
+                      << " pathSize=" << path.size() << std::endl;
+            continue;
+        }
+
+        if (path.front() != flow.srcNodeId)
+        {
+            ++summary.failedFlowCount;
+            std::cerr << "[MGT外部MR][SOURCE-ROUTE][ERROR] explicit path source mismatch"
+                      << " time=" << now
+                      << "s expectedSourceNodeId=" << flow.srcNodeId
+                      << " actualSourceNodeId=" << path.front()
+                      << " baseFlowId=" << flow.flowId
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId << std::endl;
+            continue;
+        }
+
+        const uint32_t firstHopNodeId = path[1];
+        Ptr<Node> firstHopNode = FindNodeByIdLocal(*context.allNodes, firstHopNodeId);
+        if (!firstHopNode)
+        {
+            ++summary.failedFlowCount;
+            std::cerr << "[MGT外部MR][SOURCE-ROUTE][ERROR] first hop node missing"
+                      << " time=" << now
+                      << "s sourceNodeId=" << flow.srcNodeId
+                      << " firstHopNodeId=" << firstHopNodeId
+                      << " baseFlowId=" << flow.flowId
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId << std::endl;
+            continue;
+        }
+
+        Ipv4Address nextHop = Ipv4Address::GetAny();
+        if (!ResolveNextHopAddressOnLinkLocal(sourceNode, firstHopNode, nextHop))
+        {
+            ++summary.failedFlowCount;
+            std::cerr << "[MGT外部MR][SOURCE-ROUTE][ERROR] next hop address unresolved"
+                      << " time=" << now
+                      << "s sourceNodeId=" << flow.srcNodeId
+                      << " firstHopNodeId=" << firstHopNodeId
+                      << " baseFlowId=" << flow.flowId
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId << std::endl;
+            continue;
+        }
+
+        const uint32_t outInterface = FindOutgoingInterfaceForNextHopLocal(sourceNode, nextHop);
+        if (outInterface == RsvpApp::RSVP_INVALID_INTERFACE)
+        {
+            ++summary.failedFlowCount;
+            std::cerr << "[MGT外部MR][SOURCE-ROUTE][ERROR] out interface unresolved"
+                      << " time=" << now
+                      << "s sourceNodeId=" << flow.srcNodeId
+                      << " firstHopNodeId=" << firstHopNodeId
+                      << " nextHop=" << nextHop
+                      << " baseFlowId=" << flow.flowId
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId << std::endl;
+            continue;
+        }
+
+        protocol->AddFlowRoute(dataPlaneFlowId, outInterface, nextHop, firstHopNodeId);
+        ++summary.installedFlowCount;
+        std::cout << "[MGT外部MR][SOURCE-ROUTE] installed"
+                  << " time=" << now
+                  << "s sourceNodeId=" << flow.srcNodeId
+                  << " baseFlowId=" << flow.flowId
+                  << " pathId=" << pathId
+                  << " dataPlaneFlowId=" << dataPlaneFlowId
+                  << " firstHopNodeId=" << firstHopNodeId
+                  << " outInterface=" << outInterface
+                  << " nextHop=" << nextHop
+                  << std::endl;
+    }
+
+    std::cout << "[MGT外部MR][SOURCE-ROUTE] summary"
+              << " time=" << now
+              << "s sourceNodeId=" << flow.srcNodeId
+              << " baseFlowId=" << flow.flowId
+              << " candidateFlowCount=" << summary.candidateFlowCount
+              << " installedFlowCount=" << summary.installedFlowCount
+              << " failedFlowCount=" << summary.failedFlowCount
+              << std::endl;
+    return summary;
+}
+
+void
+DumpExternalMrInstalledExplicitPaths(const ExternalEmuMrRuntime& runtime)
+{
+    const double now = Simulator::Now().GetSeconds();
+    if (!runtime.externalFlow)
+    {
+        std::cerr << "[MGT外部MR][PATH-DUMP][ERROR] external flow missing"
+                  << " time=" << now << "s" << std::endl;
+        return;
+    }
+
+    const HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
+    const uint32_t destinationGatewayNodeId =
+        runtime.destinationGatewayNode ? runtime.destinationGatewayNode->GetId() : flow.dstNodeId;
+    for (uint32_t pathId : flow.installResult.installedPathIds)
+    {
+        const uint32_t dataPlaneFlowId = GetMrDataPlaneFlowIdLocal(flow.flowId, pathId);
+        auto pathIt = flow.pathNodesById.find(pathId);
+        if (pathIt == flow.pathNodesById.end())
+        {
+            std::cerr << "[MGT外部MR][PATH-DUMP][ERROR] missing pathNodes"
+                      << " time=" << now
+                      << "s baseFlowId=" << flow.flowId
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId << std::endl;
+            continue;
+        }
+
+        const std::vector<uint32_t>& path = pathIt->second;
+        std::cout << "[MGT外部MR][PATH-DUMP]"
+                  << " time=" << now
+                  << "s baseFlowId=" << flow.flowId
+                  << " pathId=" << pathId
+                  << " dataPlaneFlowId=" << dataPlaneFlowId
+                  << " nodeCount=" << path.size()
+                  << " nodes=" << JoinExternalUintPath(path) << std::endl;
+        if (path.size() < 2)
+        {
+            std::cerr << "[MGT外部MR][PATH-DUMP][ERROR] path too short"
+                      << " time=" << now
+                      << "s baseFlowId=" << flow.flowId
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId
+                      << " nodeCount=" << path.size() << std::endl;
+            continue;
+        }
+        if (path.front() != flow.srcNodeId)
+        {
+            std::cerr << "[MGT外部MR][PATH-DUMP][ERROR] source mismatch"
+                      << " time=" << now
+                      << "s baseFlowId=" << flow.flowId
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId
+                      << " expectedSourceNodeId=" << flow.srcNodeId
+                      << " actualSourceNodeId=" << path.front() << std::endl;
+        }
+        if (path.back() != flow.dstNodeId || path.back() != destinationGatewayNodeId)
+        {
+            std::cerr << "[MGT外部MR][PATH-DUMP][WARN] destination mismatch"
+                      << " time=" << now
+                      << "s baseFlowId=" << flow.flowId
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId
+                      << " expectedFlowDstNodeId=" << flow.dstNodeId
+                      << " expectedGatewayNodeId=" << destinationGatewayNodeId
+                      << " actualDstNodeId=" << path.back() << std::endl;
+        }
+    }
+}
+
+bool
+ResolveFlowtableOutPortForNodeHop(Ptr<Node> currentNode,
+                                  Ptr<Node> nextNode,
+                                  uint32_t& outPort,
+                                  Ipv4Address& nextHopAddress,
+                                  std::string& reason)
+{
+    outPort = RsvpApp::RSVP_INVALID_INTERFACE;
+    nextHopAddress = Ipv4Address::GetAny();
+    if (!currentNode || !nextNode)
+    {
+        reason = "node_missing";
+        return false;
+    }
+    if (!ResolveNextHopAddressOnLinkLocal(currentNode, nextNode, nextHopAddress))
+    {
+        reason = "next_hop_address_unresolved";
+        return false;
+    }
+
+    Ptr<NetDevice> matchedDev;
+    auto findPeerDev = [&](bool p2pOnly) -> bool {
+        for (uint32_t devIdx = 0; devIdx < currentNode->GetNDevices(); ++devIdx)
+        {
+            Ptr<NetDevice> dev = currentNode->GetDevice(devIdx);
+            if (!dev)
+            {
+                continue;
+            }
+            Ptr<Channel> ch = dev->GetChannel();
+            if (!ch)
+            {
+                continue;
+            }
+            const bool isP2P = DynamicCast<PointToPointChannel>(ch) != nullptr;
+            if (p2pOnly && !isP2P)
+            {
+                continue;
+            }
+            if (!p2pOnly && isP2P)
+            {
+                continue;
+            }
+            for (uint32_t p = 0; p < ch->GetNDevices(); ++p)
+            {
+                Ptr<NetDevice> peerDev = ch->GetDevice(p);
+                if (!peerDev || peerDev == dev)
+                {
+                    continue;
+                }
+                Ptr<Node> peerNode = peerDev->GetNode();
+                if (peerNode && peerNode->GetId() == nextNode->GetId())
+                {
+                    matchedDev = dev;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    if (!(findPeerDev(true) || findPeerDev(false)))
+    {
+        reason = "peer_device_not_found";
+        return false;
+    }
+
+    for (uint32_t devIdx = 0; devIdx < currentNode->GetNDevices(); ++devIdx)
+    {
+        Ptr<satelliteNetDevice> satDev =
+            DynamicCast<satelliteNetDevice>(currentNode->GetDevice(devIdx));
+        if (!satDev)
+        {
+            continue;
+        }
+        const int32_t portSigned = satDev->LookupPortIndexForNetDevice(matchedDev);
+        if (portSigned < 0)
+        {
+            reason = "outport_not_found";
+            return false;
+        }
+        outPort = static_cast<uint32_t>(portSigned);
+        reason = "ok";
+        return true;
+    }
+
+    reason = "satellite_switch_missing";
+    return false;
+}
+
+struct ParsedFlowtableEntryLocal
+{
+    bool valid{false};
+    uint32_t outPort{RsvpApp::RSVP_INVALID_INTERFACE};
+    uint32_t nextNodeId{0};
+    uint32_t flowId{0};
+};
+
+ParsedFlowtableEntryLocal
+ParseFlowtableEntryLocal(const std::string& entry)
+{
+    ParsedFlowtableEntryLocal parsed;
+    std::vector<std::string> fields;
+    std::stringstream ss(entry);
+    std::string field;
+    while (std::getline(ss, field, ','))
+    {
+        fields.push_back(field);
+    }
+    if (fields.size() < 7)
+    {
+        return parsed;
+    }
+    try
+    {
+        parsed.outPort = static_cast<uint32_t>(std::stoul(fields[4]));
+        parsed.nextNodeId = static_cast<uint32_t>(std::stoul(fields[5]));
+        parsed.flowId = static_cast<uint32_t>(std::stoul(fields[6]));
+        parsed.valid = true;
+    }
+    catch (const std::exception&)
+    {
+        parsed.valid = false;
+    }
+    return parsed;
+}
+
+void
+VerifyExternalMrFlowtableAlongInstalledPaths(const ExternalEmuMrRuntime& runtime,
+                                             const ExternalMrBuildContext& context)
+{
+    const double now = Simulator::Now().GetSeconds();
+    if (!runtime.externalFlow)
+    {
+        std::cerr << "[MGT外部MR][FLOWTABLE-VERIFY][ERROR] external flow missing"
+                  << " time=" << now << "s" << std::endl;
+        return;
+    }
+    if (!context.allNodes || !context.satelliteFlowtables)
+    {
+        std::cerr << "[MGT外部MR][FLOWTABLE-VERIFY][WARN] cannot_read_flowtable_entry"
+                  << " time=" << now
+                  << "s reason=context_not_ready" << std::endl;
+        return;
+    }
+
+    const HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
+    for (uint32_t pathId : flow.installResult.installedPathIds)
+    {
+        const uint32_t dataPlaneFlowId = GetMrDataPlaneFlowIdLocal(flow.flowId, pathId);
+        auto pathIt = flow.pathNodesById.find(pathId);
+        if (pathIt == flow.pathNodesById.end())
+        {
+            std::cerr << "[MGT外部MR][FLOWTABLE-VERIFY][ERROR] missing explicit path"
+                      << " time=" << now
+                      << "s pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId << std::endl;
+            continue;
+        }
+
+        const std::vector<uint32_t>& path = pathIt->second;
+        for (size_t hopIndex = 0; hopIndex + 1 < path.size(); ++hopIndex)
+        {
+            const uint32_t nodeId = path[hopIndex];
+            const uint32_t nextNodeId = path[hopIndex + 1];
+            if (nodeId >= context.satelliteFlowtables->size())
+            {
+                std::cout << "[MGT外部MR][FLOWTABLE-VERIFY]"
+                          << " time=" << now
+                          << "s pathId=" << pathId
+                          << " dataPlaneFlowId=" << dataPlaneFlowId
+                          << " hopIndex=" << hopIndex
+                          << " nodeId=" << nodeId
+                          << " nextNodeId=" << nextNodeId
+                          << " expectedOutport=NA"
+                          << " installed=false"
+                          << " installedOutport=NA"
+                          << " result=SKIP_NON_SATELLITE" << std::endl;
+                continue;
+            }
+
+            Ptr<Node> currentNode = FindNodeByIdLocal(*context.allNodes, nodeId);
+            Ptr<Node> nextNode = FindNodeByIdLocal(*context.allNodes, nextNodeId);
+            uint32_t expectedOutport = RsvpApp::RSVP_INVALID_INTERFACE;
+            Ipv4Address nextHopAddress;
+            std::string resolveReason;
+            const bool expectedResolved = ResolveFlowtableOutPortForNodeHop(currentNode,
+                                                                            nextNode,
+                                                                            expectedOutport,
+                                                                            nextHopAddress,
+                                                                            resolveReason);
+            if (!expectedResolved)
+            {
+                std::cerr << "[MGT外部MR][FLOWTABLE-VERIFY][WARN] cannot_read_flowtable_entry"
+                          << " time=" << now
+                          << "s pathId=" << pathId
+                          << " dataPlaneFlowId=" << dataPlaneFlowId
+                          << " nodeId=" << nodeId
+                          << " nextNodeId=" << nextNodeId
+                          << " expectedOutport=NA"
+                          << " reason=" << resolveReason << std::endl;
+                continue;
+            }
+
+            bool foundFlowId = false;
+            uint32_t installedOutport = RsvpApp::RSVP_INVALID_INTERFACE;
+            uint32_t installedNextNodeId = 0;
+            std::string result = "MISSING";
+            const auto& entries = (*context.satelliteFlowtables)[nodeId];
+            for (const std::string& entry : entries)
+            {
+                const ParsedFlowtableEntryLocal parsed = ParseFlowtableEntryLocal(entry);
+                if (!parsed.valid || parsed.flowId != dataPlaneFlowId)
+                {
+                    continue;
+                }
+                foundFlowId = true;
+                installedOutport = parsed.outPort;
+                installedNextNodeId = parsed.nextNodeId;
+                if (parsed.outPort == expectedOutport && parsed.nextNodeId == nextNodeId)
+                {
+                    result = "OK";
+                    break;
+                }
+                result = "MISMATCH";
+            }
+
+            std::cout << "[MGT外部MR][FLOWTABLE-VERIFY]"
+                      << " time=" << now
+                      << "s pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId
+                      << " hopIndex=" << hopIndex
+                      << " nodeId=" << nodeId
+                      << " nextNodeId=" << nextNodeId
+                      << " expectedOutport=" << expectedOutport
+                      << " installed=" << (foundFlowId ? "true" : "false")
+                      << " installedOutport="
+                      << (foundFlowId ? std::to_string(installedOutport) : "NA")
+                      << " installedNextNodeId="
+                      << (foundFlowId ? std::to_string(installedNextNodeId) : "NA")
+                      << " result=" << result << std::endl;
+        }
+    }
+}
+
+bool
+TriggerExternalMrRsvpBuild(ExternalEmuMrRuntime* runtime,
+                           ExternalMrBuildContext* context,
+                           uint32_t businessId,
+                           uint32_t flowId,
+                           uint32_t sessionId,
+                           uint32_t mrGroupId,
+                           uint16_t controlPort,
+                           uint16_t dataPort,
+                           uint32_t requestedPathCount,
+                           double reservedBandwidthKbps,
+                           double mrStopTime,
+                           std::string& reason)
+{
+    if (!runtime || !context)
+    {
+        reason = "runtime_or_context_null";
+        return false;
+    }
+    if (runtime->state != ExternalMrState::IDLE)
+    {
+        reason = "state_not_idle";
+        return true;
+    }
+    if (runtime->pendingQueue.empty())
+    {
+        reason = "pending_queue_empty";
+        return false;
+    }
+    if (!context->allNodes || !context->externalOspfBusinessPaths ||
+        !context->satelliteFlowtables || !context->satelliteSwitches)
+    {
+        runtime->state = ExternalMrState::FAILED;
+        reason = "build_context_not_ready";
+        return false;
+    }
+
+    runtime->state = ExternalMrState::BUILDING_MR_RSVP;
+    const double now = Simulator::Now().GetSeconds();
+    if (!runtime->externalFlow)
+    {
+        std::cerr << "[MGT外部MR][WARN] external flow missing at trigger; creating fallback"
+                  << std::endl;
+        if (!CreateExternalHighPriorityFlow(*runtime,
+                                            businessId,
+                                            flowId,
+                                            sessionId,
+                                            mrGroupId,
+                                            controlPort,
+                                            dataPort,
+                                            requestedPathCount,
+                                            reservedBandwidthKbps,
+                                            now,
+                                            mrStopTime,
+                                            reason))
+        {
+            runtime->state = ExternalMrState::FAILED;
+            return false;
+        }
+    }
+
+    if (!runtime->externalFlow->client || !runtime->externalFlow->receiver ||
+        !runtime->externalFlow->senderRsvp || !runtime->externalFlow->receiverRsvp)
+    {
+        std::cerr << "[MGT外部MR][WARN] external apps missing at trigger; installing fallback"
+                  << std::endl;
+        if (!InstallExternalMrRsvpApplications(*runtime,
+                                               *context,
+                                               now,
+                                               mrStopTime,
+                                               reason))
+        {
+            runtime->state = ExternalMrState::FAILED;
+            return false;
+        }
+    }
+
+    std::vector<int> primaryPath;
+    if (!BuildExternalOspfPrimaryPathForMr(*runtime,
+                                           *context,
+                                           businessId,
+                                           primaryPath,
+                                           reason))
+    {
+        runtime->state = ExternalMrState::FAILED;
+        return false;
+    }
+    (*context->externalOspfBusinessPaths)[static_cast<int>(businessId)] = primaryPath;
+
+    const std::filesystem::path detailPath =
+        context->resultsDir / "external_mgt_mr_dataplane_refresh.txt";
+    RefreshHighPriorityMrDataPlaneFromExplicitPaths(runtime->mixedApps,
+                                                    *context->externalOspfBusinessPaths,
+                                                    *context->allNodes,
+                                                    context->qosState,
+                                                    *context->satelliteFlowtables,
+                                                    detailPath,
+                                                    context->allowTopologyFallbackMrPaths);
+
+    if (!runtime->externalFlow)
+    {
+        runtime->state = ExternalMrState::FAILED;
+        reason = "external_flow_missing_after_refresh";
+        return false;
+    }
+    const uint32_t installedPathCount =
+        runtime->externalFlow->installResult.installedPathCount;
+    if (installedPathCount == 0)
+    {
+        runtime->state = ExternalMrState::FAILED;
+        reason = "installed_path_count_zero";
+        return false;
+    }
+    DumpExternalMrInstalledExplicitPaths(*runtime);
+
+    const auto sourceRouteSummary =
+        InstallExternalMrSourceFlowRoutes(*runtime, *context, 100);
+    if (sourceRouteSummary.installedFlowCount == 0)
+    {
+        runtime->state = ExternalMrState::FAILED;
+        reason = "external_source_route_install_failed";
+        std::cerr << "[MGT外部MR][ERROR] external source route install failed: no child flow route installed"
+                  << " time=" << Simulator::Now().GetSeconds() << "s"
+                  << " candidateFlowCount=" << sourceRouteSummary.candidateFlowCount
+                  << " failedFlowCount=" << sourceRouteSummary.failedFlowCount
+                  << std::endl;
+        return false;
+    }
+    if (sourceRouteSummary.installedFlowCount < installedPathCount)
+    {
+        std::cerr << "[MGT外部MR][WARN] external source route partially installed"
+                  << " time=" << Simulator::Now().GetSeconds() << "s"
+                  << " installedPathCount=" << installedPathCount
+                  << " installedFlowCount=" << sourceRouteSummary.installedFlowCount
+                  << " failedFlowCount=" << sourceRouteSummary.failedFlowCount
+                  << std::endl;
+    }
+    VerifyExternalMrFlowtableAlongInstalledPaths(*runtime, *context);
+
+    InstallFullSatelliteFib(*context->satelliteSwitches,
+                            context->satelliteCount,
+                            *context->satelliteFlowtables);
+    runtime->mrBuildCount++;
+    runtime->state = ExternalMrState::ACTIVE;
+
+    std::cout << "[MGT外部MR] build success installedPathCount=" << installedPathCount
+              << " effectiveMode=" << ToString(runtime->externalFlow->effectiveMode)
+              << " paths=" << JoinExternalPathIds(runtime->externalFlow->installResult.installedPathIds)
+              << " primaryPath=" << JoinExternalIntPath(primaryPath)
+              << " scheduling pending flush after client start"
+              << std::endl;
+    for (uint32_t pathId : runtime->externalFlow->installResult.installedPathIds)
+    {
+        const uint32_t dataPlaneFlowId =
+            GetMrDataPlaneFlowIdLocal(runtime->externalFlow->flowId, pathId);
+        auto pathIt = runtime->externalFlow->pathNodesById.find(pathId);
+        std::cout << "[MGT外部MR] pathSummary"
+                  << " pathId=" << pathId
+                  << " dataPlaneFlowId=" << dataPlaneFlowId
+                  << " nodes="
+                  << (pathIt == runtime->externalFlow->pathNodesById.end()
+                          ? "missing"
+                          : JoinExternalUintPath(pathIt->second))
+                  << std::endl;
+    }
+    ScheduleExternalPendingFlush(runtime, MilliSeconds(1));
+    reason = "success";
+    return true;
+}
+
+void
+PrintExternalEmuMrRuntimeSummary(const ExternalEmuMrRuntime& runtime)
+{
+    std::cout << "[MGT外部输入汇总] state=" << ToString(runtime.state)
+              << " ingressRxPackets=" << runtime.ingressRxPackets
+              << " ingressAcceptedPackets=" << runtime.ingressAcceptedPackets
+              << " ingressDroppedPackets=" << runtime.ingressDroppedPackets
+              << " dropNotIpv4=" << runtime.dropNotIpv4
+              << " dropNotUdp=" << runtime.dropNotUdp
+              << " dropTargetIpMismatch=" << runtime.dropTargetIpMismatch
+              << " dropUdpDstPortMismatch=" << runtime.dropUdpDstPortMismatch
+              << " dropFrameTooLarge=" << runtime.dropFrameTooLarge
+              << " dropQueueFull=" << runtime.dropQueueFull
+              << " mrPayloadBuildDropPackets=" << runtime.mrPayloadBuildDropPackets
+              << " groundInvalidPayloadPackets=" << runtime.groundInvalidPayloadPackets
+              << " mrOriginalTxPackets=" << runtime.mrOriginalTxPackets
+              << " mrReplicaTxPackets=" << runtime.mrReplicaTxPackets
+              << " groundUniqueRxPackets=" << runtime.groundUniqueRxPackets
+              << " lastGroundUniqueRxTimeSeconds=" << runtime.lastGroundUniqueRxTimeSeconds
+              << " egressTxPackets=" << runtime.egressTxPackets
+              << " egressTxFailedPackets=" << runtime.egressTxFailedPackets
+              << " egressBuildFailedPackets=" << runtime.egressBuildFailedPackets
+              << " pendingQueueSize=" << runtime.pendingQueue.size()
+              << " nextGlobalSeq=" << runtime.nextGlobalSeq << std::endl;
+}
+
+bool
+HandleExternalIngressEmuPacketCommon(ExternalEmuMrRuntime* runtime,
+                                     ExternalMrBuildContext* buildContext,
+                                     uint16_t ingressUdpDstPort,
+                                     uint32_t ingressMaxFrameBytes,
+                                     uint32_t queueMaxPackets,
+                                     uint32_t businessId,
+                                     uint32_t flowId,
+                                     uint32_t sessionId,
+                                     uint32_t mrGroupId,
+                                     uint16_t controlPort,
+                                     uint16_t dataPort,
+                                     uint32_t requestedPathCount,
+                                     double reservedBandwidthKbps,
+                                     double mrStopTime,
+                                     Ptr<NetDevice> device,
+                                     Ptr<const Packet> packet,
+                                     uint16_t protocol,
+                                     const std::string& ethSrcText,
+                                     const std::string& ethDstText,
+                                     bool hasRealEthDst,
+                                     const Mac48Address& realEthDst,
+                                     NetDevice::PacketType packetType)
+{
+    (void)device;
+    if (!runtime)
+    {
+        std::cerr << "[MGT外部输入][DROP] reason=null_runtime" << std::endl;
+        return true;
+    }
+
+    const uint32_t frameSize = packet ? packet->GetSize() : 0;
+    const std::string expectedEthDstText = Mac48ToText(runtime->ingressEmuMac);
+    const std::string packetTypeText = PacketTypeToString(packetType);
+    const std::string expectedIpDstText = Ipv4ToText(runtime->recommendedTargetGroundIp);
+    std::string ipSrcText = "NA";
+    std::string ipDstText = "NA";
+    std::string udpSrcPortText = "NA";
+    std::string udpDstPortText = "NA";
+    std::string payloadSizeText = "NA";
+
+    auto logDrop = [&](const std::string& reason) {
+        runtime->ingressDropDetailedLogCount++;
+        const uint64_t detailedCount = runtime->ingressDropDetailedLogCount;
+        if (detailedCount <= 50)
+        {
+            std::cout << "[MGT外部输入][DROP] time=" << Simulator::Now().GetSeconds() << "s"
+                      << " reason=" << reason
+                      << " ethSrc=" << ethSrcText
+                      << " ethDst=" << ethDstText
+                      << " expectedEthDst=" << expectedEthDstText
+                      << " packetType=" << packetTypeText
+                      << " ipSrc=" << ipSrcText
+                      << " ipDst=" << ipDstText
+                      << " expectedIpDst=" << expectedIpDstText
+                      << " udpSrcPort=" << udpSrcPortText
+                      << " udpDstPort=" << udpDstPortText
+                      << " expectedUdpDstPort=" << ingressUdpDstPort
+                      << " frameSize=" << frameSize
+                      << " payloadSize=" << payloadSizeText
+                      << " state=" << ToString(runtime->state) << std::endl;
+            return;
+        }
+        if (detailedCount % 100 == 0)
+        {
+            std::cout << "[MGT外部输入][DROP] time=" << Simulator::Now().GetSeconds() << "s"
+                      << " reason=" << reason
+                      << " totalDrops=" << runtime->ingressDroppedPackets
+                      << " detailedLogCount=" << detailedCount
+                      << " detailedLimit=50"
+                      << " packetType=" << packetTypeText
+                      << " state=" << ToString(runtime->state) << std::endl;
+        }
+    };
+
+    runtime->ingressRxPackets++;
+
+    if (!packet)
+    {
+        runtime->ingressDroppedPackets++;
+        logDrop("null_packet");
+        return true;
+    }
+
+    if (runtime->ingressRxPackets <= 10)
+    {
+        std::cout << "[MGT外部输入] rx time=" << Simulator::Now().GetSeconds()
+                  << " protocol=0x" << std::hex << std::setw(4) << std::setfill('0')
+                  << protocol << std::dec << std::setfill(' ')
+                  << " size=" << packet->GetSize() << std::endl;
+    }
+
+    if (!hasRealEthDst)
+    {
+        runtime->ingressDroppedPackets++;
+        logDrop("ethernet_dst_unavailable");
+        return true;
+    }
+    if (realEthDst != runtime->ingressEmuMac)
+    {
+        runtime->ingressDroppedPackets++;
+        logDrop("ethernet_dst_mismatch");
+        return true;
+    }
+
+    if (protocol != Ipv4L3Protocol::PROT_NUMBER && protocol != 0x0800)
+    {
+        runtime->dropNotIpv4++;
+        runtime->ingressDroppedPackets++;
+        logDrop("non_ipv4");
+        return true;
+    }
+
+    Ptr<Packet> parsePacket = packet->Copy();
+    Ipv4Header ipHeader;
+    const uint32_t removedIpv4Bytes = parsePacket->RemoveHeader(ipHeader);
+    if (removedIpv4Bytes == 0)
+    {
+        runtime->dropNotIpv4++;
+        runtime->ingressDroppedPackets++;
+        logDrop("ipv4_parse_failed");
+        return true;
+    }
+    ipSrcText = Ipv4ToText(ipHeader.GetSource());
+    ipDstText = Ipv4ToText(ipHeader.GetDestination());
+
+    if (ipHeader.GetProtocol() != UdpL4Protocol::PROT_NUMBER)
+    {
+        runtime->dropNotUdp++;
+        runtime->ingressDroppedPackets++;
+        payloadSizeText = std::to_string(ipHeader.GetPayloadSize());
+        logDrop("non_udp");
+        return true;
+    }
+
+    const uint32_t ipTotalLength = ipHeader.GetSerializedSize() + ipHeader.GetPayloadSize();
+    if (packet->GetSize() < ipTotalLength)
+    {
+        runtime->dropNotIpv4++;
+        runtime->ingressDroppedPackets++;
+        logDrop("ipv4_length_exceeds_packet");
+        return true;
+    }
+    if (14 + ipTotalLength > ingressMaxFrameBytes)
+    {
+        runtime->dropFrameTooLarge++;
+        runtime->ingressDroppedPackets++;
+        logDrop("frame_too_large");
+        return true;
+    }
+
+    if (ipHeader.GetDestination() != runtime->recommendedTargetGroundIp)
+    {
+        runtime->dropTargetIpMismatch++;
+        runtime->ingressDroppedPackets++;
+        logDrop("target_ip_mismatch");
+        return true;
+    }
+
+    UdpHeader udpHeader;
+    const uint32_t removedUdpBytes = parsePacket->RemoveHeader(udpHeader);
+    if (removedUdpBytes == 0)
+    {
+        runtime->dropNotUdp++;
+        runtime->ingressDroppedPackets++;
+        payloadSizeText = std::to_string(parsePacket->GetSize());
+        logDrop("udp_parse_failed");
+        return true;
+    }
+    udpSrcPortText = std::to_string(udpHeader.GetSourcePort());
+    udpDstPortText = std::to_string(udpHeader.GetDestinationPort());
+    payloadSizeText = std::to_string(parsePacket->GetSize());
+
+    if (udpHeader.GetDestinationPort() != ingressUdpDstPort)
+    {
+        runtime->dropUdpDstPortMismatch++;
+        runtime->ingressDroppedPackets++;
+        logDrop("udp_dst_port_mismatch");
+        return true;
+    }
+
+    if (runtime->pendingQueue.size() >= queueMaxPackets)
+    {
+        runtime->dropQueueFull++;
+        runtime->ingressDroppedPackets++;
+        logDrop("queue_full");
+        return true;
+    }
+
+    std::vector<uint8_t> ipv4Bytes(ipTotalLength);
+    if (!ipv4Bytes.empty())
+    {
+        packet->CopyData(ipv4Bytes.data(), ipTotalLength);
+    }
+
+    const uint32_t udpPayloadBytes = parsePacket->GetSize();
+    std::vector<uint8_t> udpPayload(udpPayloadBytes);
+    if (!udpPayload.empty())
+    {
+        parsePacket->CopyData(udpPayload.data(), udpPayloadBytes);
+    }
+
+    ExternalRawIpv4Packet item;
+    item.globalSeq = runtime->nextGlobalSeq++;
+    item.ingressTimeSeconds = Simulator::Now().GetSeconds();
+    item.originalSrcIp = ipHeader.GetSource();
+    item.originalDstIp = ipHeader.GetDestination();
+    item.originalSrcPort = udpHeader.GetSourcePort();
+    item.originalDstPort = udpHeader.GetDestinationPort();
+    item.originalIpv4PacketBytes = std::move(ipv4Bytes);
+    item.originalUdpPayloadBytes = std::move(udpPayload);
+    const uint64_t acceptedSeq = item.globalSeq;
+    const Ipv4Address acceptedSrcIp = item.originalSrcIp;
+    const Ipv4Address acceptedDstIp = item.originalDstIp;
+    const uint16_t acceptedSrcPort = item.originalSrcPort;
+    const uint16_t acceptedDstPort = item.originalDstPort;
+    const ExternalMrState stateBeforeAccept = runtime->state;
+    const uint32_t pendingQueueBefore = runtime->pendingQueue.size();
+    const uint32_t originalIpv4Bytes = item.originalIpv4PacketBytes.size();
+    runtime->pendingQueue.push_back(std::move(item));
+    runtime->ingressAcceptedPackets++;
+
+    std::cout << "[MGT外部输入][ACCEPT] time=" << Simulator::Now().GetSeconds() << "s"
+              << " seq=" << acceptedSeq
+              << " ethSrc=" << ethSrcText
+              << " ethDst=" << ethDstText
+              << " expectedEthDst=" << expectedEthDstText
+              << " packetType=" << packetTypeText
+              << " ipSrc=" << acceptedSrcIp
+              << " ipDst=" << acceptedDstIp
+              << " udpSrcPort=" << acceptedSrcPort
+              << " udpDstPort=" << acceptedDstPort
+              << " frameSize=" << frameSize
+              << " originalIpv4Bytes=" << originalIpv4Bytes
+              << " payloadSize=" << udpPayloadBytes
+              << " stateBefore=" << ToString(stateBeforeAccept)
+              << " pendingQueueBefore=" << pendingQueueBefore << std::endl;
+
+    if (runtime->state == ExternalMrState::IDLE && !runtime->pendingQueue.empty())
+    {
+        std::cout << "[MGT外部输入][TRIGGER-BUILD] time=" << Simulator::Now().GetSeconds()
+                  << "s"
+                  << " seq=" << acceptedSeq
+                  << " stateBefore=" << ToString(runtime->state)
+                  << " pendingQueueSize=" << runtime->pendingQueue.size()
+                  << " reason=first_valid_external_packet" << std::endl;
+        const ExternalMrState stateBeforeBuild = runtime->state;
+        std::cout << "[MGT外部输入][BUILD-CALL] time=" << Simulator::Now().GetSeconds()
+                  << "s"
+                  << " seq=" << acceptedSeq
+                  << " stateBefore=" << ToString(stateBeforeBuild)
+                  << " pendingQueueSize=" << runtime->pendingQueue.size() << std::endl;
+        std::string buildReason;
+        const bool buildOk = TriggerExternalMrRsvpBuild(runtime,
+                                                        buildContext,
+                                                        businessId,
+                                                        flowId,
+                                                        sessionId,
+                                                        mrGroupId,
+                                                        controlPort,
+                                                        dataPort,
+                                                        requestedPathCount,
+                                                        reservedBandwidthKbps,
+                                                        mrStopTime,
+                                                        buildReason);
+        std::cout << "[MGT外部输入][BUILD-RETURN] time=" << Simulator::Now().GetSeconds()
+                  << "s"
+                  << " seq=" << acceptedSeq
+                  << " result=" << (buildOk ? "success" : "failure")
+                  << " stateAfter=" << ToString(runtime->state)
+                  << " pendingQueueSize=" << runtime->pendingQueue.size() << std::endl;
+        if (!buildOk)
+        {
+            std::cerr << "[MGT外部MR][ERROR] build failed reason=" << buildReason << std::endl;
+        }
+    }
+    else if (runtime->state == ExternalMrState::BUILDING_MR_RSVP)
+    {
+        std::cout << "[MGT外部输入][QUEUE] time=" << Simulator::Now().GetSeconds() << "s"
+                  << " seq=" << acceptedSeq
+                  << " state=BUILDING_MR_RSVP"
+                  << " pendingQueueSize=" << runtime->pendingQueue.size() << std::endl;
+    }
+    else if (runtime->state == ExternalMrState::ACTIVE)
+    {
+        std::cout << "[MGT外部输入][ACTIVE-SEND] time=" << Simulator::Now().GetSeconds()
+                  << "s"
+                  << " seq=" << acceptedSeq
+                  << " state=ACTIVE"
+                  << " pendingQueueSize=" << runtime->pendingQueue.size() << std::endl;
+        ScheduleExternalPendingFlush(runtime, MilliSeconds(1));
+    }
+    else if (runtime->state == ExternalMrState::FAILED)
+    {
+        std::cerr << "[MGT外部输入][DROP] time=" << Simulator::Now().GetSeconds() << "s"
+                  << " reason=state_failed"
+                  << " seq=" << acceptedSeq
+                  << " state=FAILED"
+                  << " pendingQueueSize=" << runtime->pendingQueue.size() << std::endl;
+    }
+    else if (runtime->state == ExternalMrState::TEARING_DOWN)
+    {
+        std::cerr << "[MGT外部输入][DROP] time=" << Simulator::Now().GetSeconds() << "s"
+                  << " reason=state_tearing_down"
+                  << " seq=" << acceptedSeq
+                  << " state=TEARING_DOWN"
+                  << " pendingQueueSize=" << runtime->pendingQueue.size() << std::endl;
+    }
+
+    return true;
+}
+
+bool
+HandleExternalIngressEmuPromiscPacket(ExternalEmuMrRuntime* runtime,
+                                      ExternalMrBuildContext* buildContext,
+                                      uint16_t ingressUdpDstPort,
+                                      uint32_t ingressMaxFrameBytes,
+                                      uint32_t queueMaxPackets,
+                                      uint32_t businessId,
+                                      uint32_t flowId,
+                                      uint32_t sessionId,
+                                      uint32_t mrGroupId,
+                                      uint16_t controlPort,
+                                      uint16_t dataPort,
+                                      uint32_t requestedPathCount,
+                                      double reservedBandwidthKbps,
+                                      double mrStopTime,
+                                      Ptr<NetDevice> device,
+                                      Ptr<const Packet> packet,
+                                      uint16_t protocol,
+                                      const Address& from,
+                                      const Address& to,
+                                      NetDevice::PacketType packetType)
+{
+    Mac48Address realEthDst;
+    const bool hasRealEthDst = TryGetMac48Address(to, realEthDst);
+    return HandleExternalIngressEmuPacketCommon(runtime,
+                                                buildContext,
+                                                ingressUdpDstPort,
+                                                ingressMaxFrameBytes,
+                                                queueMaxPackets,
+                                                businessId,
+                                                flowId,
+                                                sessionId,
+                                                mrGroupId,
+                                                controlPort,
+                                                dataPort,
+                                                requestedPathCount,
+                                                reservedBandwidthKbps,
+                                                mrStopTime,
+                                                device,
+                                                packet,
+                                                protocol,
+                                                AddressToMac48TextOrNa(from),
+                                                hasRealEthDst ? Mac48ToText(realEthDst) : "NA",
+                                                hasRealEthDst,
+                                                realEthDst,
+                                                packetType);
+}
+
+void
+InstallExternalEmuMrDevices(ExternalEmuMrRuntime* runtime,
+                            ExternalMrBuildContext* buildContext,
+                            const std::string& ingressDeviceName,
+                            const std::string& ingressMacText,
+                            const std::string& egressDeviceName,
+                            uint16_t ingressUdpDstPort,
+                            uint32_t ingressMaxFrameBytes,
+                            uint32_t queueMaxPackets,
+                            uint32_t businessId,
+                            uint32_t flowId,
+                            uint32_t sessionId,
+                            uint32_t mrGroupId,
+                            uint16_t controlPort,
+                            uint16_t dataPort,
+                            uint32_t requestedPathCount,
+                            double reservedBandwidthKbps,
+                            double mrStopTime,
+                            const std::string& egressSrcIp,
+                            const std::string& egressDstIp,
+                            uint16_t egressSrcPortOverride,
+                            uint16_t egressDstPortOverride,
+                            const std::string& egressDstMacText)
+{
+    std::cout << "[MGT外部EMU] install begin time=" << Simulator::Now().GetSeconds() << "s"
+              << std::endl;
+
+    if (!runtime)
+    {
+        std::cerr << "[MGT外部EMU][ERROR] reason=null_runtime" << std::endl;
+        return;
+    }
+    if (!runtime->sourceSatelliteNode)
+    {
+        runtime->state = ExternalMrState::FAILED;
+        std::cerr << "[MGT外部EMU][ERROR] reason=null_source_satellite_node" << std::endl;
+        return;
+    }
+    if (!runtime->destinationGatewayNode)
+    {
+        runtime->state = ExternalMrState::FAILED;
+        std::cerr << "[MGT外部EMU][ERROR] reason=null_destination_gateway_node" << std::endl;
+        return;
+    }
+
+    Ipv4Address targetIp = runtime->recommendedTargetGroundIp;
+    if (targetIp == Ipv4Address::GetAny() || targetIp == Ipv4Address::GetZero())
+    {
+        if (!GetPreferredDestinationIpv4(runtime->destinationGatewayNode, targetIp))
+        {
+            runtime->state = ExternalMrState::FAILED;
+            std::cerr << "[MGT外部EMU][ERROR] reason=preferred_ground_ip_unresolved" << std::endl;
+            return;
+        }
+        runtime->recommendedTargetGroundIp = targetIp;
+    }
+    if (!IsValidIpv4Text(egressSrcIp) || !IsValidIpv4Text(egressDstIp))
+    {
+        runtime->state = ExternalMrState::FAILED;
+        std::cerr << "[MGT外部回发][ERROR] reason=invalid_egress_ip"
+                  << " egressSrcIp=" << egressSrcIp
+                  << " egressDstIp=" << egressDstIp << std::endl;
+        return;
+    }
+    runtime->egressSrcIp = Ipv4Address(egressSrcIp.c_str());
+    runtime->egressDstIp = Ipv4Address(egressDstIp.c_str());
+    runtime->egressSrcPortOverride = egressSrcPortOverride;
+    runtime->egressDstPortOverride = egressDstPortOverride;
+
+    EmuFdNetDeviceHelper ingressEmu;
+    ingressEmu.SetDeviceName(ingressDeviceName);
+    NetDeviceContainer ingressDevices = ingressEmu.Install(runtime->sourceSatelliteNode);
+    if (ingressDevices.GetN() == 0 || !ingressDevices.Get(0))
+    {
+        runtime->state = ExternalMrState::FAILED;
+        std::cerr << "[MGT外部EMU][ERROR] reason=ingress_install_failed" << std::endl;
+        return;
+    }
+    runtime->ingressEmuDev = ingressDevices.Get(0);
+    runtime->ingressEmuDev->SetAddress(Mac48Address(ingressMacText.c_str()));
+    runtime->ingressEmuMac = Mac48Address::ConvertFrom(runtime->ingressEmuDev->GetAddress());
+    runtime->ingressEmuDev->SetPromiscReceiveCallback(
+        MakeBoundCallback(&HandleExternalIngressEmuPromiscPacket,
+                          runtime,
+                          buildContext,
+                          ingressUdpDstPort,
+                          ingressMaxFrameBytes,
+                          queueMaxPackets,
+                          businessId,
+                          flowId,
+                          sessionId,
+                          mrGroupId,
+                          controlPort,
+                          dataPort,
+                          requestedPathCount,
+                          reservedBandwidthKbps,
+                          mrStopTime));
+
+    EmuFdNetDeviceHelper egressEmu;
+    egressEmu.SetDeviceName(egressDeviceName);
+    NetDeviceContainer egressDevices = egressEmu.Install(runtime->destinationGatewayNode);
+    if (egressDevices.GetN() == 0 || !egressDevices.Get(0))
+    {
+        runtime->state = ExternalMrState::FAILED;
+        std::cerr << "[MGT外部EMU][ERROR] reason=egress_install_failed" << std::endl;
+        return;
+    }
+    runtime->egressEmuDev = egressDevices.Get(0);
+    runtime->egressEmuMac = Mac48Address::ConvertFrom(runtime->egressEmuDev->GetAddress());
+
+    runtime->egressDstMac = Mac48Address(egressDstMacText.c_str());
+    runtime->state = ExternalMrState::IDLE;
+
+    std::cout << "[MGT外部EMU] ingress nodeId="
+              << runtime->sourceSatelliteNode->GetId()
+              << " linuxDevice=" << ingressDeviceName
+              << " emuMac=" << runtime->ingressEmuMac << std::endl;
+    std::cout << "[MGT外部EMU] ingress fixedMac=" << ingressMacText << std::endl;
+    std::cout << "[MGT外部EMU] egress nodeId="
+              << runtime->destinationGatewayNode->GetId()
+              << " linuxDevice=" << egressDeviceName
+              << " emuMac=" << runtime->egressEmuMac << std::endl;
+    std::cout << "[MGT外部EMU] recommendedTargetGroundIp="
+              << runtime->recommendedTargetGroundIp << std::endl;
+    std::cout << "[MGT外部EMU] ingressUdpDstPort=" << ingressUdpDstPort << std::endl;
+    std::cout << "[MGT外部EMU] ingressMaxFrameBytes=" << ingressMaxFrameBytes << std::endl;
+    std::cout << "[MGT外部EMU] egressSrcIp=" << egressSrcIp << std::endl;
+    std::cout << "[MGT外部EMU] egressDstIp=" << egressDstIp << std::endl;
+    std::cout << "[MGT外部EMU] egressSrcPortOverride=" << egressSrcPortOverride << std::endl;
+    std::cout << "[MGT外部EMU] egressDstPortOverride=" << egressDstPortOverride << std::endl;
+    std::cout << "[MGT外部EMU] egressDstMac=" << runtime->egressDstMac << std::endl;
+    std::cout << "[MGT外部EMU] state=" << ToString(runtime->state) << std::endl;
+    std::cout << "[MGT外部EMU] 外部发包建议：EthernetDst="
+              << runtime->ingressEmuMac
+              << " IpDst=" << runtime->recommendedTargetGroundIp
+              << " UdpDstPort=" << ingressUdpDstPort << std::endl;
+}
+
+bool
+IsExternalMgtInstallReady(const ExternalEmuMrRuntime& runtime,
+                          const ExternalMrBuildContext& context,
+                          std::string& reason)
+{
+    if (!runtime.sourceSatelliteNode)
+    {
+        reason = "source_node_missing";
+        return false;
+    }
+    if (!runtime.destinationGatewayNode)
+    {
+        reason = "destination_gateway_missing";
+        return false;
+    }
+    if (runtime.recommendedTargetGroundIp == Ipv4Address::GetAny() ||
+        runtime.recommendedTargetGroundIp == Ipv4Address::GetZero())
+    {
+        reason = "recommended_target_ground_ip_missing";
+        return false;
+    }
+    if (!context.allNodes)
+    {
+        reason = "all_nodes_not_ready";
+        return false;
+    }
+    if (!context.satellites)
+    {
+        reason = "satellites_not_ready";
+        return false;
+    }
+    if (!context.gateways)
+    {
+        reason = "gateways_not_ready";
+        return false;
+    }
+    if (!context.qosState)
+    {
+        reason = "qos_state_not_ready";
+        return false;
+    }
+    if (!context.satelliteFlowtables)
+    {
+        reason = "satellite_flowtables_not_ready";
+        return false;
+    }
+    if (!context.satelliteSwitches)
+    {
+        reason = "satellite_switches_not_ready";
+        return false;
+    }
+    if (context.satelliteCount == 0)
+    {
+        reason = "satellite_count_zero";
+        return false;
+    }
+    if (!context.bridgeTable)
+    {
+        reason = "bridge_table_not_ready";
+        return false;
+    }
+    if (!context.externalOspfBusinessPaths)
+    {
+        reason = "external_ospf_business_paths_not_ready";
+        return false;
+    }
+
+    reason = "ready";
+    return true;
+}
+
+void
+TryInstallExternalMgtSystem(ExternalEmuMrRuntime* runtime,
+                            ExternalMrBuildContext* buildContext,
+                            const std::string& ingressDeviceName,
+                            const std::string& ingressMacText,
+                            const std::string& egressDeviceName,
+                            uint16_t ingressUdpDstPort,
+                            uint32_t ingressMaxFrameBytes,
+                            uint32_t queueMaxPackets,
+                            uint32_t businessId,
+                            uint32_t flowId,
+                            uint32_t sessionId,
+                            uint32_t mrGroupId,
+                            uint16_t controlPort,
+                            uint16_t dataPort,
+                            uint32_t requestedPathCount,
+                            double reservedBandwidthKbps,
+                            double mrStopTime,
+                            const std::string& egressSrcIp,
+                            const std::string& egressDstIp,
+                            uint16_t egressSrcPortOverride,
+                            uint16_t egressDstPortOverride,
+                            const std::string& egressDstMacText)
+{
+    if (!runtime || !buildContext)
+    {
+        std::cerr << "[MGT外部系统][ERROR] install attempt failed reason=runtime_or_context_null"
+                  << std::endl;
+        return;
+    }
+
+    const double now = Simulator::Now().GetSeconds();
+    std::cout << "[MGT外部系统] install attempt time=" << now
+              << "s state=" << ToString(runtime->state) << std::endl;
+
+    if (runtime->state == ExternalMrState::IDLE || runtime->state == ExternalMrState::ACTIVE)
+    {
+        std::cout << "[MGT外部系统] already installed time=" << now
+                  << "s state=" << ToString(runtime->state) << std::endl;
+        return;
+    }
+    if (runtime->state == ExternalMrState::FAILED)
+    {
+        std::cerr << "[MGT外部系统][ERROR] install skipped reason=runtime_failed" << std::endl;
+        return;
+    }
+
+    std::string readyReason;
+    if (!IsExternalMgtInstallReady(*runtime, *buildContext, readyReason))
+    {
+        constexpr double retryAfterSeconds = 0.5;
+        std::cout << "[MGT外部系统][WAIT] time=" << now
+                  << "s reason=" << readyReason
+                  << " retryAfter=" << retryAfterSeconds << "s" << std::endl;
+        Simulator::Schedule(Seconds(retryAfterSeconds),
+                            [runtime,
+                             buildContext,
+                             ingressDeviceName,
+                             ingressMacText,
+                             egressDeviceName,
+                             ingressUdpDstPort,
+                             ingressMaxFrameBytes,
+                             queueMaxPackets,
+                             businessId,
+                             flowId,
+                             sessionId,
+                             mrGroupId,
+                             controlPort,
+                             dataPort,
+                             requestedPathCount,
+                             reservedBandwidthKbps,
+                             mrStopTime,
+                             egressSrcIp,
+                             egressDstIp,
+                             egressSrcPortOverride,
+                             egressDstPortOverride,
+                             egressDstMacText]() {
+                                TryInstallExternalMgtSystem(runtime,
+                                                            buildContext,
+                                                            ingressDeviceName,
+                                                            ingressMacText,
+                                                            egressDeviceName,
+                                                            ingressUdpDstPort,
+                                                            ingressMaxFrameBytes,
+                                                            queueMaxPackets,
+                                                            businessId,
+                                                            flowId,
+                                                            sessionId,
+                                                            mrGroupId,
+                                                            controlPort,
+                                                            dataPort,
+                                                            requestedPathCount,
+                                                            reservedBandwidthKbps,
+                                                            mrStopTime,
+                                                            egressSrcIp,
+                                                            egressDstIp,
+                                                            egressSrcPortOverride,
+                                                            egressDstPortOverride,
+                                                            egressDstMacText);
+                            });
+        return;
+    }
+
+    std::cout << "[MGT外部系统] readiness ready time=" << now
+              << "s reason=" << readyReason << std::endl;
+
+    std::string installReason;
+    if (!CreateExternalHighPriorityFlow(*runtime,
+                                        businessId,
+                                        flowId,
+                                        sessionId,
+                                        mrGroupId,
+                                        controlPort,
+                                        dataPort,
+                                        requestedPathCount,
+                                        reservedBandwidthKbps,
+                                        now,
+                                        mrStopTime,
+                                        installReason))
+    {
+        runtime->state = ExternalMrState::FAILED;
+        std::cerr << "[MGT外部系统][ERROR] create external flow failed reason="
+                  << installReason << std::endl;
+        return;
+    }
+
+    const double appStartSeconds = Simulator::Now().GetSeconds() + 0.001;
+    if (!InstallExternalMrRsvpApplications(*runtime,
+                                           *buildContext,
+                                           appStartSeconds,
+                                           mrStopTime,
+                                           installReason))
+    {
+        runtime->state = ExternalMrState::FAILED;
+        std::cerr << "[MGT外部系统][ERROR] install external apps failed reason="
+                  << installReason << std::endl;
+        return;
+    }
+
+    InstallExternalEmuMrDevices(runtime,
+                                buildContext,
+                                ingressDeviceName,
+                                ingressMacText,
+                                egressDeviceName,
+                                ingressUdpDstPort,
+                                ingressMaxFrameBytes,
+                                queueMaxPackets,
+                                businessId,
+                                flowId,
+                                sessionId,
+                                mrGroupId,
+                                controlPort,
+                                dataPort,
+                                requestedPathCount,
+                                reservedBandwidthKbps,
+                                mrStopTime,
+                                egressSrcIp,
+                                egressDstIp,
+                                egressSrcPortOverride,
+                                egressDstPortOverride,
+                                egressDstMacText);
+    if (runtime->state == ExternalMrState::FAILED)
+    {
+        std::cerr << "[MGT外部系统][ERROR] install external EMU failed" << std::endl;
+        return;
+    }
+
+    runtime->state = ExternalMrState::IDLE;
+    std::cout << "[MGT外部系统] install done time=" << Simulator::Now().GetSeconds()
+              << "s state=" << ToString(runtime->state) << std::endl;
+}
+
 void
 ApplyHighPriorityEffectiveModeFromInstalledPathCount(HighPriorityRsvpFlowContext& flow)
 {
@@ -4961,6 +7499,13 @@ InstallExplicitHighPriorityMrDataPlanePath(HighPriorityRsvpFlowContext& flow,
         Ipv4Address nextHopAddress;
         if (!ResolveNextHopAddressOnLinkLocal(currentNode, nextNode, nextHopAddress))
         {
+            std::cerr << "[MGT外部MR][FLOWTABLE-INSTALL][ERROR]"
+                      << " time=" << Simulator::Now().GetSeconds() << "s"
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId
+                      << " nodeId=" << currentNodeId
+                      << " nextNodeId=" << nextNodeId
+                      << " reason=next_hop_address_unresolved" << std::endl;
             if (detailOut && detailOut->is_open())
             {
                 *detailOut << "pathId=" << pathId
@@ -5036,6 +7581,14 @@ InstallExplicitHighPriorityMrDataPlanePath(HighPriorityRsvpFlowContext& flow,
 
         if (!currentNode || qosOutInterface == RsvpApp::RSVP_INVALID_INTERFACE)
         {
+            std::cerr << "[MGT外部MR][FLOWTABLE-INSTALL][ERROR]"
+                      << " time=" << Simulator::Now().GetSeconds() << "s"
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId
+                      << " nodeId=" << currentNodeId
+                      << " nextNodeId=" << nextNodeId
+                      << " reason=qos_out_interface_unresolved"
+                      << " nextHop=" << nextHopAddress << std::endl;
             if (detailOut && detailOut->is_open())
             {
                 *detailOut << "pathId=" << pathId
@@ -5048,6 +7601,14 @@ InstallExplicitHighPriorityMrDataPlanePath(HighPriorityRsvpFlowContext& flow,
 
         if (flowtableOutPort == RsvpApp::RSVP_INVALID_INTERFACE)
         {
+            std::cerr << "[MGT外部MR][FLOWTABLE-INSTALL][ERROR]"
+                      << " time=" << Simulator::Now().GetSeconds() << "s"
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId
+                      << " nodeId=" << currentNodeId
+                      << " nextNodeId=" << nextNodeId
+                      << " reason=outport_not_found"
+                      << " nextHop=" << nextHopAddress << std::endl;
             if (detailOut && detailOut->is_open())
             {
                 *detailOut << "pathId=" << pathId
@@ -5085,6 +7646,30 @@ InstallExplicitHighPriorityMrDataPlanePath(HighPriorityRsvpFlowContext& flow,
                   << static_cast<int>(flowtableOutPort) << "," << nextNodeId << ","
                   << dataPlaneFlowId;
             satelliteFlowtables[currentNodeId].push_back(entry.str());
+            std::cout << "[MGT外部MR][FLOWTABLE-INSTALL]"
+                      << " time=" << Simulator::Now().GetSeconds() << "s"
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId
+                      << " nodeId=" << currentNodeId
+                      << " nextNodeId=" << nextNodeId
+                      << " outport=" << flowtableOutPort
+                      << " hopIndex=" << i
+                      << " hopTotal=" << (pathNodes.size() - 1)
+                      << " installResult=true" << std::endl;
+        }
+        else
+        {
+            std::cerr << "[MGT外部MR][FLOWTABLE-INSTALL][WARN]"
+                      << " time=" << Simulator::Now().GetSeconds() << "s"
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId
+                      << " nodeId=" << currentNodeId
+                      << " nextNodeId=" << nextNodeId
+                      << " outport=" << flowtableOutPort
+                      << " hopIndex=" << i
+                      << " hopTotal=" << (pathNodes.size() - 1)
+                      << " installResult=false"
+                      << " reason=node_is_not_satellite_or_flowtable_vector_missing" << std::endl;
         }
 
         MrForwardingHopInstall hop;
@@ -9482,6 +12067,30 @@ main(int argc, char* argv[])
     uint16_t mgtListenPort = 9000;
     uint16_t mgtUdpPortBase = 11000;
     uint16_t mgtControlPortBase = 10000;
+    bool mgtEnableExternalEmuMrInput = false;
+    std::string mgtExternalIngressDeviceName = "ens33";
+    std::string mgtExternalEgressDeviceName = "ens33";
+    std::string mgtExternalIngressMac = "00:00:00:00:0f:55";
+    uint32_t mgtExternalSourceSatelliteNodeId = 0;
+    uint32_t mgtExternalDestinationGatewayIndex = 0;
+    uint16_t mgtExternalIngressUdpDstPort = 6000;
+    uint32_t mgtExternalIngressMaxFrameBytes = 1000;
+    double mgtExternalInstallTimeSeconds = 35.0;
+    double mgtExternalIdleTeardownSeconds = 30.0;
+    uint32_t mgtExternalBusinessId = 900000;
+    uint32_t mgtExternalFlowId = 300;
+    uint32_t mgtExternalSessionId = 100300;
+    uint32_t mgtExternalMrGroupId = 300;
+    uint16_t mgtExternalDataPort = 11000;
+    uint16_t mgtExternalControlPort = 10000;
+    uint32_t mgtExternalMrPathCount = 3;
+    double mgtExternalReservedBandwidthKbps = 100000.0;
+    uint32_t mgtExternalQueueMaxPackets = 10000;
+    std::string mgtExternalEgressSrcIp = "192.168.100.201";
+    std::string mgtExternalEgressDstIp = "192.168.100.1";
+    uint16_t mgtExternalEgressSrcPort = 0;
+    uint16_t mgtExternalEgressDstPort = 0;
+    std::string mgtExternalEgressDstMac = "00:50:56:c0:00:08";
 
     CommandLine cmd;
     double dynamicMetricSampleWindowSeconds = 10.0;     // 用于动态OSPF度量采样的时间窗长度
@@ -9565,6 +12174,78 @@ main(int argc, char* argv[])
     cmd.AddValue("mgtControlPortBase",
                  "Control port base reserved for future external management packet input",
                  mgtControlPortBase);
+    cmd.AddValue("mgtEnableExternalEmuMrInput",
+                 "Enable external Emu MR-RSVP runtime skeleton; this run only records config/state",
+                 mgtEnableExternalEmuMrInput);
+    cmd.AddValue("mgtExternalIngressDeviceName",
+                 "External ingress Emu device name reserved for future packet input",
+                 mgtExternalIngressDeviceName);
+    cmd.AddValue("mgtExternalEgressDeviceName",
+                 "External egress Emu device name reserved for future packet output",
+                 mgtExternalEgressDeviceName);
+    cmd.AddValue("mgtExternalIngressMac",
+                 "Fixed MAC address for external ingress EmuFdNetDevice",
+                 mgtExternalIngressMac);
+    cmd.AddValue("mgtExternalSourceSatelliteNodeId",
+                 "Satellite node id reserved as external MR ingress source",
+                 mgtExternalSourceSatelliteNodeId);
+    cmd.AddValue("mgtExternalDestinationGatewayIndex",
+                 "Gateway index reserved as external MR destination",
+                 mgtExternalDestinationGatewayIndex);
+    cmd.AddValue("mgtExternalIngressUdpDstPort",
+                 "UDP destination port accepted by future external MR ingress",
+                 mgtExternalIngressUdpDstPort);
+    cmd.AddValue("mgtExternalIngressMaxFrameBytes",
+                 "Maximum future external ingress frame size in bytes",
+                 mgtExternalIngressMaxFrameBytes);
+    cmd.AddValue("mgtExternalInstallTimeSeconds",
+                 "External MR install time; default 35s; <0 follows businessTrafficStartSeconds or businessStartOffsetSeconds",
+                 mgtExternalInstallTimeSeconds);
+    cmd.AddValue("mgtExternalIdleTeardownSeconds",
+                 "External MR idle teardown timeout after last ground unique receive",
+                 mgtExternalIdleTeardownSeconds);
+    cmd.AddValue("mgtExternalBusinessId",
+                 "Synthetic business id reserved for external MR flow context",
+                 mgtExternalBusinessId);
+    cmd.AddValue("mgtExternalFlowId",
+                 "Synthetic FlowId reserved for external MR data plane",
+                 mgtExternalFlowId);
+    cmd.AddValue("mgtExternalSessionId",
+                 "Synthetic RSVP base session id reserved for external MR flow",
+                 mgtExternalSessionId);
+    cmd.AddValue("mgtExternalMrGroupId",
+                 "Synthetic MR group id reserved for external MR flow",
+                 mgtExternalMrGroupId);
+    cmd.AddValue("mgtExternalDataPort",
+                 "UDP data port reserved for external MR receiver",
+                 mgtExternalDataPort);
+    cmd.AddValue("mgtExternalControlPort",
+                 "RSVP control port reserved for external MR session",
+                 mgtExternalControlPort);
+    cmd.AddValue("mgtExternalMrPathCount",
+                 "Requested MR path count reserved for external MR flow",
+                 mgtExternalMrPathCount);
+    cmd.AddValue("mgtExternalReservedBandwidthKbps",
+                 "Reserved bandwidth for future external MR RSVP session in Kbps",
+                 mgtExternalReservedBandwidthKbps);
+    cmd.AddValue("mgtExternalQueueMaxPackets",
+                 "Maximum queued external raw packets before future MR session is active",
+                 mgtExternalQueueMaxPackets);
+    cmd.AddValue("mgtExternalEgressSrcIp",
+                 "Source IPv4 address reserved for future external egress packets",
+                 mgtExternalEgressSrcIp);
+    cmd.AddValue("mgtExternalEgressDstIp",
+                 "Destination IPv4 address reserved for future external egress packets",
+                 mgtExternalEgressDstIp);
+    cmd.AddValue("mgtExternalEgressSrcPort",
+                 "Source UDP port for future external egress; 0 means original UDP dstPort",
+                 mgtExternalEgressSrcPort);
+    cmd.AddValue("mgtExternalEgressDstPort",
+                 "Destination UDP port for future external egress; 0 means original UDP srcPort",
+                 mgtExternalEgressDstPort);
+    cmd.AddValue("mgtExternalEgressDstMac",
+                 "Destination MAC address reserved for future external egress",
+                 mgtExternalEgressDstMac);
 
     cmd.AddValue("dynamicMetricSampleWindowSeconds",
                  "Window seconds for directed ISL metric sampling",
@@ -9778,6 +12459,55 @@ main(int argc, char* argv[])
                  "Window seconds for collecting ISL bandwidth statistics",
                  liveOspfMetricProbeWindowSeconds);
     cmd.Parse(argc, argv);
+
+    if (!IsValidMac48Text(mgtExternalIngressMac))
+    {
+        NS_FATAL_ERROR("外部MGT ingress MAC参数非法：mgtExternalIngressMac="
+                       << mgtExternalIngressMac
+                       << "，必须为 xx:xx:xx:xx:xx:xx 格式的48位十六进制MAC地址");
+    }
+    const Mac48Address parsedMgtExternalIngressMac(mgtExternalIngressMac.c_str());
+    (void)parsedMgtExternalIngressMac;
+
+    std::cout << "[MGT外部配置] enableExternalEmuMrInput="
+              << (mgtEnableExternalEmuMrInput ? "true" : "false") << std::endl;
+    std::cout << "[MGT外部配置] sourceNodeId="
+              << mgtExternalSourceSatelliteNodeId << std::endl;
+    std::cout << "[MGT外部配置] gatewayIndex="
+              << mgtExternalDestinationGatewayIndex << std::endl;
+    std::cout << "[MGT外部配置] ingressDevice="
+              << mgtExternalIngressDeviceName << std::endl;
+    std::cout << "[MGT外部配置] egressDevice="
+              << mgtExternalEgressDeviceName << std::endl;
+    std::cout << "[MGT外部配置] ingressMac="
+              << mgtExternalIngressMac << std::endl;
+    std::cout << "[MGT外部配置] ingressUdpDstPort="
+              << mgtExternalIngressUdpDstPort << std::endl;
+    std::cout << "[MGT外部配置] ingressMaxFrameBytes="
+              << mgtExternalIngressMaxFrameBytes << std::endl;
+    std::cout << "[MGT外部配置] queueMaxPackets="
+              << mgtExternalQueueMaxPackets << std::endl;
+    std::cout << "[MGT外部配置] businessId=" << mgtExternalBusinessId << std::endl;
+    std::cout << "[MGT外部配置] flowId=" << mgtExternalFlowId << std::endl;
+    std::cout << "[MGT外部配置] sessionId=" << mgtExternalSessionId << std::endl;
+    std::cout << "[MGT外部配置] mrGroupId=" << mgtExternalMrGroupId << std::endl;
+    std::cout << "[MGT外部配置] controlPort=" << mgtExternalControlPort << std::endl;
+    std::cout << "[MGT外部配置] dataPort=" << mgtExternalDataPort << std::endl;
+    std::cout << "[MGT外部配置] requestedPathCount="
+              << mgtExternalMrPathCount << std::endl;
+    std::cout << "[MGT外部配置] reservedBandwidthKbps="
+              << mgtExternalReservedBandwidthKbps << std::endl;
+    std::cout << "[MGT外部配置] installTimeSeconds="
+              << mgtExternalInstallTimeSeconds << std::endl;
+    std::cout << "[MGT外部配置] idleTeardownSeconds="
+              << mgtExternalIdleTeardownSeconds << std::endl;
+    std::cout << "[MGT外部配置] egressSrcIp=" << mgtExternalEgressSrcIp << std::endl;
+    std::cout << "[MGT外部配置] egressDstIp=" << mgtExternalEgressDstIp << std::endl;
+    std::cout << "[MGT外部配置] egressDstMac=" << mgtExternalEgressDstMac << std::endl;
+    std::cout << "[MGT外部配置] egressSrcPortOverride="
+              << mgtExternalEgressSrcPort << std::endl;
+    std::cout << "[MGT外部配置] egressDstPortOverride="
+              << mgtExternalEgressDstPort << std::endl;
 
     if (enableRealtime)
     {
@@ -10384,6 +13114,16 @@ main(int argc, char* argv[])
         mrRsvpStopTime = businessStartOffsetSeconds + std::max(1.0, simulate_end);
     }
 
+    ExternalEmuMrRuntime externalRuntime;
+    externalRuntime.state = mgtEnableExternalEmuMrInput
+                                ? ExternalMrState::WAITING_INSTALL_TIME
+                                : ExternalMrState::DISABLED;
+    std::unordered_map<int, std::vector<int>> externalOspfBusinessPaths;
+    ExternalMrBuildContext externalBuildContext;
+    const double externalInstallTimeSeconds =
+        ResolveExternalInstallTimeSeconds(mgtExternalInstallTimeSeconds,
+                                          g_businessTrafficStartSeconds,
+                                          businessStartOffsetSeconds);
 
     /******* MGT实时仿真：不创建内部业务 *******/
     BusinessManagerHelper bm;
@@ -10407,6 +13147,47 @@ main(int argc, char* argv[])
                   << " dgmSourceSatelliteCount=" << dgmSourceSatelliteCount
                   << " 信关站数量 gatewayCount=" << gatewayCount << std::endl;
         return 1;
+    }
+
+    externalRuntime.sourceSatelliteNode =
+        FindNodeByIdLocal(allNodes, mgtExternalSourceSatelliteNodeId);
+    if (mgtExternalDestinationGatewayIndex < gateways.GetN())
+    {
+        externalRuntime.destinationGatewayNode = gateways.Get(mgtExternalDestinationGatewayIndex);
+    }
+    externalRuntime.egressDstMac = Mac48Address(mgtExternalEgressDstMac.c_str());
+
+    if (mgtEnableExternalEmuMrInput)
+    {
+        if (!externalRuntime.sourceSatelliteNode)
+        {
+            std::cerr << "[MGT外部MR][ERROR] reason=source_satellite_node_unresolved"
+                      << " sourceSatelliteNodeId=" << mgtExternalSourceSatelliteNodeId
+                      << std::endl;
+            return 1;
+        }
+        if (!externalRuntime.destinationGatewayNode)
+        {
+            std::cerr << "[MGT外部MR][ERROR] reason=destination_gateway_node_unresolved"
+                      << " destinationGatewayIndex=" << mgtExternalDestinationGatewayIndex
+                      << " gatewayCount=" << gateways.GetN() << std::endl;
+            return 1;
+        }
+        Ipv4Address externalRecommendedTargetIp;
+        if (!GetPreferredDestinationIpv4(externalRuntime.destinationGatewayNode,
+                                         externalRecommendedTargetIp))
+        {
+            std::cerr << "[MGT外部MR][ERROR] reason=preferred_ground_ip_unresolved"
+                      << " destinationGatewayIndex=" << mgtExternalDestinationGatewayIndex
+                      << " destinationGatewayNodeId="
+                      << externalRuntime.destinationGatewayNode->GetId() << std::endl;
+            return 1;
+        }
+        externalRuntime.recommendedTargetGroundIp = externalRecommendedTargetIp;
+
+        std::cout << "[MGT外部MR] recommendedTargetGroundIp="
+                  << externalRuntime.recommendedTargetGroundIp << std::endl;
+        std::cout << "[MGT外部MR] state=" << ToString(externalRuntime.state) << std::endl;
     }
 
     noccMgr.SetAllBusinesses(businessesExt);
@@ -10779,9 +13560,24 @@ main(int argc, char* argv[])
     ScheduleOspfNeighborSnapshotLog(satellites, 50.0, false);
     ospfApps.Start(Seconds(1.0));
     ospfApps.Stop(Seconds(ospfStopSeconds));
-    Ptr<TargetMrSourceRoutingProtocol> targetMrSourceRouting =
-        InstallTargetMrSourceRoutingProtocol(allNodes, 158u);
-    const bool targetMrSourceRoutingInstalled = targetMrSourceRouting != nullptr;
+    Ptr<TargetMrSourceRoutingProtocol> targetMrSourceRouting;
+    bool targetMrSourceRoutingInstalled = false;
+    if (!mgtEnableExternalEmuMrInput)
+    {
+        targetMrSourceRouting = InstallTargetMrSourceRoutingProtocol(allNodes, 158u);
+        targetMrSourceRoutingInstalled = targetMrSourceRouting != nullptr;
+    }
+    else
+    {
+        std::cout << "[MR-SOURCE-ROUTE-FIX] legacy node158 source route disabled for external MGT mode"
+                  << " externalSourceNodeId=" << mgtExternalSourceSatelliteNodeId
+                  << " externalBaseFlowId=" << mgtExternalFlowId
+                  << " expectedDynamicChildFlows="
+                  << GetMrDataPlaneFlowIdLocal(mgtExternalFlowId, 1) << ","
+                  << GetMrDataPlaneFlowIdLocal(mgtExternalFlowId, 2) << ","
+                  << GetMrDataPlaneFlowIdLocal(mgtExternalFlowId, 3)
+                  << std::endl;
+    }
     WriteRoutingChainSummary(dirName / "routing_chain_summary.txt", allNodes, 158u);
     WriteMrSourceRouteFixSummary(dirName / "mr_source_route_fix_summary.txt",
                                  targetMrSourceRouting,
@@ -10895,6 +13691,63 @@ main(int argc, char* argv[])
     // 高优先级应用不在OSPF预热前安装；
     // OSPF初始收敛完成后，根据enableMrRsvp选择安装完整MR-RSVP协议或仅安装Tagged UDP数据应用。
 
+    if (mgtEnableExternalEmuMrInput)
+    {
+        if (externalInstallTimeSeconds < 0.0)
+        {
+            std::cerr << "[MGT外部EMU][ERROR] reason=negative_external_install_time"
+                      << " installTimeSeconds=" << externalInstallTimeSeconds << std::endl;
+        }
+        else
+        {
+            Simulator::Schedule(Seconds(externalInstallTimeSeconds),
+                                [&externalRuntime,
+                                 &externalBuildContext,
+                                 mgtExternalIngressDeviceName,
+                                 mgtExternalIngressMac,
+                                 mgtExternalEgressDeviceName,
+                                 mgtExternalIngressUdpDstPort,
+                                 mgtExternalIngressMaxFrameBytes,
+                                 mgtExternalQueueMaxPackets,
+                                 mgtExternalBusinessId,
+                                 mgtExternalFlowId,
+                                 mgtExternalSessionId,
+                                 mgtExternalMrGroupId,
+                                 mgtExternalControlPort,
+                                 mgtExternalDataPort,
+                                 mgtExternalMrPathCount,
+                                 mgtExternalReservedBandwidthKbps,
+                                 mrRsvpStopTime,
+                                 mgtExternalEgressSrcIp,
+                                 mgtExternalEgressDstIp,
+                                 mgtExternalEgressSrcPort,
+                                 mgtExternalEgressDstPort,
+                                 mgtExternalEgressDstMac]() {
+                                    TryInstallExternalMgtSystem(&externalRuntime,
+                                                                &externalBuildContext,
+                                                                mgtExternalIngressDeviceName,
+                                                                mgtExternalIngressMac,
+                                                                mgtExternalEgressDeviceName,
+                                                                mgtExternalIngressUdpDstPort,
+                                                                mgtExternalIngressMaxFrameBytes,
+                                                                mgtExternalQueueMaxPackets,
+                                                                mgtExternalBusinessId,
+                                                                mgtExternalFlowId,
+                                                                mgtExternalSessionId,
+                                                                mgtExternalMrGroupId,
+                                                                mgtExternalControlPort,
+                                                                mgtExternalDataPort,
+                                                                mgtExternalMrPathCount,
+                                                                mgtExternalReservedBandwidthKbps,
+                                                                mrRsvpStopTime,
+                                                                mgtExternalEgressSrcIp,
+                                                                mgtExternalEgressDstIp,
+                                                                mgtExternalEgressSrcPort,
+                                                                mgtExternalEgressDstPort,
+                                                                mgtExternalEgressDstMac);
+                                });
+        }
+    }
 
     std::unordered_map<uint32_t, uint64_t> routeSigSnapshot1;
     std::unordered_map<uint32_t, uint64_t> routeSigSnapshot2;
@@ -11073,6 +13926,20 @@ main(int argc, char* argv[])
               << " gatewayProjectionSkipped=" << fullFibResult.gatewayProjectionSkipped
               << " userProjectionEntries=" << fullFibResult.userProjectionEntries
               << " userProjectionSkipped=" << fullFibResult.userProjectionSkipped << std::endl;
+
+    externalBuildContext.allNodes = &allNodes;
+    externalBuildContext.satellites = &satellites;
+    externalBuildContext.gateways = &gateways;
+    externalBuildContext.qosState = rsvpQosState;
+    externalBuildContext.satelliteFlowtables = &fullFibResult.satelliteFlowtables;
+    externalBuildContext.satelliteSwitches = &switches;
+    externalBuildContext.satelliteCount = satellites.GetN();
+    externalBuildContext.externalOspfBusinessPaths = &externalOspfBusinessPaths;
+    externalBuildContext.resultsDir = dirName;
+    externalBuildContext.allowTopologyFallbackMrPaths = allowTopologyFallbackMrPaths;
+    externalBuildContext.aggregatedOspfGraphEdges = aggregatedOspfGraphEdgesForProvider;
+    externalBuildContext.bridgeTable = &bridgeTable;
+
     if (enableMrRsvp)
     {
         RefreshHighPriorityMrDataPlaneFromExplicitPaths(
@@ -11556,7 +14423,15 @@ main(int argc, char* argv[])
     }
     satelliteNetDevice::SetForwardTraceCallback(&RecordHighPrioritySatelliteForwardTrace);
     groundNetDevice::SetForwardTraceCallback(&RecordHighPriorityGroundForwardTrace);
-    InstallMrSourceFirstHopTrace(allNodes);
+    if (!mgtEnableExternalEmuMrInput)
+    {
+        InstallMrSourceFirstHopTrace(allNodes);
+    }
+    else
+    {
+        std::cout << "[MR源端第一跳诊断] legacy node158 first-hop trace disabled for external MGT mode"
+                  << std::endl;
+    }
 
     std::cout << "初始流表下发完成，准备进入MGT实时仿真阶段。" << std::endl;
 
@@ -11641,14 +14516,22 @@ main(int argc, char* argv[])
         mgtSummary << "note=No MyUdpClient/MyUdpServer/RsvpTaggedUdpClient/RsvpMrUdpReceiver traffic applications were installed by this scenario.\n";
     }
 
-    WriteMrSourceFirstHopTrace(dirName / "multi_mr_source_first_hop_trace.csv",
-                               dirName / "multi_mr_source_first_hop_summary.txt",
-                               enableMrRsvp,
-                               enableTargetedLinkFailure,
-                               targetFailureSrcNodeId,
-                               targetFailureDstNodeId,
-                               targetFailureDownSeconds,
-                               targetFailureUpSeconds);
+    if (!mgtEnableExternalEmuMrInput)
+    {
+        WriteMrSourceFirstHopTrace(dirName / "multi_mr_source_first_hop_trace.csv",
+                                   dirName / "multi_mr_source_first_hop_summary.txt",
+                                   enableMrRsvp,
+                                   enableTargetedLinkFailure,
+                                   targetFailureSrcNodeId,
+                                   targetFailureDstNodeId,
+                                   targetFailureDownSeconds,
+                                   targetFailureUpSeconds);
+    }
+    else
+    {
+        std::cout << "[MR源端第一跳诊断] legacy node158 first-hop trace summary disabled for external MGT mode"
+                  << std::endl;
+    }
     WriteMrSourceRouteFixSummary(dirName / "mr_source_route_fix_summary.txt",
                                  targetMrSourceRouting,
                                  targetMrSourceRoutingInstalled);

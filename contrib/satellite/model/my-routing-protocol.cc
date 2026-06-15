@@ -13,6 +13,7 @@
 #include "ns3/simulator.h"
 
 #include <iomanip>
+#include <iostream>
 #include <limits>
 
 using std::make_pair;
@@ -22,6 +23,155 @@ namespace ns3
     
 NS_LOG_COMPONENT_DEFINE("MyRoutingProtocol");
 NS_OBJECT_ENSURE_REGISTERED(MyRoutingProtocol);
+
+namespace
+{
+
+bool
+IsMgtDiagFlow(uint32_t flowId)
+{
+    return flowId == 300u || flowId == 30001u || flowId == 30002u || flowId == 30003u;
+}
+
+struct MgtRouteDiagPacketIds
+{
+    uint32_t packetFlowId{0};
+    bool hasFlowIdTag{false};
+    uint32_t flowIdTag{9999999};
+};
+
+MgtRouteDiagPacketIds
+GetMgtRouteDiagPacketIds(Ptr<const Packet> packet)
+{
+    MgtRouteDiagPacketIds ids;
+    if (!packet)
+    {
+        return ids;
+    }
+    ids.packetFlowId = packet->FlowID;
+    FlowIdTag tag;
+    ids.hasFlowIdTag = packet->PeekPacketTag(tag);
+    if (ids.hasFlowIdTag)
+    {
+        ids.flowIdTag = tag.GetFlowId();
+    }
+    return ids;
+}
+
+bool
+ShouldPrintMgtRouteDiag(const MgtRouteDiagPacketIds& ids,
+                        const Ipv4Header& header,
+                        uint32_t nodeId)
+{
+    return header.GetDestination() == Ipv4Address("10.1.9.51") ||
+           IsMgtDiagFlow(ids.packetFlowId) || IsMgtDiagFlow(ids.flowIdTag) ||
+           (nodeId == 0u && header.GetProtocol() == 17u);
+}
+
+std::string
+FormatRouteOutputDeviceIf(Ptr<Ipv4> ipv4, Ptr<NetDevice> dev)
+{
+    if (!ipv4 || !dev)
+    {
+        return "none";
+    }
+    const int32_t ifIndex = ipv4->GetInterfaceForDevice(dev);
+    if (ifIndex < 0)
+    {
+        return "unknown";
+    }
+    return std::to_string(ifIndex);
+}
+
+void
+PrintMgtRouteOutputDiag(Ptr<Ipv4> ipv4,
+                        Ptr<const Packet> packet,
+                        const Ipv4Header& header,
+                        Ptr<NetDevice> oif,
+                        Ptr<Ipv4Route> route)
+{
+    static uint32_t count = 0;
+    Ptr<Node> node = ipv4 ? ipv4->GetObject<Node>() : nullptr;
+    const uint32_t nodeId = node ? node->GetId() : std::numeric_limits<uint32_t>::max();
+    const MgtRouteDiagPacketIds ids = GetMgtRouteDiagPacketIds(packet);
+    if (count >= 100 || !ShouldPrintMgtRouteDiag(ids, header, nodeId))
+    {
+        return;
+    }
+    ++count;
+    std::cout << "[MGT-DIAG][ROUTE-OUTPUT] time=" << Simulator::Now().GetSeconds()
+              << " node=" << nodeId
+              << " dst=" << header.GetDestination()
+              << " src=" << header.GetSource()
+              << " protocol=" << uint32_t(header.GetProtocol())
+              << " packetFlowId=" << ids.packetFlowId
+              << " flowIdTag=" << ids.flowIdTag
+              << " oif=" << FormatRouteOutputDeviceIf(ipv4, oif)
+              << " result=" << (route ? "hit" : "miss")
+              << " gateway=" << (route ? route->GetGateway() : Ipv4Address::GetZero())
+              << " outIf=" << (route ? FormatRouteOutputDeviceIf(ipv4, route->GetOutputDevice())
+                                      : "none")
+              << " srcAddr=" << (route ? route->GetSource() : Ipv4Address::GetZero())
+              << std::endl;
+}
+
+void
+PrintMgtRouteInputDiag(Ptr<Ipv4> ipv4,
+                       Ptr<const Packet> packet,
+                       const Ipv4Header& header,
+                       const std::string& result,
+                       int32_t outIf,
+                       Ipv4Address nextHop)
+{
+    static uint32_t count = 0;
+    Ptr<Node> node = ipv4 ? ipv4->GetObject<Node>() : nullptr;
+    const uint32_t nodeId = node ? node->GetId() : std::numeric_limits<uint32_t>::max();
+    const MgtRouteDiagPacketIds ids = GetMgtRouteDiagPacketIds(packet);
+    if (count >= 100 || !ShouldPrintMgtRouteDiag(ids, header, nodeId))
+    {
+        return;
+    }
+    ++count;
+    std::cout << "[MGT-DIAG][ROUTE-INPUT] time=" << Simulator::Now().GetSeconds()
+              << " node=" << nodeId
+              << " dst=" << header.GetDestination()
+              << " src=" << header.GetSource()
+              << " protocol=" << uint32_t(header.GetProtocol())
+              << " packetFlowId=" << ids.packetFlowId
+              << " flowIdTag=" << ids.flowIdTag
+              << " result=" << result
+              << " outIf=" << outIf
+              << " nextHop=" << nextHop
+              << std::endl;
+}
+
+void
+PrintMgtFlowIdSyncDiag(Ptr<Ipv4> ipv4,
+                       const Ipv4Header& header,
+                       uint32_t beforePacketFlowId,
+                       uint32_t flowIdTag,
+                       uint32_t afterPacketFlowId)
+{
+    static uint32_t count = 0;
+    Ptr<Node> node = ipv4 ? ipv4->GetObject<Node>() : nullptr;
+    const uint32_t nodeId = node ? node->GetId() : std::numeric_limits<uint32_t>::max();
+    if (count >= 100 ||
+        !(header.GetDestination() == Ipv4Address("10.1.9.51") || IsMgtDiagFlow(flowIdTag) ||
+          IsMgtDiagFlow(beforePacketFlowId) || IsMgtDiagFlow(afterPacketFlowId)))
+    {
+        return;
+    }
+    ++count;
+    std::cout << "[MGT-DIAG][FLOWID-SYNC] time=" << Simulator::Now().GetSeconds()
+              << " node=" << nodeId
+              << " beforePacketFlowId=" << beforePacketFlowId
+              << " flowIdTag=" << flowIdTag
+              << " afterPacketFlowId=" << afterPacketFlowId
+              << " dst=" << header.GetDestination()
+              << std::endl;
+}
+
+} // namespace
 
 std::atomic<uint64_t> MyRoutingProtocol::s_ospfRouteOutputCalled{0};
 std::atomic<uint64_t> MyRoutingProtocol::s_ospfRouteOutputSuccess{0};
@@ -165,7 +315,13 @@ MyRoutingProtocol::RouteOutput(Ptr<Packet> p, const Ipv4Header& header, Ptr<NetD
     FlowIdTag routeFlowIdTag;
     if (packet->PeekPacketTag(routeFlowIdTag))
     {
+        const uint32_t beforePacketFlowId = packet->FlowID;
         packet->FlowID = routeFlowIdTag.GetFlowId();
+        PrintMgtFlowIdSyncDiag(m_ipv4,
+                               header,
+                               beforePacketFlowId,
+                               routeFlowIdTag.GetFlowId(),
+                               packet->FlowID);
         NS_LOG_DEBUG("MyRoutingProtocol::RouteOutput using FlowIdTag flowId="
                      << packet->FlowID << " for source-node SearchRoute");
     }
@@ -205,6 +361,7 @@ MyRoutingProtocol::RouteOutput(Ptr<Packet> p, const Ipv4Header& header, Ptr<NetD
         rtentry = m_staticRoutingFallback->RouteOutput(p, header, oif, fallbackErr);
     }
 
+    PrintMgtRouteOutputDiag(m_ipv4, p, header, oif, rtentry);
     return rtentry;
 }
 
@@ -246,6 +403,7 @@ MyRoutingProtocol::RouteInput(Ptr<const Packet> p,
             {
                 s_ospfRouteInputDelivered.fetch_add(1);
             }
+            PrintMgtRouteInputDiag(m_ipv4, p, ipHeader, "local", static_cast<int32_t>(iif), destination);
             return true;
         }
         else
@@ -254,6 +412,7 @@ MyRoutingProtocol::RouteInput(Ptr<const Packet> p,
             {
                 s_ospfRouteInputDropped.fetch_add(1);
             }
+            PrintMgtRouteInputDiag(m_ipv4, p, ipHeader, "error", static_cast<int32_t>(iif), destination);
             return false;
         }
     }
@@ -267,6 +426,7 @@ MyRoutingProtocol::RouteInput(Ptr<const Packet> p,
         {
             s_ospfRouteInputDelivered.fetch_add(1);
         }
+        PrintMgtRouteInputDiag(m_ipv4, p, ipHeader, "local", static_cast<int32_t>(iif), destination);
         return true;
     }
 
@@ -276,6 +436,7 @@ MyRoutingProtocol::RouteInput(Ptr<const Packet> p,
     // packet is forwarded once at L2 and once again at L3 at every hop, causing
     // exponential duplication and queue overflow.  Local delivery and
     // OSPF/multicast control packets have already been handled above.
+    PrintMgtRouteInputDiag(m_ipv4, p, ipHeader, "forward", static_cast<int32_t>(iif), Ipv4Address::GetZero());
     return true;
 
     // Non-local unicast packet: try to forward via ucb.

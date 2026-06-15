@@ -3,6 +3,7 @@
 #include "rsvp-mr-udp-receiver.h"
 
 #include "rsvp-flow-tag.h"
+#include "ns3/flow-id-tag.h"
 #include "ns3/seq-ts-header.h"
 #include "ns3/simulator.h"
 
@@ -14,7 +15,9 @@
 #include "ns3/udp-socket-factory.h"
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <limits>
+#include <sstream>
 
 namespace ns3
 {
@@ -22,6 +25,33 @@ namespace ns3
 NS_LOG_COMPONENT_DEFINE("RsvpMrUdpReceiver");
 
 NS_OBJECT_ENSURE_REGISTERED(RsvpMrUdpReceiver);
+
+namespace
+{
+
+bool
+IsMgtDiagFlow(uint32_t flowId)
+{
+    return flowId == 300u || flowId == 30001u || flowId == 30002u || flowId == 30003u;
+}
+
+std::string
+FormatAddressForMgtDiag(const Address& address)
+{
+    std::ostringstream oss;
+    if (InetSocketAddress::IsMatchingType(address))
+    {
+        const auto inet = InetSocketAddress::ConvertFrom(address);
+        oss << inet.GetIpv4() << ":" << inet.GetPort();
+    }
+    else
+    {
+        oss << address;
+    }
+    return oss.str();
+}
+
+} // namespace
 
 TypeId
 RsvpMrUdpReceiver::GetTypeId()
@@ -39,7 +69,12 @@ RsvpMrUdpReceiver::GetTypeId()
                                           "Duplicate suppression window size (sequence keys).",
                                           UintegerValue(4096),
                                           MakeUintegerAccessor(&RsvpMrUdpReceiver::m_windowSize),
-                                          MakeUintegerChecker<uint32_t>(1));
+                                          MakeUintegerChecker<uint32_t>(1))
+                            .AddTraceSource("UniquePacketReceived",
+                                            "Trace fired when a de-duplicated unique MR-RSVP payload is received.",
+                                            MakeTraceSourceAccessor(
+                                                &RsvpMrUdpReceiver::m_uniquePacketReceived),
+                                            "ns3::RsvpMrUdpReceiver::UniquePacketReceivedCallback");
     return tid;
 }
 
@@ -124,7 +159,6 @@ RsvpMrUdpReceiver::HandleRead(Ptr<Socket> socket)
     Ptr<Packet> packet;
     while ((packet = socket->RecvFrom(from)))
     {
-        (void)from;
         if (packet->GetSize() == 0)
         {
             continue;
@@ -132,6 +166,55 @@ RsvpMrUdpReceiver::HandleRead(Ptr<Socket> socket)
 
         ++m_totalRx;
         const uint64_t receivedSize = packet->GetSize();
+        uint32_t sessionId = 0;
+        uint32_t flowId = 9999999;
+        uint64_t mrSequence = 0;
+
+        FlowIdTag flowIdTag;
+        const bool hasFlowIdTag = packet->PeekPacketTag(flowIdTag);
+        if (hasFlowIdTag)
+        {
+            flowId = flowIdTag.GetFlowId();
+        }
+        else if (packet->FlowID != 0)
+        {
+            flowId = packet->FlowID;
+        }
+
+        RsvpFlowTag flowTag;
+        const bool hasRsvpFlowTag = packet->PeekPacketTag(flowTag);
+        if (hasRsvpFlowTag)
+        {
+            sessionId = flowTag.GetSessionId();
+            mrSequence = flowTag.GetMrSequence();
+        }
+        const uint32_t mrGroupId = hasRsvpFlowTag ? flowTag.GetMrGroupId() : 0u;
+        const uint32_t pathId = hasRsvpFlowTag ? flowTag.GetMrPathId() : 0u;
+
+        static uint32_t mgtDiagRawCount = 0;
+        const bool printRawDiag =
+            mgtDiagRawCount < 20 &&
+            (IsMgtDiagFlow(flowId) || sessionId == 100300u || m_listenPort == 11000u ||
+             m_totalRx <= 20);
+        if (printRawDiag)
+        {
+            ++mgtDiagRawCount;
+            std::cout << "[MGT-DIAG][MR-RX-RAW] time=" << Simulator::Now().GetSeconds()
+                      << " node=" << (GetNode() ? GetNode()->GetId() : UINT32_MAX)
+                      << " listenPort=" << m_listenPort
+                      << " from=" << FormatAddressForMgtDiag(from)
+                      << " size=" << receivedSize
+                      << " hasFlowIdTag=" << (hasFlowIdTag ? "true" : "false")
+                      << " flowId=" << flowId
+                      << " packetFlowId=" << packet->FlowID
+                      << " hasRsvpFlowTag=" << (hasRsvpFlowTag ? "true" : "false")
+                      << " sessionId=" << sessionId
+                      << " mrGroupId=" << mrGroupId
+                      << " pathId=" << pathId
+                      << " mrSeq=" << mrSequence
+                      << std::endl;
+        }
+
         SeqTsHeader seqTs;
         bool hasSeqTsHeader = false;
         Time txTime = Seconds(0);
@@ -143,8 +226,7 @@ RsvpMrUdpReceiver::HandleRead(Ptr<Socket> socket)
             hasSeqTsHeader = true;
         }
 
-        RsvpFlowTag flowTag;
-        if (!packet->PeekPacketTag(flowTag) || !flowTag.IsMrEnabled())
+        if (!hasRsvpFlowTag || !flowTag.IsMrEnabled())
         {
             ++m_uniqueRx;
             m_uniqueRxBytes += receivedSize;
@@ -153,10 +235,27 @@ RsvpMrUdpReceiver::HandleRead(Ptr<Socket> socket)
                 const double delayMs = (Simulator::Now() - txTime).GetSeconds() * 1000.0;
                 RecordUniqueDelaySample(delayMs);
             }
+            m_uniquePacketReceived(packet->Copy(), from, sessionId, flowId, mrSequence);
+            static uint32_t mgtDiagUniqueCount = 0;
+            if (mgtDiagUniqueCount < 20 &&
+                (IsMgtDiagFlow(flowId) || sessionId == 100300u || m_listenPort == 11000u))
+            {
+                ++mgtDiagUniqueCount;
+                std::cout << "[MGT-DIAG][MR-RX-UNIQUE] time=" << Simulator::Now().GetSeconds()
+                          << " node=" << (GetNode() ? GetNode()->GetId() : UINT32_MAX)
+                          << " listenPort=" << m_listenPort
+                          << " from=" << FormatAddressForMgtDiag(from)
+                          << " size=" << receivedSize
+                          << " flowId=" << flowId
+                          << " sessionId=" << sessionId
+                          << " mrGroupId=" << mrGroupId
+                          << " pathId=" << pathId
+                          << " mrSeq=" << mrSequence
+                          << std::endl;
+            }
             continue;
         }
 
-        const uint32_t pathId = flowTag.GetMrPathId();
         ++m_pathRxCount[pathId];
 
         const uint64_t key = (static_cast<uint64_t>(flowTag.GetMrGroupId()) << 32) |
@@ -170,8 +269,26 @@ RsvpMrUdpReceiver::HandleRead(Ptr<Socket> socket)
                 const double delayMs = (Simulator::Now() - txTime).GetSeconds() * 1000.0;
                 RecordUniqueDelaySample(delayMs);
             }
+            m_uniquePacketReceived(packet->Copy(), from, sessionId, flowId, mrSequence);
             m_recentKeys.push_back(key);
             m_recentKeySet.insert(key);
+            static uint32_t mgtDiagMrUniqueCount = 0;
+            if (mgtDiagMrUniqueCount < 20 &&
+                (IsMgtDiagFlow(flowId) || sessionId == 100300u || m_listenPort == 11000u))
+            {
+                ++mgtDiagMrUniqueCount;
+                std::cout << "[MGT-DIAG][MR-RX-UNIQUE] time=" << Simulator::Now().GetSeconds()
+                          << " node=" << (GetNode() ? GetNode()->GetId() : UINT32_MAX)
+                          << " listenPort=" << m_listenPort
+                          << " from=" << FormatAddressForMgtDiag(from)
+                          << " size=" << receivedSize
+                          << " flowId=" << flowId
+                          << " sessionId=" << sessionId
+                          << " mrGroupId=" << mrGroupId
+                          << " pathId=" << pathId
+                          << " mrSeq=" << mrSequence
+                          << std::endl;
+            }
 
             while (m_recentKeys.size() > m_windowSize)
             {
@@ -183,6 +300,23 @@ RsvpMrUdpReceiver::HandleRead(Ptr<Socket> socket)
         else
         {
             ++m_duplicateRx;
+            static uint32_t mgtDiagDupCount = 0;
+            if (mgtDiagDupCount < 20 &&
+                (IsMgtDiagFlow(flowId) || sessionId == 100300u || m_listenPort == 11000u))
+            {
+                ++mgtDiagDupCount;
+                std::cout << "[MGT-DIAG][MR-RX-DUP] time=" << Simulator::Now().GetSeconds()
+                          << " node=" << (GetNode() ? GetNode()->GetId() : UINT32_MAX)
+                          << " listenPort=" << m_listenPort
+                          << " from=" << FormatAddressForMgtDiag(from)
+                          << " size=" << receivedSize
+                          << " flowId=" << flowId
+                          << " sessionId=" << sessionId
+                          << " mrGroupId=" << mrGroupId
+                          << " pathId=" << pathId
+                          << " mrSeq=" << mrSequence
+                          << std::endl;
+            }
         }
     }
 }

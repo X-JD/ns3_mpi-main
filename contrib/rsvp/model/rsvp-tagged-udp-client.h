@@ -17,6 +17,7 @@ namespace ns3
 {
 
 class Socket;
+class Packet;
 class RsvpApp;
 class UniformRandomVariable;
 
@@ -63,6 +64,8 @@ class RsvpTaggedUdpClient : public Application
     void ClearMrPathSourceOutInterfaces();
     uint64_t GetOriginalTxPackets() const;
     uint64_t GetReplicaTxPackets() const;
+    void SendExternalPayload(Ptr<Packet> payload);
+    void SendExternalPayload(Ptr<Packet> payload, uint64_t externalSeq);
 
   protected:
     void StartApplication() override;
@@ -70,6 +73,8 @@ class RsvpTaggedUdpClient : public Application
 
   private:
     void SendPacket();
+    bool SendPayloadPacket(Ptr<Packet> packet, uint64_t sequence, bool warnOnLimit);
+    void InitializeMrPathSockets();
     void ScheduleNextTx();
     Address BuildRemote() const;
     Ptr<Socket> GetOrCreateSocketForPath(uint32_t pathId, const Ipv4Address& nextHop);
@@ -88,6 +93,7 @@ class RsvpTaggedUdpClient : public Application
     uint32_t m_packetSize;
     DataRate m_dataRate;
     uint32_t m_maxPackets;
+    bool m_externalDrivenMode;
     bool m_enableSendJitter;
     double m_sendJitterFraction;
     Ptr<UniformRandomVariable> m_sendJitterRv;

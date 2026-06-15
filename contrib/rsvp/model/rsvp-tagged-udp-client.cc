@@ -46,6 +46,12 @@ namespace
 {
 
 bool
+IsMgtDiagFlow(uint32_t flowId)
+{
+    return flowId == 300u || flowId == 30001u || flowId == 30002u || flowId == 30003u;
+}
+
+bool
 FindExactOutgoingDeviceForNextHop(Ptr<Node> node,
                                   const Ipv4Address& nextHop,
                                   Ptr<NetDevice>& outDevice,
@@ -167,6 +173,11 @@ RsvpTaggedUdpClient::GetTypeId()
                                           UintegerValue(0),
                                           MakeUintegerAccessor(&RsvpTaggedUdpClient::m_maxPackets),
                                           MakeUintegerChecker<uint32_t>())
+                            .AddAttribute("ExternalDrivenMode",
+                                          "If true, the client does not generate packets periodically; external code must call SendExternalPayload().",
+                                          BooleanValue(false),
+                                          MakeBooleanAccessor(&RsvpTaggedUdpClient::m_externalDrivenMode),
+                                          MakeBooleanChecker())
                             .AddAttribute("EnableSendJitter",
                                           "Enable optional per-packet send interval jitter to avoid deterministic phase locking.",
                                           BooleanValue(false),
@@ -215,6 +226,7 @@ RsvpTaggedUdpClient::RsvpTaggedUdpClient()
       m_packetSize(200),
       m_dataRate(DataRate("200Kbps")),
       m_maxPackets(0),
+      m_externalDrivenMode(false),
       m_enableSendJitter(false),
       m_sendJitterFraction(0.0),
       m_sendJitterRv(nullptr),
@@ -321,6 +333,12 @@ RsvpTaggedUdpClient::StartApplication()
     NS_ABORT_MSG_IF(m_remotePort == 0, "RemotePort must be configured");
 
     m_socket->Connect(BuildRemote());
+    if (m_externalDrivenMode)
+    {
+        std::cout << "[RsvpTaggedUdpClient] ExternalDrivenMode enabled, waiting for SendExternalPayload"
+                  << std::endl;
+        return;
+    }
     SendPacket();
 }
 
@@ -361,6 +379,68 @@ RsvpTaggedUdpClient::SendPacket()
     {
         m_running = false;
         return;
+    }
+
+    const uint64_t sequence = m_mrSequence;
+    SeqTsHeader seqTs;
+    seqTs.SetSeq(sequence);
+    const uint32_t seqTsHeaderSize = seqTs.GetSerializedSize();
+    const uint32_t payloadSize =
+        (m_packetSize > seqTsHeaderSize) ? (m_packetSize - seqTsHeaderSize) : 0;
+    Ptr<Packet> packet = Create<Packet>(payloadSize);
+    packet->AddHeader(seqTs);
+
+    SendPayloadPacket(packet, sequence, false);
+    ScheduleNextTx();
+}
+
+void
+RsvpTaggedUdpClient::SendExternalPayload(Ptr<Packet> payload)
+{
+    SendExternalPayload(payload, 0);
+}
+
+void
+RsvpTaggedUdpClient::SendExternalPayload(Ptr<Packet> payload, uint64_t externalSeq)
+{
+    const uint64_t sequence = externalSeq == 0 ? m_mrSequence : externalSeq;
+    SendPayloadPacket(payload, sequence, true);
+}
+
+bool
+RsvpTaggedUdpClient::SendPayloadPacket(Ptr<Packet> payload, uint64_t sequence, bool warnOnLimit)
+{
+    if (!m_running)
+    {
+        NS_LOG_WARN("RsvpTaggedUdpClient external payload dropped: application is not running");
+        return false;
+    }
+    if (!m_socket)
+    {
+        NS_LOG_WARN("RsvpTaggedUdpClient external payload dropped: socket is not initialized");
+        return false;
+    }
+    if (!payload)
+    {
+        NS_LOG_WARN("RsvpTaggedUdpClient external payload dropped: payload is null");
+        return false;
+    }
+    if (payload->GetSize() == 0)
+    {
+        NS_LOG_WARN("RsvpTaggedUdpClient external payload dropped: payload is empty");
+        return false;
+    }
+    if (m_maxPackets != 0 && m_originalTxPackets >= m_maxPackets)
+    {
+        if (warnOnLimit)
+        {
+            NS_LOG_WARN("RsvpTaggedUdpClient external payload dropped: MaxPackets reached");
+        }
+        else
+        {
+            m_running = false;
+        }
+        return false;
     }
 
     ++m_originalTxPackets;
@@ -431,13 +511,7 @@ RsvpTaggedUdpClient::SendPacket()
 
     for (uint32_t pathId : pathIds)
     {
-        SeqTsHeader seqTs;
-        seqTs.SetSeq(m_mrSequence);
-        const uint32_t seqTsHeaderSize = seqTs.GetSerializedSize();
-        const uint32_t payloadSize =
-            (m_packetSize > seqTsHeaderSize) ? (m_packetSize - seqTsHeaderSize) : 0;
-        Ptr<Packet> packet = Create<Packet>(payloadSize);
-        packet->AddHeader(seqTs);
+        Ptr<Packet> packet = payload->Copy();
 
         uint32_t dataPlaneFlowId = m_flowId;
         if (m_flowId != 9999999)
@@ -475,7 +549,7 @@ RsvpTaggedUdpClient::SendPacket()
         flowTag.SetMrEnabled(m_enableMrRsvp);
         flowTag.SetMrGroupId(m_mrGroupId);
         flowTag.SetMrPathId(pathId);
-        flowTag.SetMrSequence(m_mrSequence);
+        flowTag.SetMrSequence(sequence);
         flowTag.SetMrReplicaCount(replicaCount);
         packet->AddPacketTag(flowTag);
 
@@ -500,11 +574,18 @@ RsvpTaggedUdpClient::SendPacket()
         Ptr<Socket> socketToUse = m_socket;
         int sendResult = -1;
         uint32_t outInterface = 0;
+        std::string sendMode = "default-socket";
 
         // All MR paths use the same standard UDP socket path.
         // The flowId-specific flowtable entries in the satelliteNetDevice
         // on the source node steer each replica to the correct first hop.
-        if (m_enableMrRsvp && m_rsvpApp)
+        if (m_externalDrivenMode && m_enableMrRsvp)
+        {
+            m_socket->SetIpTos(dscp << 2);
+            sendResult = m_socket->Send(packet);
+            sendMode = "external-flowtable-default-socket";
+        }
+        else if (m_enableMrRsvp && m_rsvpApp)
         {
             const bool lookupNextHopSucceeded =
                 m_rsvpApp->LookupMrDownstreamNextHop(m_mrGroupId, pathId, nextHop) &&
@@ -518,6 +599,7 @@ RsvpTaggedUdpClient::SendPacket()
                     socketToUse->SetIpTos(dscp << 2);
 
                     sendResult = socketToUse->Send(packet);
+                    sendMode = "exact-first-hop-path-socket";
 
                     // Determine outgoing interface from node's IPv4
                     Ptr<Node> node = GetNode();
@@ -543,18 +625,42 @@ RsvpTaggedUdpClient::SendPacket()
                 {
                     socketToUse = m_socket;
                     sendResult = m_socket->Send(packet);
+                    sendMode = "default-socket";
                 }
             }
             else
             {
                 socketToUse = m_socket;
                 sendResult = m_socket->Send(packet);
+                sendMode = "default-socket";
             }
         }
         else
         {
             // Fallback to default socket
             sendResult = m_socket->Send(packet);
+            sendMode = "default-socket";
+        }
+
+        static uint32_t mgtDiagClientTxCount = 0;
+        if (mgtDiagClientTxCount < 20 &&
+            (m_externalDrivenMode || IsMgtDiagFlow(m_flowId) || IsMgtDiagFlow(dataPlaneFlowId)))
+        {
+            ++mgtDiagClientTxCount;
+            std::cout << "[MGT-DIAG][CLIENT-TX] time=" << Simulator::Now().GetSeconds()
+                      << " node=" << (GetNode() ? GetNode()->GetId() : UINT32_MAX)
+                      << " baseFlowId=" << m_flowId
+                      << " pathId=" << pathId
+                      << " dataPlaneFlowId=" << dataPlaneFlowId
+                      << " sessionId=" << sessionId
+                      << " mrGroupId=" << m_mrGroupId
+                      << " mrSeq=" << sequence
+                      << " localIf=" << outInterface
+                      << " nextHop=" << nextHop
+                      << " bytes=" << packet->GetSize()
+                      << " sendResult=" << sendResult
+                      << " mode=" << sendMode
+                      << std::endl;
         }
 
         if (sendResult > 0)
@@ -583,8 +689,43 @@ RsvpTaggedUdpClient::SendPacket()
         }
     }
     ++m_mrSequence;
+    return true;
+}
 
-    ScheduleNextTx();
+void
+RsvpTaggedUdpClient::InitializeMrPathSockets()
+{
+    if (!m_enableMrRsvp || !m_rsvpApp)
+    {
+        return;
+    }
+
+    std::vector<uint32_t> pathIds = m_rsvpApp->GetMrEstablishedPathIds(m_sessionId, m_mrGroupId);
+    for (uint32_t pathId = 1u; pathId <= 3u; ++pathId)
+    {
+        if (std::find(pathIds.begin(), pathIds.end(), pathId) != pathIds.end())
+        {
+            continue;
+        }
+        Ipv4Address hop;
+        if (m_rsvpApp->LookupMrDownstreamNextHop(m_mrGroupId, pathId, hop) &&
+            hop != Ipv4Address::GetAny())
+        {
+            pathIds.push_back(pathId);
+        }
+    }
+    std::sort(pathIds.begin(), pathIds.end());
+    pathIds.erase(std::unique(pathIds.begin(), pathIds.end()), pathIds.end());
+
+    for (uint32_t pathId : pathIds)
+    {
+        Ipv4Address nextHop;
+        if (m_rsvpApp->LookupMrDownstreamNextHop(m_mrGroupId, pathId, nextHop) &&
+            nextHop != Ipv4Address::GetAny())
+        {
+            GetOrCreateSocketForPath(pathId, nextHop);
+        }
+    }
 }
 
 void

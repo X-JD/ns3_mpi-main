@@ -3,8 +3,10 @@
 #ifndef RSVP_MR_UDP_RECEIVER_H
 #define RSVP_MR_UDP_RECEIVER_H
 
+#include "ns3/address.h"
 #include "ns3/application.h"
 #include "ns3/event-id.h"
+#include "ns3/traced-callback.h"
 
 #include <cstdint>
 #include <deque>
@@ -16,6 +18,7 @@
 namespace ns3
 {
 
+class Packet;
 class Socket;
 
 /**
@@ -29,6 +32,9 @@ class RsvpMrUdpReceiver : public Application
 
     RsvpMrUdpReceiver();
     ~RsvpMrUdpReceiver() override;
+
+    typedef TracedCallback<Ptr<const Packet>, Address, uint32_t, uint32_t, uint64_t>
+        UniquePacketReceivedCallback;
 
     uint64_t GetUniqueRx() const;
     uint64_t GetDuplicateRx() const;
@@ -74,6 +80,8 @@ class RsvpMrUdpReceiver : public Application
     std::map<uint32_t, uint64_t> m_pathRxCount;
     std::deque<uint64_t> m_recentKeys;
     std::unordered_set<uint64_t> m_recentKeySet;
+    TracedCallback<Ptr<const Packet>, Address, uint32_t, uint32_t, uint64_t>
+        m_uniquePacketReceived;
 };
 
 } // namespace ns3

@@ -38,6 +38,32 @@ NS_LOG_COMPONENT_DEFINE("PointToPointNetDevice");
 
 NS_OBJECT_ENSURE_REGISTERED(PointToPointNetDevice);
 
+
+namespace
+{
+
+bool
+IsMgtExternalMrChildFlowForP2pRx(Ptr<const Packet> packet)
+{
+    if (!packet)
+    {
+        return false;
+    }
+    if (packet->FlowID == 30001u || packet->FlowID == 30002u || packet->FlowID == 30003u)
+    {
+        return true;
+    }
+    FlowIdTag tag;
+    if (packet->PeekPacketTag(tag))
+    {
+        const uint32_t flowId = tag.GetFlowId();
+        return flowId == 30001u || flowId == 30002u || flowId == 30003u;
+    }
+    return false;
+}
+
+} // namespace
+
 TypeId
 PointToPointNetDevice::GetTypeId()
 {
@@ -398,6 +424,7 @@ PointToPointNetDevice::Receive(Ptr<Packet> packet)
         return;
     }
 
+        const bool isMgtExternalMrChild = IsMgtExternalMrChildFlowForP2pRx(packet);
         if (!m_promiscCallback.IsNull())
         {
             m_macPromiscRxTrace(originalPacket);
@@ -407,6 +434,31 @@ PointToPointNetDevice::Receive(Ptr<Packet> packet)
                               GetRemote(),
                               GetAddress(),
                               NetDevice::PACKET_HOST);
+        }
+
+        // MGT外部MR子流在非gateway节点只允许交给satelliteNetDevice/OpenFlow路径处理，
+        // 不再继续进入底层端口的普通IPv4接收路径，避免第一跳/中间跳旁路重复转发。
+        const uint32_t nodeId = m_node ? m_node->GetId() : UINT32_MAX;
+        if (isMgtExternalMrChild && nodeId != 808u)
+        {
+            static uint32_t p2pMgtSkipCount = 0;
+            if (p2pMgtSkipCount < 1000)
+            {
+                ++p2pMgtSkipCount;
+                FlowIdTag tag;
+                const bool hasTag = packet->PeekPacketTag(tag);
+                std::cout << "[MGT-DIAG][P2P-MGT-RX-SKIP] time="
+                          << Simulator::Now().GetSeconds()
+                          << " node=" << nodeId
+                          << " devIf=" << m_ifIndex
+                          << " protocol=0x" << std::hex << protocol << std::dec
+                          << " packetFlowId=" << packet->FlowID
+                          << " hasFlowIdTag=" << (hasTag ? "true" : "false")
+                          << " flowIdTag=" << (hasTag ? tag.GetFlowId() : 9999999u)
+                          << " reason=non_gateway_mgt_child_skip_normal_rx_callback"
+                          << std::endl;
+            }
+            return;
         }
 
         m_macRxTrace(originalPacket);
@@ -697,6 +749,8 @@ PointToPointNetDevice::PppToEther(uint16_t proto)
         return 0x0800; // IPv4
     case 0x0057:
         return 0x86DD; // IPv6
+    case 0x88B5:
+        return 0x88B5; // MGT external MR transit private protocol
     default:
         NS_ASSERT_MSG(false, "PPP Protocol number not defined!");
     }
@@ -713,6 +767,8 @@ PointToPointNetDevice::EtherToPpp(uint16_t proto)
         return 0x0021; // IPv4
     case 0x86DD:
         return 0x0057; // IPv6
+    case 0x88B5:
+        return 0x88B5; // MGT external MR transit private protocol
     default:
         NS_ASSERT_MSG(false, "PPP Protocol number not defined!");
     }
