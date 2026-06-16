@@ -4577,6 +4577,67 @@ struct ExternalEmuMrRuntime
     double lastDestinationUniqueRxTimeSeconds{-1.0};
 };
 
+static const char*
+ExternalMgtDestinationTypeToChineseText(ExternalMgtDestinationType type)
+{
+    switch (type)
+    {
+    case ExternalMgtDestinationType::GATEWAY:
+        return "地面站";
+    case ExternalMgtDestinationType::USER:
+        return "用户";
+    default:
+        return "未知";
+    }
+}
+
+static void
+PrintExternalMrRuntimeFinalSummary(const std::string& name, const ExternalEmuMrRuntime& runtime)
+{
+    if (runtime.state == ExternalMrState::DISABLED &&
+        runtime.ingressRxPackets == 0 &&
+        runtime.ingressAcceptedPackets == 0 &&
+        runtime.mrOriginalTxPackets == 0 &&
+        runtime.destinationUniqueRxPackets == 0 &&
+        runtime.egressTxPackets == 0)
+    {
+        return;
+    }
+
+    const uint64_t totalDropPackets =
+        runtime.ingressDroppedPackets +
+        runtime.mrPayloadBuildDropPackets +
+        runtime.destinationInvalidPayloadPackets +
+        runtime.egressTxFailedPackets +
+        runtime.egressBuildFailedPackets;
+
+    std::cout << "[MGT外部MR][最终统计]"
+              << " 名称=" << name
+              << " 状态码=" << static_cast<int>(runtime.state)
+              << " 目的类型=" << ExternalMgtDestinationTypeToChineseText(runtime.destinationType)
+              << " 目的索引=" << runtime.destinationIndex
+              << " 源节点=" << (runtime.sourceSatelliteNode ? runtime.sourceSatelliteNode->GetId() : UINT32_MAX)
+              << " 目的节点=" << (runtime.destinationGatewayNode ? runtime.destinationGatewayNode->GetId() : UINT32_MAX)
+              << " 目标IP=" << runtime.recommendedTargetGroundIp
+              << " 入口接收包数=" << runtime.ingressRxPackets
+              << " 入口接受包数=" << runtime.ingressAcceptedPackets
+              << " 入口丢弃包数=" << runtime.ingressDroppedPackets
+              << " 待发送队列长度=" << runtime.pendingQueue.size()
+              << " MR建链次数=" << runtime.mrBuildCount
+              << " MR拆链次数=" << runtime.mrTeardownCount
+              << " MR原始发送包数=" << runtime.mrOriginalTxPackets
+              << " MR副本发送包数=" << runtime.mrReplicaTxPackets
+              << " MR净荷构造丢弃包数=" << runtime.mrPayloadBuildDropPackets
+              << " 目的端去重接收包数=" << runtime.destinationUniqueRxPackets
+              << " 目的端无效净荷包数=" << runtime.destinationInvalidPayloadPackets
+              << " 回发成功包数=" << runtime.egressTxPackets
+              << " 回发发送失败包数=" << runtime.egressTxFailedPackets
+              << " 回发构造失败包数=" << runtime.egressBuildFailedPackets
+              << " 总异常包数=" << totalDropPackets
+              << " 最近目的端去重接收时间=" << runtime.lastDestinationUniqueRxTimeSeconds
+              << std::endl;
+}
+
 void
 FlushExternalPendingQueueToMr(ExternalEmuMrRuntime* runtime);
 
@@ -12579,6 +12640,10 @@ main(int argc, char* argv[])
 
     Simulator::Stop(Seconds(businessStartOffsetSeconds + simulate_end + 20.0));
     Simulator::Run();
+
+    PrintExternalMrRuntimeFinalSummary("主外部MR流", externalRuntime);
+    PrintExternalMrRuntimeFinalSummary("用户外部MR流", externalUserRuntime);
+
     if (enableLinkEventDrivenFlowtableRefresh)
     {
         const auto computeAverage = [](const std::vector<double>& values) -> double {
