@@ -13,6 +13,7 @@
 #include "ns3/inet-socket-address.h"
 #include "ns3/inet6-socket-address.h"
 #include "ns3/ipv4.h"
+#include "ns3/ipv4-routing-protocol.h"
 #include "ns3/ipv4-address.h"
 #include "ns3/channel.h"
 #include "ns3/net-device.h"
@@ -576,16 +577,10 @@ RsvpTaggedUdpClient::SendPayloadPacket(Ptr<Packet> payload, uint64_t sequence, b
         uint32_t outInterface = 0;
         std::string sendMode = "default-socket";
 
-        // All MR paths use the same standard UDP socket path.
-        // The flowId-specific flowtable entries in the satelliteNetDevice
-        // on the source node steer each replica to the correct first hop.
-        if (m_externalDrivenMode && m_enableMrRsvp)
-        {
-            m_socket->SetIpTos(dscp << 2);
-            sendResult = m_socket->Send(packet);
-            sendMode = "external-flowtable-default-socket";
-        }
-        else if (m_enableMrRsvp && m_rsvpApp)
+        // Prefer per-path first-hop sockets whenever MR-RSVP state is available.
+        // External-driven MR packets must also use this path; otherwise node 0 may
+        // rely on default IP routing and fail to reach user-side addresses.
+        if (m_enableMrRsvp && m_rsvpApp)
         {
             const bool lookupNextHopSucceeded =
                 m_rsvpApp->LookupMrDownstreamNextHop(m_mrGroupId, pathId, nextHop) &&
@@ -637,9 +632,19 @@ RsvpTaggedUdpClient::SendPayloadPacket(Ptr<Packet> payload, uint64_t sequence, b
         }
         else
         {
-            // Fallback to default socket
-            sendResult = m_socket->Send(packet);
-            sendMode = "default-socket";
+            // Fallback to default socket. This is used only when no MR-RSVP app/next-hop
+            // state is available.
+            if (m_externalDrivenMode && m_enableMrRsvp)
+            {
+                m_socket->SetIpTos(dscp << 2);
+                sendMode = "external-flowtable-default-socket";
+                sendResult = m_socket->Send(packet);
+            }
+            else
+            {
+                sendMode = "default-socket";
+                sendResult = m_socket->Send(packet);
+            }
         }
 
         static uint32_t mgtDiagClientTxCount = 0;
