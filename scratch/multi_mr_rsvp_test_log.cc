@@ -4795,20 +4795,6 @@ JoinMgtGatewayBandwidths(const BandwidthVector& bandwidths)
 
 
 std::string
-FormatMgtBusinessId(uint32_t businessId)
-{
-    if (businessId == 900000u)
-    {
-        return "1";
-    }
-    if (businessId == 900001u)
-    {
-        return "2";
-    }
-    return std::to_string(businessId);
-}
-
-std::string
 FormatMgtPath(const std::vector<uint32_t>& path)
 {
     if (path.empty())
@@ -4898,9 +4884,10 @@ PrintMgtExternalBuildStart(const ExternalEmuMrRuntime& runtime,
                            double reservedBandwidthKbps,
                            uint32_t requestedPathCount)
 {
-    MgtConsole() << "[业务ID=" << FormatMgtBusinessId(businessId) << "][MR-RSVP建链开始] 时间=" << Simulator::Now().GetSeconds() << "s"
+    MgtConsole() << "[MR-RSVP建链开始] 时间=" << Simulator::Now().GetSeconds() << "s"
                  << "，源节点=" << FormatMgtNodeLabel(runtime.sourceSatelliteNode)
                  << "，目标节点=" << FormatMgtNodeLabel(runtime.destinationGatewayNode)
+                 << "，业务ID=" << businessId
                  << "，流ID=" << flowId
                  << "，会话ID=" << sessionId
                  << "，带宽需求=" << static_cast<uint32_t>(std::max(1.0, reservedBandwidthKbps)) << "Kbps"
@@ -4919,9 +4906,10 @@ PrintMgtExternalBuildComplete(const ExternalEmuMrRuntime& runtime,
         return;
     }
     const HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
-    MgtConsole() << "[业务ID=" << FormatMgtBusinessId(flow.businessId) << "][MR-RSVP路径准备] 时间=" << Simulator::Now().GetSeconds() << "s"
+    MgtConsole() << "[MR-RSVP路径准备] 时间=" << Simulator::Now().GetSeconds() << "s"
                  << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
                  << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                 << "，业务ID=" << flow.businessId
                  << "，流ID=" << flow.flowId
                  << "，会话ID=" << flow.sessionId
                  << "，带宽需求=" << flow.reservedBandwidthKbps << "Kbps"
@@ -4933,7 +4921,7 @@ PrintMgtExternalBuildComplete(const ExternalEmuMrRuntime& runtime,
     for (uint32_t pathId : flow.installResult.installedPathIds)
     {
         auto pathIt = flow.pathNodesById.find(pathId);
-        MgtConsole() << "[业务ID=" << FormatMgtBusinessId(flow.businessId) << "][MR-RSVP路径] 路径" << printedPathIndex++ << "："
+        MgtConsole() << "[MR-RSVP路径] 路径" << printedPathIndex++ << "："
                      << (pathIt == flow.pathNodesById.end() ? std::string("无")
                                                             : FormatMgtPath(pathIt->second))
                      << std::endl;
@@ -4967,9 +4955,10 @@ PrintMgtExternalPathSignalStart(const ExternalEmuMrRuntime& runtime)
         return;
     }
     const HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
-    MgtConsole() << "[业务ID=" << FormatMgtBusinessId(flow.businessId) << "][MR-RSVP PATH] 时间=" << Simulator::Now().GetSeconds() << "s"
+    MgtConsole() << "[MR-RSVP PATH] 时间=" << Simulator::Now().GetSeconds() << "s"
                  << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
                  << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                 << "，业务ID=" << flow.businessId
                  << "，流ID=" << flow.flowId
                  << "，会话ID=" << flow.sessionId
                  << "，PATH集合=3条子路径逐跳发送"
@@ -4987,9 +4976,10 @@ PrintMgtExternalResvProgress(const ExternalEmuMrRuntime& runtime,
         return;
     }
     const HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
-    MgtConsole() << "[业务ID=" << FormatMgtBusinessId(flow.businessId) << "][MR-RSVP RESV] 时间=" << Simulator::Now().GetSeconds() << "s"
+    MgtConsole() << "[MR-RSVP RESV] 时间=" << Simulator::Now().GetSeconds() << "s"
                  << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
                  << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                 << "，业务ID=" << flow.businessId
                  << "，流ID=" << flow.flowId
                  << "，会话ID=" << flow.sessionId
                  << "，源端已收到RESV路径数=" << receivedResvCount << "/" << expectedResvCount
@@ -5007,9 +4997,10 @@ PrintMgtExternalSignalBuildComplete(const ExternalEmuMrRuntime& runtime,
         return;
     }
     const HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
-    MgtConsole() << "[业务ID=" << FormatMgtBusinessId(flow.businessId) << "][MR-RSVP建链完成] 时间=" << Simulator::Now().GetSeconds() << "s"
+    MgtConsole() << "[MR-RSVP建链完成] 时间=" << Simulator::Now().GetSeconds() << "s"
                  << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
                  << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                 << "，业务ID=" << flow.businessId
                  << "，流ID=" << flow.flowId
                  << "，会话ID=" << flow.sessionId
                  << "，带宽需求=" << flow.reservedBandwidthKbps << "Kbps"
@@ -5026,7 +5017,7 @@ PrintMgtExternalRxProgress(const ExternalEmuMrRuntime& runtime)
         return;
     }
     const HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
-    MgtConsole() << "[业务ID=" << FormatMgtBusinessId(flow.businessId) << "][业务收包]"
+    MgtConsole() << "[业务收包] 业务ID=" << flow.businessId
                  << "，流ID=" << flow.flowId
                  << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
                  << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
