@@ -28,10 +28,19 @@ satelliteNetDevice::ForwardTraceCallback satelliteNetDevice::m_forwardTraceCallb
 namespace
 {
 
+static bool enableMgtSatdevEntryDiag = false;
+
 bool
 IsMgtDiagFlow(uint32_t flowId)
 {
     return flowId == 300u || flowId == 30001u || flowId == 30002u || flowId == 30003u;
+}
+
+bool
+IsMgtSatdevEntryDiagFlow(uint32_t flowId)
+{
+    return flowId == 0u || flowId == 1u || flowId == 101u || flowId == 102u || flowId == 103u ||
+           IsMgtDiagFlow(flowId);
 }
 
 bool
@@ -124,12 +133,22 @@ PrintMgtSatdevEntryDiag(Ptr<Node> node,
                         const std::string& func,
                         Ptr<const Packet> packet)
 {
+    if (!enableMgtSatdevEntryDiag)
+    {
+        return;
+    }
+
     static uint32_t totalCount = 0;
     static uint32_t timeWindowCount = 0;
     static uint32_t childFlowCount = 0;
     const double now = Simulator::Now().GetSeconds();
     const uint32_t nodeId = node ? node->GetId() : UINT32_MAX;
     const MgtDiagFlowIds ids = GetMgtDiagFlowIds(packet);
+    if (!IsMgtSatdevEntryDiagFlow(ids.packetFlowId) &&
+        !(ids.hasFlowIdTag && IsMgtSatdevEntryDiagFlow(ids.flowIdTag)))
+    {
+        return;
+    }
     const bool isChildFlow = ShouldPrintMgtExternalMrChildDeviceDiag(ids, 0);
     const bool inTimeWindow = now >= 75.0 && now <= 82.0 && timeWindowCount < 50;
     if (!isChildFlow &&
