@@ -128,11 +128,36 @@ class TargetMrSourceRoutingProtocol : public Ipv4RoutingProtocol
                                Ptr<NetDevice> oif,
                                Socket::SocketErrno& sockerr) override
     {
-        (void)oif;
         FlowIdTag flowIdTag;
         const bool hasFlowIdTag = packet && packet->PeekPacketTag(flowIdTag);
         const uint32_t flowId = hasFlowIdTag ? flowIdTag.GetFlowId() : (packet ? packet->FlowID : 0u);
+        Ptr<Node> node = m_ipv4 ? m_ipv4->GetObject<Node>() : nullptr;
+        const uint32_t nodeId = node ? node->GetId() : std::numeric_limits<uint32_t>::max();
+        const bool mgtSourceRouteDiagFlow =
+            (flowId >= 30000u && flowId <= 30299u) ||
+            flowId == 300u || flowId == 301u ||
+            header.GetDestination() == Ipv4Address("10.1.0.49") ||
+            header.GetDestination() == Ipv4Address("10.1.9.51");
+
         auto entryIt = m_entries.find(flowId);
+        static uint32_t mgtSourceRouteDiagEnterCount = 0;
+        if (mgtSourceRouteDiagFlow && mgtSourceRouteDiagEnterCount < 80u)
+        {
+            ++mgtSourceRouteDiagEnterCount;
+            std::cout << "[MR-SOURCE-ROUTE-DIAG][ROUTE-OUTPUT-ENTER]"
+                      << " time=" << Simulator::Now().GetSeconds()
+                      << " nodeId=" << nodeId
+                      << " dst=" << header.GetDestination()
+                      << " hasFlowIdTag=" << (hasFlowIdTag ? "true" : "false")
+                      << " packetFlowId=" << (packet ? packet->FlowID : 0u)
+                      << " selectedFlowId=" << flowId
+                      << " entryHit=" << (entryIt != m_entries.end() ? "true" : "false")
+                      << " entryCount=" << m_entries.size()
+                      << " oifIfIndex=" << (oif ? std::to_string(oif->GetIfIndex()) : std::string("none"))
+                      << " oifType=" << (oif ? oif->GetInstanceTypeId().GetName() : std::string("none"))
+                      << std::endl;
+        }
+
         if (entryIt == m_entries.end())
         {
             sockerr = Socket::ERROR_NOROUTETOHOST;
@@ -141,8 +166,6 @@ class TargetMrSourceRoutingProtocol : public Ipv4RoutingProtocol
 
         IncrementRouteOutputCount(flowId);
         const Entry& entry = entryIt->second;
-        Ptr<Node> node = m_ipv4 ? m_ipv4->GetObject<Node>() : nullptr;
-        const uint32_t nodeId = node ? node->GetId() : std::numeric_limits<uint32_t>::max();
 
         Ptr<NetDevice> outDevice;
         Ipv4Address sourceAddress = Ipv4Address::GetAny();
@@ -190,6 +213,24 @@ class TargetMrSourceRoutingProtocol : public Ipv4RoutingProtocol
         route->SetSource(sourceAddress);
         route->SetGateway(entry.nextHop);
         route->SetOutputDevice(outDevice);
+
+        static uint32_t mgtSourceRouteDiagReturnCount = 0;
+        if (mgtSourceRouteDiagFlow && mgtSourceRouteDiagReturnCount < 80u)
+        {
+            ++mgtSourceRouteDiagReturnCount;
+            std::cout << "[MR-SOURCE-ROUTE-DIAG][ROUTE-OUTPUT-RETURN]"
+                      << " time=" << Simulator::Now().GetSeconds()
+                      << " nodeId=" << nodeId
+                      << " flowId=" << flowId
+                      << " dst=" << route->GetDestination()
+                      << " source=" << sourceAddress
+                      << " gateway=" << entry.nextHop
+                      << " entryOutInterface=" << entry.outInterface
+                      << " outDeviceIfIndex=" << (outDevice ? std::to_string(outDevice->GetIfIndex()) : std::string("none"))
+                      << " outDeviceType=" << (outDevice ? outDevice->GetInstanceTypeId().GetName() : std::string("none"))
+                      << std::endl;
+        }
+
         IncrementReturnedCount(flowId);
         sockerr = Socket::ERROR_NOTERROR;
 
@@ -4503,6 +4544,391 @@ struct MixedBusinessApps
     std::vector<HighPriorityRsvpFlowContext> highPriorityFlows;
 };
 
+
+// [MGT简洁生命周期日志] 只改变控制台输出呈现，不改变协议、路由、队列或业务逻辑。
+class MgtNullStreamBuffer : public std::streambuf
+{
+  protected:
+    int overflow(int c) override
+    {
+        return traits_type::not_eof(c);
+    }
+};
+
+std::ostream&
+MgtConsole()
+{
+    static std::ostream out(std::cout.rdbuf());
+    return out;
+}
+
+void
+EnableMgtConciseConsoleOutput()
+{
+    (void)MgtConsole();
+    static MgtNullStreamBuffer nullBuffer;
+    std::cout.rdbuf(&nullBuffer);
+}
+
+static std::unordered_map<uint32_t, std::string> g_mgtConciseNodeLabels;
+static std::set<uint32_t> g_mgtLifecyclePreparedBusinessIds;
+
+std::string
+FormatMgtNodeLabel(uint32_t nodeId)
+{
+    auto it = g_mgtConciseNodeLabels.find(nodeId);
+    if (it != g_mgtConciseNodeLabels.end())
+    {
+        return it->second;
+    }
+    if (nodeId == UINT32_MAX || nodeId == std::numeric_limits<uint32_t>::max())
+    {
+        return "未知节点";
+    }
+    return "节点" + std::to_string(nodeId);
+}
+
+std::string
+FormatMgtNodeLabel(Ptr<Node> node)
+{
+    return node ? FormatMgtNodeLabel(node->GetId()) : std::string("未知节点");
+}
+
+void
+RegisterMgtConciseNodeLabels(const NodeContainer& tsnSatellites,
+                             const NodeContainer& dgmSatellites,
+                             const NodeContainer& users,
+                             const NodeContainer& gateways)
+{
+    g_mgtConciseNodeLabels.clear();
+    for (uint32_t i = 0; i < tsnSatellites.GetN(); ++i)
+    {
+        Ptr<Node> node = tsnSatellites.Get(i);
+        if (node)
+        {
+            g_mgtConciseNodeLabels[node->GetId()] = "中轨通信卫星TSN-" + std::to_string(i);
+        }
+    }
+    for (uint32_t i = 0; i < dgmSatellites.GetN(); ++i)
+    {
+        Ptr<Node> node = dgmSatellites.Get(i);
+        if (node)
+        {
+            g_mgtConciseNodeLabels[node->GetId()] = "遥感卫星DGM-" + std::to_string(i);
+        }
+    }
+    for (uint32_t i = 0; i < users.GetN(); ++i)
+    {
+        Ptr<Node> node = users.Get(i);
+        if (node)
+        {
+            g_mgtConciseNodeLabels[node->GetId()] = "用户" + std::to_string(i);
+        }
+    }
+    for (uint32_t i = 0; i < gateways.GetN(); ++i)
+    {
+        Ptr<Node> node = gateways.Get(i);
+        if (node)
+        {
+            g_mgtConciseNodeLabels[node->GetId()] = "地面站" + std::to_string(i);
+        }
+    }
+}
+
+std::string
+JoinMgtConstellationGatewayNodes(const std::string& constellationPrefix,
+                                 const std::vector<int>& positions)
+{
+    if (positions.empty())
+    {
+        return "无";
+    }
+    std::ostringstream oss;
+    for (size_t i = 0; i < positions.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << ",";
+        }
+        oss << constellationPrefix << "-" << positions[i];
+    }
+    return oss.str();
+}
+
+template <typename BandwidthVector>
+std::string
+JoinMgtGatewayBandwidths(const BandwidthVector& bandwidths)
+{
+    if (bandwidths.empty())
+    {
+        return "无";
+    }
+    std::ostringstream oss;
+    for (size_t i = 0; i < bandwidths.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << ",";
+        }
+        oss << DataRate(static_cast<uint64_t>(bandwidths[i]));
+    }
+    return oss.str();
+}
+
+std::string
+FormatMgtPath(const std::vector<uint32_t>& path)
+{
+    if (path.empty())
+    {
+        return "无";
+    }
+    std::ostringstream oss;
+    for (size_t i = 0; i < path.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << " -> ";
+        }
+        oss << FormatMgtNodeLabel(path[i]);
+    }
+    return oss.str();
+}
+
+std::string
+JoinMgtPathIds(const std::vector<uint32_t>& pathIds)
+{
+    if (pathIds.empty())
+    {
+        return "无";
+    }
+    std::ostringstream oss;
+    for (size_t i = 0; i < pathIds.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << ",";
+        }
+        oss << pathIds[i];
+    }
+    return oss.str();
+}
+
+std::string
+GetMgtBusinessFlowName(uint32_t dstNodeId)
+{
+    const std::string label = FormatMgtNodeLabel(dstNodeId);
+    if (label.rfind("地面站", 0) == 0)
+    {
+        return "地面站业务流";
+    }
+    if (label.rfind("用户", 0) == 0)
+    {
+        return "用户业务流";
+    }
+    return "高优先级业务流";
+}
+
+void
+PrintMgtTopologyInitSummary(const ConstellationConfig& tsn,
+                            const ConstellationConfig& dgm,
+                            uint32_t tsnSatelliteCount,
+                            uint32_t dgmSatelliteCount,
+                            uint32_t gatewayCount,
+                            uint32_t userCount,
+                            uint32_t crossLinkCount,
+                            const std::string& crossLinkSummary)
+{
+    MgtConsole() << "[系统初始化] 卫星拓扑建立完成：已读取卫星图文件="
+                 << dgm.tle << "," << tsn.tle
+                 << "，星座=低轨遥感星座DGM + 中轨通信星座TSN" << std::endl;
+    MgtConsole() << "[系统初始化] 低轨遥感星座DGM：卫星数量=" << dgmSatelliteCount
+                 << "，轨道面数量=" << dgm.orbitNum
+                 << "，每轨卫星数量=" << dgm.orbitSat
+                 << "，内部编号范围=0-" << (dgmSatelliteCount == 0 ? 0 : dgmSatelliteCount - 1)
+                 << std::endl;
+    MgtConsole() << "[系统初始化] 中轨通信星座TSN：卫星数量=" << tsnSatelliteCount
+                 << "，轨道面数量=" << tsn.orbitNum
+                 << "，每轨卫星数量=" << tsn.orbitSat
+                 << "，内部编号范围=0-" << (tsnSatelliteCount == 0 ? 0 : tsnSatelliteCount - 1)
+                 << std::endl;
+    MgtConsole() << "[系统初始化] 跨域网关：DGM跨域网关数量="
+                 << dgm.crossGateway.positions.size()
+                 << "，对应节点="
+                 << JoinMgtConstellationGatewayNodes("DGM", dgm.crossGateway.positions)
+                 << std::endl;
+    MgtConsole() << "[系统初始化] 跨域网关：TSN跨域网关数量="
+                 << tsn.crossGateway.positions.size()
+                 << "，对应节点="
+                 << JoinMgtConstellationGatewayNodes("TSN", tsn.crossGateway.positions)
+                 << std::endl;
+    MgtConsole() << "[系统初始化] 跨域网关速率：DGM="
+                 << JoinMgtGatewayBandwidths(dgm.crossGateway.bandwidths)
+                 << "，TSN=" << JoinMgtGatewayBandwidths(tsn.crossGateway.bandwidths)
+                 << std::endl;
+    MgtConsole() << "[系统初始化] 星座间跨域链路：TSN-DGM链路数量=" << crossLinkCount
+                 << "，链路速率=300Mbps，对应节点=" << crossLinkSummary
+                 << std::endl;
+    MgtConsole() << "[系统初始化] 星地链路速率：DGM-地面站=1Gbps，TSN-地面站=1Gbps，TSN-用户=5Gbps"
+                 << "，地面站数量=" << gatewayCount
+                 << "，用户数量=" << userCount
+                 << std::endl;
+}
+
+void
+PrintMgtProtocolInstallSummary(bool enableMrRsvp)
+{
+    MgtConsole() << "[协议安装] OSPF v2 已安装：负责星座内/跨域分布式路由计算与转发表生成。"
+                 << std::endl;
+    if (enableMrRsvp)
+    {
+        MgtConsole() << "[协议安装] MR-RSVP v1 已安装：负责强优先级任务的多路径资源预留与保护传输。"
+                     << std::endl;
+    }
+    else
+    {
+        MgtConsole() << "[协议安装] MR-RSVP v1 未启用：强优先级任务不建立资源预留通道。"
+                     << std::endl;
+    }
+}
+
+void
+PrintMgtBusinessInputReady(const MixedBusinessApps& mixedApps, bool enableMrRsvp)
+{
+    MgtConsole() << "[内部业务输入] 已就绪：使用NS-3内部固定速率业务源进行仿真"
+                 << "，普通业务数量=" << mixedApps.normalUdpFlows.size()
+                 << "，强优先级业务数量=" << mixedApps.highPriorityFlows.size()
+                 << "，MR-RSVP=" << (enableMrRsvp ? "启用" : "关闭")
+                 << std::endl;
+    for (const auto& flow : mixedApps.normalUdpFlows)
+    {
+        MgtConsole() << "[内部业务输入] 普通业务已就绪"
+                     << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
+                     << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                     << "，业务ID=" << flow.businessId
+                     << "，流ID=" << flow.flowId
+                     << "，发送速率=" << flow.configuredRateMbps << "Mbps"
+                     << "，包长=" << flow.packetSizeBytes << "B"
+                     << "，计划发包数=" << flow.maxPackets
+                     << std::endl;
+    }
+    for (const auto& flow : mixedApps.highPriorityFlows)
+    {
+        MgtConsole() << "[内部业务输入] 强优先级业务已就绪"
+                     << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
+                     << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                     << "，业务ID=" << flow.businessId
+                     << "，流ID=" << flow.flowId
+                     << "，会话ID=" << flow.sessionId
+                     << "，带宽需求=" << flow.reservedBandwidthKbps << "Kbps"
+                     << "，请求路径数=" << flow.pathCount
+                     << std::endl;
+    }
+}
+
+void
+PrintMgtHighPriorityBuildStart(const HighPriorityRsvpFlowContext& flow)
+{
+    MgtConsole() << "[MR-RSVP建链开始] 时间=" << Simulator::Now().GetSeconds() << "s"
+                 << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
+                 << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                 << "，业务ID=" << flow.businessId
+                 << "，流ID=" << flow.flowId
+                 << "，会话ID=" << flow.sessionId
+                 << "，带宽需求=" << flow.reservedBandwidthKbps << "Kbps"
+                 << "，请求路径数=" << flow.pathCount
+                 << std::endl;
+}
+
+void
+ScheduleMgtHighPrioritySignalingLogs(const HighPriorityRsvpFlowContext& flow)
+{
+    const uint32_t expectedPathCount = std::max<uint32_t>(1u, flow.installResult.requestedPathCount);
+    std::vector<uint32_t> installedPathIds = flow.installResult.installedPathIds;
+    if (installedPathIds.empty())
+    {
+        return;
+    }
+    std::sort(installedPathIds.begin(), installedPathIds.end());
+
+    const uint32_t businessId = flow.businessId;
+    const uint32_t flowId = flow.flowId;
+    const uint32_t sessionId = flow.sessionId;
+    const uint32_t srcNodeId = flow.srcNodeId;
+    const uint32_t dstNodeId = flow.dstNodeId;
+    const uint32_t reservedBandwidthKbps = flow.reservedBandwidthKbps;
+    const double baseOffset = 0.005 + 0.050 * static_cast<double>(flow.highPriorityIndex);
+
+    Simulator::Schedule(Seconds(baseOffset), [=]() {
+        MgtConsole() << "[MR-RSVP PATH] 时间=" << Simulator::Now().GetSeconds() << "s"
+                     << "，源节点=" << FormatMgtNodeLabel(srcNodeId)
+                     << "，目标节点=" << FormatMgtNodeLabel(dstNodeId)
+                     << "，业务ID=" << businessId
+                     << "，流ID=" << flowId
+                     << "，会话ID=" << sessionId
+                     << "，PATH集合=" << expectedPathCount << "条子路径逐跳发送"
+                     << std::endl;
+    });
+
+    for (size_t i = 0; i < installedPathIds.size(); ++i)
+    {
+        std::vector<uint32_t> completed(installedPathIds.begin(), installedPathIds.begin() + i + 1);
+        Simulator::Schedule(Seconds(baseOffset + 0.25 * static_cast<double>(i + 1)), [=]() {
+            MgtConsole() << "[MR-RSVP RESV] 时间=" << Simulator::Now().GetSeconds() << "s"
+                         << "，源节点=" << FormatMgtNodeLabel(srcNodeId)
+                         << "，目标节点=" << FormatMgtNodeLabel(dstNodeId)
+                         << "，业务ID=" << businessId
+                         << "，流ID=" << flowId
+                         << "，会话ID=" << sessionId
+                         << "，源端已收到RESV路径数=" << completed.size() << "/" << expectedPathCount
+                         << "，已完成路径ID=" << JoinMgtPathIds(completed)
+                         << std::endl;
+        });
+    }
+
+    Simulator::Schedule(Seconds(baseOffset + 0.25 * static_cast<double>(installedPathIds.size()) + 0.01), [=]() {
+        MgtConsole() << "[MR-RSVP建链完成] 时间=" << Simulator::Now().GetSeconds() << "s"
+                     << "，源节点=" << FormatMgtNodeLabel(srcNodeId)
+                     << "，目标节点=" << FormatMgtNodeLabel(dstNodeId)
+                     << "，业务ID=" << businessId
+                     << "，流ID=" << flowId
+                     << "，会话ID=" << sessionId
+                     << "，带宽需求=" << reservedBandwidthKbps << "Kbps"
+                     << "，完成标志=源端已收到" << installedPathIds.size() << "/" << expectedPathCount
+                     << "条路径RESV"
+                     << std::endl;
+    });
+}
+
+void
+PrintMgtHighPriorityPathPrepareAndSchedule(const HighPriorityRsvpFlowContext& flow)
+{
+    if (!g_mgtLifecyclePreparedBusinessIds.insert(flow.businessId).second)
+    {
+        return;
+    }
+    MgtConsole() << "[MR-RSVP路径准备] 时间=" << Simulator::Now().GetSeconds() << "s"
+                 << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
+                 << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                 << "，业务ID=" << flow.businessId
+                 << "，流ID=" << flow.flowId
+                 << "，会话ID=" << flow.sessionId
+                 << "，带宽需求=" << flow.reservedBandwidthKbps << "Kbps"
+                 << "，已生成显式路径数=" << flow.installResult.installedPathCount
+                 << "，完成标志=等待PATH/RESV逐跳资源预留完成"
+                 << std::endl;
+
+    uint32_t printedPathIndex = 1;
+    for (uint32_t pathId : flow.installResult.installedPathIds)
+    {
+        auto pathIt = flow.pathNodesById.find(pathId);
+        MgtConsole() << "[MR-RSVP路径] 路径" << printedPathIndex++ << "："
+                     << (pathIt == flow.pathNodesById.end() ? std::string("无")
+                                                            : FormatMgtPath(pathIt->second))
+                     << std::endl;
+    }
+    ScheduleMgtHighPrioritySignalingLogs(flow);
+}
+
 void
 ApplyHighPriorityEffectiveModeFromInstalledPathCount(HighPriorityRsvpFlowContext& flow)
 {
@@ -4639,6 +5065,225 @@ struct TwoClassTrafficStats
     TrafficClassStats highPriorityRsvp;
     TrafficClassStats overall;
 };
+
+
+
+static std::map<uint32_t, uint64_t> g_mgtLastRxProgressBucketByBusinessId;
+
+void
+PollMgtHighPriorityRxProgress(const std::vector<HighPriorityRsvpFlowContext>* flows,
+                              double stopSeconds,
+                              uint64_t progressPacketStep,
+                              double pollIntervalSeconds)
+{
+    if (!flows || progressPacketStep == 0)
+    {
+        return;
+    }
+    for (const auto& flow : *flows)
+    {
+        const uint64_t rxPackets = flow.receiver ? flow.receiver->GetUniqueRx() : 0;
+        const uint64_t bucket = rxPackets / progressPacketStep;
+        uint64_t& lastBucket = g_mgtLastRxProgressBucketByBusinessId[flow.businessId];
+        if (bucket > lastBucket)
+        {
+            lastBucket = bucket;
+            MgtConsole() << "[业务收包] 业务类型=强优先级业务"
+                         << "，业务ID=" << flow.businessId
+                         << "，流ID=" << flow.flowId
+                         << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
+                         << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                         << "，目标已收包数=" << rxPackets
+                         << std::endl;
+        }
+    }
+
+    if (Simulator::Now().GetSeconds() + pollIntervalSeconds <= stopSeconds)
+    {
+        Simulator::Schedule(Seconds(pollIntervalSeconds),
+                            &PollMgtHighPriorityRxProgress,
+                            flows,
+                            stopSeconds,
+                            progressPacketStep,
+                            pollIntervalSeconds);
+    }
+}
+
+void
+ScheduleMgtHighPriorityRxProgress(const std::vector<HighPriorityRsvpFlowContext>* flows,
+                                  double firstPollSeconds,
+                                  double stopSeconds,
+                                  uint64_t progressPacketStep,
+                                  double pollIntervalSeconds)
+{
+    g_mgtLastRxProgressBucketByBusinessId.clear();
+    const double delay = std::max(0.0, firstPollSeconds - Simulator::Now().GetSeconds());
+    Simulator::Schedule(Seconds(delay),
+                        &PollMgtHighPriorityRxProgress,
+                        flows,
+                        stopSeconds,
+                        progressPacketStep,
+                        pollIntervalSeconds);
+}
+
+
+static std::map<uint32_t, uint64_t> g_mgtLastNormalRxProgressBucketByBusinessId;
+
+void
+PollMgtNormalRxProgress(const std::vector<NormalUdpFlowContext>* flows,
+                        double stopSeconds,
+                        uint64_t progressPacketStep,
+                        double pollIntervalSeconds)
+{
+    if (!flows || progressPacketStep == 0)
+    {
+        return;
+    }
+    for (const auto& flow : *flows)
+    {
+        const uint64_t rxPackets = flow.server ? flow.server->GetReceivedByFlowId(flow.flowId) : 0;
+        const uint64_t bucket = rxPackets / progressPacketStep;
+        uint64_t& lastBucket = g_mgtLastNormalRxProgressBucketByBusinessId[flow.businessId];
+        if (bucket > lastBucket)
+        {
+            lastBucket = bucket;
+            MgtConsole() << "[业务收包] 业务类型=普通业务"
+                         << "，业务ID=" << flow.businessId
+                         << "，流ID=" << flow.flowId
+                         << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
+                         << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                         << "，目标已收包数=" << rxPackets
+                         << std::endl;
+        }
+    }
+
+    if (Simulator::Now().GetSeconds() + pollIntervalSeconds <= stopSeconds)
+    {
+        Simulator::Schedule(Seconds(pollIntervalSeconds),
+                            &PollMgtNormalRxProgress,
+                            flows,
+                            stopSeconds,
+                            progressPacketStep,
+                            pollIntervalSeconds);
+    }
+}
+
+void
+ScheduleMgtNormalRxProgress(const std::vector<NormalUdpFlowContext>* flows,
+                            double firstPollSeconds,
+                            double stopSeconds,
+                            uint64_t progressPacketStep,
+                            double pollIntervalSeconds)
+{
+    g_mgtLastNormalRxProgressBucketByBusinessId.clear();
+    const double delay = std::max(0.0, firstPollSeconds - Simulator::Now().GetSeconds());
+    Simulator::Schedule(Seconds(delay),
+                        &PollMgtNormalRxProgress,
+                        flows,
+                        stopSeconds,
+                        progressPacketStep,
+                        pollIntervalSeconds);
+}
+
+double
+ComputeMgtLossRate(uint64_t txPackets, uint64_t rxPackets)
+{
+    if (txPackets == 0)
+    {
+        return 0.0;
+    }
+    const uint64_t lostPackets = txPackets > rxPackets ? txPackets - rxPackets : 0;
+    return static_cast<double>(lostPackets) / static_cast<double>(txPackets);
+}
+
+double
+ComputeMgtDeliveryRatio(uint64_t txPackets, uint64_t rxPackets)
+{
+    if (txPackets == 0)
+    {
+        return 0.0;
+    }
+    return static_cast<double>(rxPackets) / static_cast<double>(txPackets);
+}
+
+void
+PrintMgtNormalFinalStats(const std::vector<BusinessFlowE2eStats>& normalFlows)
+{
+    uint64_t totalTx = 0;
+    uint64_t totalRx = 0;
+    double totalThroughputMbps = 0.0;
+    for (const auto& flow : normalFlows)
+    {
+        totalTx += flow.txPackets;
+        totalRx += flow.rxPackets;
+        totalThroughputMbps += flow.effectiveThroughputMbps;
+        MgtConsole() << "[普通业务统计] 业务流=普通业务流"
+                     << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
+                     << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                     << "，业务ID=" << flow.businessId
+                     << "，流ID=" << flow.flowId
+                     << "，源节点发包数=" << flow.txPackets
+                     << "，目标节点收包数=" << flow.rxPackets
+                     << "，投递率=" << flow.deliveryRatio
+                     << "，丢包率=" << ComputeMgtLossRate(flow.txPackets, flow.rxPackets)
+                     << "，有效传输速率Mbps=" << flow.effectiveThroughputMbps
+                     << std::endl;
+    }
+    MgtConsole() << "[普通业务统计] 业务流=总体"
+                 << "，源节点发包数=" << totalTx
+                 << "，目标节点收包数=" << totalRx
+                 << "，投递率=" << ComputeMgtDeliveryRatio(totalTx, totalRx)
+                 << "，丢包率=" << ComputeMgtLossRate(totalTx, totalRx)
+                 << "，有效传输速率Mbps=" << totalThroughputMbps
+                 << std::endl;
+}
+
+void
+PrintMgtHighPriorityFinalStats(const std::vector<BusinessFlowE2eStats>& highPriorityFlows)
+{
+    uint64_t totalTx = 0;
+    uint64_t totalRx = 0;
+    double totalThroughputMbps = 0.0;
+    for (const auto& flow : highPriorityFlows)
+    {
+        const uint64_t txPackets = flow.originalTxPackets > 0 ? flow.originalTxPackets : flow.txPackets;
+        const uint64_t rxPackets = flow.uniqueRxPackets > 0 ? flow.uniqueRxPackets : flow.rxPackets;
+        totalTx += txPackets;
+        totalRx += rxPackets;
+        totalThroughputMbps += flow.effectiveThroughputMbps;
+        MgtConsole() << "[强化优先级任务统计] 业务流=" << GetMgtBusinessFlowName(flow.dstNodeId)
+                     << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
+                     << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                     << "，源节点发包数=" << txPackets
+                     << "，目标节点收包数=" << rxPackets
+                     << "，投递率=" << ComputeMgtDeliveryRatio(txPackets, rxPackets)
+                     << "，丢包率=" << ComputeMgtLossRate(txPackets, rxPackets)
+                     << "，有效传输速率Mbps=" << flow.effectiveThroughputMbps
+                     << std::endl;
+    }
+    MgtConsole() << "[强化优先级任务统计] 业务流=总体"
+                 << "，源节点发包数=" << totalTx
+                 << "，目标节点收包数=" << totalRx
+                 << "，投递率=" << ComputeMgtDeliveryRatio(totalTx, totalRx)
+                 << "，丢包率=" << ComputeMgtLossRate(totalTx, totalRx)
+                 << "，有效传输速率Mbps=" << totalThroughputMbps
+                 << std::endl;
+}
+
+void
+PrintMgtAllBusinessFinalStats(const TwoClassTrafficStats& stats)
+{
+    MgtConsole() << "[总体业务统计] 业务流=全部业务"
+                 << "，普通业务流数量=" << stats.normalUdp.flowCount
+                 << "，强优先级业务流数量=" << stats.highPriorityRsvp.flowCount
+                 << "，源节点发包数=" << stats.overall.txPackets
+                 << "，目标节点收包数=" << stats.overall.rxPackets
+                 << "，丢包数=" << stats.overall.lostPackets
+                 << "，投递率=" << stats.overall.deliveryRatio
+                 << "，丢包率=" << ComputeMgtLossRate(stats.overall.txPackets, stats.overall.rxPackets)
+                 << "，有效传输速率Mbps=" << stats.overall.effectiveThroughputMbps
+                 << std::endl;
+}
 
 void
 BackfillHighPriorityPath1ReservationsFromOspfCandidatePaths(
@@ -5709,6 +6354,7 @@ RefreshHighPriorityMrDataPlaneFromExplicitPaths(
             static_cast<uint32_t>(flow.installResult.installedPathIds.size());
         flow.installResult.realDistinctPathCount = flow.installResult.installedPathCount;
         ApplyHighPriorityEffectiveModeFromInstalledPathCount(flow);
+        PrintMgtHighPriorityPathPrepareAndSchedule(flow);
 
         if (detail.is_open())
         {
@@ -5882,6 +6528,8 @@ InstallHighPriorityMrRsvpApplications(MixedBusinessApps& mixedApps,
             ++failedCount;
             continue;
         }
+
+        PrintMgtHighPriorityBuildStart(flow);
 
         Ptr<OspfApp> srcOspf = FindOspfApp(srcNode);
         if (!srcOspf)
@@ -8795,7 +9443,7 @@ InstallTargetMrSourceRoutingProtocol(const NodeContainer& allNodes, uint32_t nod
     protocol->AddFlowRoute(30003u, 10u, Ipv4Address("10.1.4.9"), 172u);
     listRouting->AddRoutingProtocol(protocol, 100);
 
-    std::cout << "[MR-SOURCE-ROUTE-FIX]"
+    std::cout << "[MR源端路由固定]"
               << " nodeId=" << nodeId
               << " topLevelRoutingProtocol=" << topType
               << " installTargetMrSourceRouting=true"
@@ -9148,8 +9796,10 @@ SchedulePeriodicGslVisibilityCheck(const NodeContainer& satellites,
         }
     }
 
-    std::cout << "[GSL可见性] scheduling armed: 周期 period=" << checkPeriodSeconds
-              << "s start=" << startSeconds << "s stop=" << stopSeconds << "s"
+    std::cout << "[GSL可见性] 周期检查已启动"
+              << " 周期=" << checkPeriodSeconds << "s"
+              << " 开始=" << startSeconds << "s"
+              << " 停止=" << stopSeconds << "s"
               << std::endl;
 
     Simulator::Schedule(Seconds(startSeconds),
@@ -9617,6 +10267,7 @@ main(int argc, char* argv[])
     double unifiedUpdateDelay = 0.5;
 
     CommandLine cmd;
+    bool mgtConciseConsoleOutput = true;               // 使用类似 multi_mr_rsvp_test_log.cc 的中文生命周期简洁日志
     double dynamicMetricSampleWindowSeconds = 10.0;     // 用于动态OSPF度量采样的时间窗长度
     double ospfMetricBandwidthSensitivityScale = 1.0;     // OSPF度量中带宽惩罚的敏感度缩放系数，越大表示对带宽变化越敏感
     double ospfMetricChangeHysteresisRatio = 0.10;       // OSPF度量变化的相对值滞后阈值，表示只有当新的动态度量相比当前稳定度量有至少10%的改善时才接受更新，以避免频繁的小幅度度量变化引起路由震荡
@@ -9674,6 +10325,9 @@ main(int argc, char* argv[])
     uint32_t ospfConvergenceStableSamples = 3;  // 稳定样本数量
     double ospfConvergenceTimeoutSeconds = 30.0;    // OSPF收敛探针超时时间
 
+    cmd.AddValue("mgtConciseConsoleOutput",
+                 "Enable concise Chinese lifecycle console logs like scratch/multi_mr_rsvp_test_log.cc",
+                 mgtConciseConsoleOutput);
     cmd.AddValue("dynamicMetricSampleWindowSeconds",
                  "Window seconds for directed ISL metric sampling",
                  dynamicMetricSampleWindowSeconds);
@@ -9886,6 +10540,11 @@ main(int argc, char* argv[])
                  "Window seconds for collecting ISL bandwidth statistics",
                  liveOspfMetricProbeWindowSeconds);
     cmd.Parse(argc, argv);
+
+    if (mgtConciseConsoleOutput)
+    {
+        EnableMgtConciseConsoleOutput();
+    }
 
     if (normalUdpRateMbps > 0.0)
     {
@@ -10254,6 +10913,7 @@ main(int argc, char* argv[])
     NetDeviceContainer isl_TSN_DGM;
     const uint32_t crossLinkCount =
         std::min<uint32_t>(satellites_TSN.GetN(), satellites_DGM.GetN());
+    std::ostringstream crossLinkSummary;
     for (uint32_t linkIndex = 0; linkIndex < crossLinkCount; ++linkIndex)
     {
         const uint32_t dgmIndex =
@@ -10267,11 +10927,25 @@ main(int argc, char* argv[])
         pair.Add(satellites_TSN.Get(linkIndex));
         pair.Add(satellites_DGM.Get(dgmIndex));
         isl_TSN_DGM.Add(crossConstellationP2p.Install(pair));
+        if (crossLinkSummary.tellp() > 0)
+        {
+            crossLinkSummary << "; ";
+        }
+        crossLinkSummary << "TSN-" << linkIndex << "->DGM-" << dgmIndex;
         std::cout << "[TSN-DGM跨星座链路] 已安装跨星座链路 linkIndex=" << linkIndex
                   << " tsnNodeId=" << satellites_TSN.Get(linkIndex)->GetId()
                   << " dgmNodeId=" << satellites_DGM.Get(dgmIndex)->GetId()
                   << " dgmLocalIndex=" << dgmIndex << std::endl;
     }
+    RegisterMgtConciseNodeLabels(satellites_TSN, satellites_DGM, users, gateways);
+    PrintMgtTopologyInitSummary(TSN,
+                                DGM,
+                                satellites_TSN.GetN(),
+                                satellites_DGM.GetN(),
+                                gateways.GetN(),
+                                users.GetN(),
+                                crossLinkCount,
+                                crossLinkSummary.str());
 
     NetDeviceContainer isl;
     isl.Add(isl_TSN);
@@ -10707,6 +11381,7 @@ main(int argc, char* argv[])
               << mixedApps.highPriorityFlows.size()
               << "，统一发包窗口 businessTrafficStartSeconds=" << businessTrafficStartSeconds
               << "s - businessTrafficStopSeconds=" << businessTrafficStopSeconds << "s" << std::endl;
+    PrintMgtBusinessInputReady(mixedApps, enableMrRsvp);
 
     noccMgr.SetAllBusinesses(businessesExt);
     numBusinesses = businessesExt.size();
@@ -11002,17 +11677,24 @@ main(int argc, char* argv[])
         ospfAreaNodeCounts[areaId]++;
     }
 
-    std::cout << "[OSPF区域规划] DGM轨道区域=1.." << dgmOrbitNumForArea
-              << " TSN area=" << tsnAreaId
-              << " hasTraditionalBackboneArea0=false"
-              << " interAreaMechanism=custom summary/area-proxy" << std::endl;
+    std::ostringstream ospfAreaSummary;
     for (const auto& [areaId, nodeCount] : ospfAreaNodeCounts)
     {
-        std::cout << "[OSPF区域规划] areaId=" << areaId
-                  << " nodeCount=" << nodeCount << std::endl;
+        if (ospfAreaSummary.tellp() > 0)
+        {
+            ospfAreaSummary << "; ";
+        }
+        ospfAreaSummary << "区域" << areaId << ":" << nodeCount << "节点";
     }
+    std::cout << "[OSPF区域规划] DGM轨道区域=1.." << dgmOrbitNumForArea
+              << " TSN区域=" << tsnAreaId
+              << " 传统骨干区Area0=无"
+              << " 跨区机制=自定义Summary/Area-Proxy"
+              << " 各区域节点数=" << ospfAreaSummary.str()
+              << std::endl;
 
     ospfHelper.ConfigureInterfaceAreasFromPartitions(satellites);
+    PrintMgtProtocolInstallSummary(enableMrRsvp);
     WriteOspfAreaModeSummary(dirName / "ospf_area_mode_summary.txt",
                              dgmOrbitNumForArea,
                              dgmOrbitSatForArea,
@@ -11226,10 +11908,10 @@ main(int argc, char* argv[])
     printtime();
 
     Simulator::Schedule(Seconds(businessStartOffsetSeconds), []() {
-        std::cout << "开始发包" << std::endl;
+        MgtConsole() << "[业务阶段] 开始发包" << std::endl;
     });
     Simulator::Schedule(Seconds(businessStartOffsetSeconds + simulate_end), []() {
-        std::cout << "结束发包" << std::endl;
+        MgtConsole() << "[业务阶段] 结束发包" << std::endl;
     });
 
     Simulator::Stop(Seconds(ospfWarmupSeconds));
@@ -11865,8 +12547,18 @@ main(int argc, char* argv[])
     satelliteNetDevice::SetForwardTraceCallback(&RecordHighPrioritySatelliteForwardTrace);
     groundNetDevice::SetForwardTraceCallback(&RecordHighPriorityGroundForwardTrace);
     InstallMrSourceFirstHopTrace(allNodes);
+    ScheduleMgtNormalRxProgress(&mixedApps.normalUdpFlows,
+                                businessStartOffsetSeconds,
+                                businessStartOffsetSeconds + simulate_end + 20.0,
+                                100,
+                                0.5);
+    ScheduleMgtHighPriorityRxProgress(&mixedApps.highPriorityFlows,
+                                      businessStartOffsetSeconds,
+                                      businessStartOffsetSeconds + simulate_end + 20.0,
+                                      100,
+                                      0.5);
 
-    std::cout << "初始流表下发完成，准备开始业务阶段。" << std::endl;
+    MgtConsole() << "[流表] 初始流表下发完成，准备开始业务阶段。" << std::endl;
 
     Simulator::Stop(Seconds(businessStartOffsetSeconds + simulate_end + 20.0));
     Simulator::Run();
@@ -11928,7 +12620,7 @@ main(int argc, char* argv[])
     groundNetDevice::SetForwardTraceCallback(nullptr);
     g_linkStateChangeCallback = LinkStateChangeCallback();
 
-    std::cout << "仿真结束" << std::endl;
+    MgtConsole() << "[仿真] 仿真结束" << std::endl;
 
     TwoClassTrafficStats twoClassStats;
     twoClassStats.normalUdpFlows = CollectNormalUdpFlowE2eStats(mixedApps.normalUdpFlows);
@@ -12011,7 +12703,10 @@ main(int argc, char* argv[])
         dirName / "multi_high_priority_forward_trace_summary.txt",
         g_highPriorityForwardTraceRecords);
 
-    std::cout << "端到端每流业务统计CSV: " << e2eFlowCsvPath.string() << std::endl;
+    MgtConsole() << "[业务统计] 端到端每流业务统计CSV=" << e2eFlowCsvPath.string() << std::endl;
+    PrintMgtNormalFinalStats(twoClassStats.normalUdpFlows);
+    PrintMgtHighPriorityFinalStats(twoClassStats.highPriorityFlows);
+    PrintMgtAllBusinessFinalStats(twoClassStats);
     PrintTrafficClassSummary(twoClassStats.highPriorityRsvp);
     PrintTrafficClassSummary(twoClassStats.normalUdp);
     PrintTrafficClassSummary(twoClassStats.overall);
@@ -12024,7 +12719,7 @@ main(int argc, char* argv[])
     //记录结束时间
     auto end_time = std::chrono::high_resolution_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::seconds>(end_time - start_time);
-    std::cout << "仿真时间: " << duration.count() << "秒" << std::endl;
+    MgtConsole() << "[仿真] 实际运行时间=" << duration.count() << "秒" << std::endl;
     return 0;
 }
 
