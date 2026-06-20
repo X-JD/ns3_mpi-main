@@ -4768,7 +4768,7 @@ PrintMgtTopologyInitSummary(const ConstellationConfig& tsn,
     MgtConsole() << "[系统初始化] 星座间跨域链路：TSN-DGM链路数量=" << crossLinkCount
                  << "，链路速率=300Mbps，对应节点=" << crossLinkSummary
                  << std::endl;
-    MgtConsole() << "[系统初始化] 星地链路速率：DGM-地面站=1Gbps，TSN-地面站=1Gbps，TSN-用户=5Gbps"
+    MgtConsole() << "[系统初始化] 星地链路速率：DGM-地面站=300Mbps，TSN-地面站=300Mbps，TSN-用户=300Mbps"
                  << "，地面站数量=" << gatewayCount
                  << "，用户数量=" << userCount
                  << std::endl;
@@ -10653,14 +10653,7 @@ main(int argc, char* argv[])
     TSN.orbitSat = 1;
     TSN.phaseFactor = 0;
     TSN.crossGateway.positions = {0, 1, 2, 3, 4, 5, 6, 7};
-    TSN.crossGateway.bandwidths = {1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000};
+    TSN.crossGateway.bandwidths = {300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000};
     TSN.ISL_Inner_Orbit = true;
     TSN.ISL_Inter_Orbit = true;
 
@@ -10678,22 +10671,11 @@ main(int argc, char* argv[])
     DGM.ISL_Inner_Orbit = true;
     DGM.ISL_Inter_Orbit = true;
     DGM.crossGateway.positions = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
-    DGM.crossGateway.bandwidths = {1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000,
-                                   1000000000};
+    DGM.crossGateway.bandwidths = {300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000};
 
     UserConfig user;
-    user.communication.uplink = 500000000;   // int字段占位；真实TSN-User链路速率通过tsnUserGslRate=5Gbps设置
-    user.communication.downlink = 500000000; // int字段占位；真实TSN-User链路速率通过tsnUserGslRate=5Gbps设置
+    user.communication.uplink = 300000000;   // int字段占位；真实TSN-User链路速率通过tsnUserGslRate=300Mbps设置
+    user.communication.downlink = 300000000; // int字段占位；真实TSN-User链路速率通过tsnUserGslRate=300Mbps设置
     user.communication.minElevation = 10.0;
     user.communication.maxElevation = 90.0;
     user.communication.interferenceGEO = 0.0;
@@ -10706,8 +10688,8 @@ main(int argc, char* argv[])
     user.LoadUserLocations("users_for_DGM.txt");
 
     GatewayConfig gateway;
-    gateway.uplink = 1000000000;   // 1Gbps for satellite-to-gateway GSL business links
-    gateway.downlink = 1000000000; // 1Gbps for gateway-to-satellite GSL business links
+    gateway.uplink = 300000000;   // 300Mbps for satellite-to-gateway GSL business links
+    gateway.downlink = 300000000; // 300Mbps for gateway-to-satellite GSL business links
     gateway.minElevation = 10.0;
     gateway.maxElevation = 90.0;
     // Coordinates are aligned with scratch/config_DGM300.json gateway.positions.
@@ -10804,7 +10786,7 @@ main(int argc, char* argv[])
                        << ", user.uplink=" << user.communication.uplink);
     }
     userMgr.SetGatewayBps(DataRate(gateway.uplink), DataRate(gateway.downlink));
-    const DataRate tsnUserGslRate("5Gbps");
+    const DataRate tsnUserGslRate("300Mbps");
     userMgr.SetUserLinkRate(tsnUserGslRate);
     std::cout << "[链路速率配置] DGM-Gateway GSL configured rate = 1Gbps"
               << " (DGM satellite gateway-facing GSL endpoints and gateway GSL endpoints)"
@@ -10859,8 +10841,8 @@ main(int argc, char* argv[])
                                     satellites_DGM.GetN(),
                                     users.GetN(),
                                     gateways.GetN(),
-                                    DataRate("1Gbps"));
-    std::cout << "[DGM-Gateway对地链路] configuredRate=1Gbps"
+                                    DataRate("300Mbps"));
+    std::cout << "[DGM-Gateway对地链路] configuredRate=300Mbps"
               << " dgmSatelliteGatewayEndpointCount="
               << dgmGatewayGslRateFixSummary.dgmSatelliteGatewayEndpointCount
               << " gatewayEndpointCount=" << dgmGatewayGslRateFixSummary.gatewayEndpointCount
