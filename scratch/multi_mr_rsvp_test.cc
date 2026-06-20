@@ -10305,18 +10305,18 @@ main(int argc, char* argv[])
     double highPrioritySendJitterFraction = 0.05;
 
     // [SCHEDULED-LINK-FAILURE] 默认在业务阶段按统一概率进行周期断链/恢复。
-    bool enableScheduledLinkFailure = true;
+    bool enableScheduledLinkFailure = false;
     double failureProbability = 0.05;
     double failurePeriodSeconds = 30.0;
     double failureStartSeconds = -1.0; // <0 表示按业务开始时刻触发
     double failureStopSeconds = -1.0;  // <0 表示按业务结束时刻停止
-    bool enableTargetedLinkFailure = true;
+    bool enableTargetedLinkFailure = false;
     uint32_t targetFailureSrcNodeId = 158;
     uint32_t targetFailureDstNodeId = 143;
     double targetFailureDownSeconds = 31.0;
     double targetFailureUpSeconds = 131.0;
     // [GSL-VISIBILITY] 周期性检查卫星对信关站的可见性（仰角+距离约束）
-    bool enableScheduledGslVisibility = true;
+    bool enableScheduledGslVisibility = false;
     double gslVisibilityPeriodSeconds = 30.0;
     double gslVisibilityStartSeconds = -1.0; // <0 表示按业务开始时刻触发
     double gslVisibilityStopSeconds = -1.0;  // <0 表示按业务结束时刻停止
