@@ -10701,7 +10701,7 @@ main(int argc, char* argv[])
 
     uint32_t slot_duration = 20000;
     uint32_t slot_time = 2;
-    double simulate_end = 80.0;
+    double simulate_end = 600.0;
     algo_type = "Dijkstra";
     numBusinesses = 0;
 
