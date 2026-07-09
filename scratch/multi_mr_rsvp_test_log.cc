@@ -2745,7 +2745,7 @@ BuildParticipatingIslInterfaces(
     const Graph& graph,
     const OspfProbeHelper::NeighborMappingProbeResult& neighborProbe)
 {
-    // multi_mr_rsvp 新版要求 TSN + DGM 都进入 OSPF，并额外安装 TSN-DGM
+    // multi_mr_rsvp 新版要求 TSN + DGM 都进入 OSPF，并额外安装 TX-YG
     // 跨星座 P2P 链路。跨星座链路不一定存在于旧的 Python/NOCC 图对象中，
     // 因此这里不再用 Graph 过滤接口，而是直接以 OspfProbeHelper 探测到的
     // 实际卫星-卫星 IPv4 邻接作为 OSPF 参与接口。
@@ -2947,7 +2947,7 @@ BuildEffectiveDirectedIslSet(const NodeContainer& satellites, const Graph& graph
 {
     // 旧版本从 Graph 读取有效 ISL 边；新版删除 Python/NOCC 路由后，
     // Graph 只作为兼容诊断对象，OSPF 有效链路应以真实 P2P NetDevice 邻接为准。
-    // 这样新增的 TSN-DGM 跨星座链路会直接进入 OSPF 度量、监控和动态采样。
+    // 这样新增的 TX-YG 跨星座链路会直接进入 OSPF 度量、监控和动态采样。
     (void)graph;
 
     std::unordered_set<uint32_t> satelliteNodeIds;
@@ -3034,7 +3034,7 @@ BackfillNeighborPortMapsFromPhysicalProbe(
         }
     }
 
-    std::cout << "[TSN-DGM跨星座链路] 已根据物理链路探测结果回填 neighborPortMaps："
+    std::cout << "[TX-YG跨星座链路] 已根据物理链路探测结果回填 neighborPortMaps："
               << inserted << " 个缺失条目已插入" << std::endl;
 }
 
@@ -4155,7 +4155,7 @@ CollectSatelliteSwitchDevicesInSatelliteOrder(const NodeContainer& satellites)
         }
 
         // 把该卫星节点上的真实链路设备注册为 satelliteNetDevice 的交换端口。
-        // 这些端口包括 TSN-TSN ISL、DGM-DGM ISL、TSN-DGM 跨星座 P2P 链路以及可能存在的 GSL 设备。
+        // 这些端口包括 TSN-TSN ISL、DGM-DGM ISL、TX-YG 跨星座 P2P 链路以及可能存在的 GSL 设备。
         for (uint32_t d = 0; d < sat->GetNDevices(); ++d)
         {
             Ptr<NetDevice> portDev = sat->GetDevice(d);
@@ -4724,7 +4724,7 @@ RegisterMgtConciseNodeLabels(const NodeContainer& tsnSatellites,
         Ptr<Node> node = tsnSatellites.Get(i);
         if (node)
         {
-            g_mgtConciseNodeLabels[node->GetId()] = "中轨通信卫星TSN-" + std::to_string(i);
+            g_mgtConciseNodeLabels[node->GetId()] = "中轨TX-" + std::to_string(i);
         }
     }
     for (uint32_t i = 0; i < dgmSatellites.GetN(); ++i)
@@ -4732,7 +4732,7 @@ RegisterMgtConciseNodeLabels(const NodeContainer& tsnSatellites,
         Ptr<Node> node = dgmSatellites.Get(i);
         if (node)
         {
-            g_mgtConciseNodeLabels[node->GetId()] = "遥感卫星DGM-" + std::to_string(i);
+            g_mgtConciseNodeLabels[node->GetId()] = "低轨YG-" + std::to_string(i);
         }
     }
     for (uint32_t i = 0; i < users.GetN(); ++i)
@@ -4813,6 +4813,76 @@ FormatMgtPath(const std::vector<uint32_t>& path)
     return oss.str();
 }
 
+std::string
+FormatMgtFlowName(const ExternalEmuMrRuntime& runtime)
+{
+    switch (runtime.destinationType)
+    {
+    case ExternalMgtDestinationType::USER:
+        return "用户业务流";
+    case ExternalMgtDestinationType::GATEWAY:
+        return "地面站业务流";
+    }
+    return "未知业务流";
+}
+
+std::string
+FormatMgtFlowBrief(const ExternalEmuMrRuntime& runtime,
+                   const HighPriorityRsvpFlowContext& flow)
+{
+    std::ostringstream oss;
+    oss << "业务流=" << FormatMgtFlowName(runtime)
+        << "，目标类型=" << ExternalMgtDestinationTypeToChinese(runtime.destinationType)
+        << "，业务ID=" << flow.businessId
+        << "，流ID=" << flow.flowId
+        << "，会话ID=" << flow.sessionId
+        << "，MR组ID=" << flow.mrGroupId;
+    return oss.str();
+}
+
+std::string
+JoinMgtChildSessionIds(uint32_t baseSessionId,
+                       const std::vector<uint32_t>& pathIds)
+{
+    if (pathIds.empty())
+    {
+        return "无";
+    }
+    std::ostringstream oss;
+    for (size_t i = 0; i < pathIds.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << ",";
+        }
+        oss << GetMrChildSessionIdLocal(baseSessionId, pathIds[i]);
+    }
+    return oss.str();
+}
+
+std::string
+JoinMgtDataPlaneFlowIds(uint32_t baseFlowId,
+                        const std::vector<uint32_t>& pathIds)
+{
+    if (pathIds.empty())
+    {
+        return "无";
+    }
+    std::ostringstream oss;
+    for (size_t i = 0; i < pathIds.size(); ++i)
+    {
+        if (i != 0)
+        {
+            oss << ",";
+        }
+        oss << GetMrDataPlaneFlowIdLocal(baseFlowId, pathIds[i]);
+    }
+    return oss.str();
+}
+
+std::vector<uint32_t>
+GetExternalMrResvCompletedPathIds(const ExternalEmuMrRuntime& runtime);
+
 void
 PrintMgtTopologyInitSummary(const ConstellationConfig& tsn,
                             const ConstellationConfig& dgm,
@@ -4825,35 +4895,35 @@ PrintMgtTopologyInitSummary(const ConstellationConfig& tsn,
 {
     MgtConsole() << "[系统初始化] 卫星拓扑建立完成：已读取卫星图文件="
                  << dgm.tle << "," << tsn.tle
-                 << "，星座=低轨遥感星座DGM + 中轨通信星座TSN" << std::endl;
-    MgtConsole() << "[系统初始化] 低轨遥感星座DGM：卫星数量=" << dgmSatelliteCount
+                 << "，星座=低轨YG星座 + 中轨TX星座" << std::endl;
+    MgtConsole() << "[系统初始化] 低轨YG星座：卫星数量=" << dgmSatelliteCount
                  << "，轨道面数量=" << dgm.orbitNum
                  << "，每轨卫星数量=" << dgm.orbitSat
                  << "，内部编号范围=0-" << (dgmSatelliteCount == 0 ? 0 : dgmSatelliteCount - 1)
                  << std::endl;
-    MgtConsole() << "[系统初始化] 中轨通信星座TSN：卫星数量=" << tsnSatelliteCount
+    MgtConsole() << "[系统初始化] 中轨TX星座：卫星数量=" << tsnSatelliteCount
                  << "，轨道面数量=" << tsn.orbitNum
                  << "，每轨卫星数量=" << tsn.orbitSat
                  << "，内部编号范围=0-" << (tsnSatelliteCount == 0 ? 0 : tsnSatelliteCount - 1)
                  << std::endl;
-    MgtConsole() << "[系统初始化] 跨域网关：DGM跨域网关数量="
+    MgtConsole() << "[系统初始化] 跨域网关：YG跨域网关数量="
                  << dgm.crossGateway.positions.size()
                  << "，对应节点="
-                 << JoinMgtConstellationGatewayNodes("DGM", dgm.crossGateway.positions)
+                 << JoinMgtConstellationGatewayNodes("YG", dgm.crossGateway.positions)
                  << std::endl;
-    MgtConsole() << "[系统初始化] 跨域网关：TSN跨域网关数量="
+    MgtConsole() << "[系统初始化] 跨域网关：TX跨域网关数量="
                  << tsn.crossGateway.positions.size()
                  << "，对应节点="
-                 << JoinMgtConstellationGatewayNodes("TSN", tsn.crossGateway.positions)
+                 << JoinMgtConstellationGatewayNodes("TX", tsn.crossGateway.positions)
                  << std::endl;
-    MgtConsole() << "[系统初始化] 跨域网关速率：DGM="
+    MgtConsole() << "[系统初始化] 跨域网关速率：YG="
                  << JoinMgtGatewayBandwidths(dgm.crossGateway.bandwidths)
-                 << "，TSN=" << JoinMgtGatewayBandwidths(tsn.crossGateway.bandwidths)
+                 << "，TX=" << JoinMgtGatewayBandwidths(tsn.crossGateway.bandwidths)
                  << std::endl;
-    MgtConsole() << "[系统初始化] 星座间跨域链路：TSN-DGM链路数量=" << crossLinkCount
+    MgtConsole() << "[系统初始化] 星座间跨域链路：TX-YG链路数量=" << crossLinkCount
                  << "，链路速率=300Mbps，对应节点=" << crossLinkSummary
                  << std::endl;
-    MgtConsole() << "[系统初始化] 星地链路速率：DGM-地面站=1Gbps，TSN-地面站=1Gbps，TSN-用户=5Gbps"
+    MgtConsole() << "[系统初始化] 星地链路速率：YG-地面站=1Gbps，TX-地面站=1Gbps，TX-用户=5Gbps"
                  << "，地面站数量=" << gatewayCount
                  << "，用户数量=" << userCount
                  << std::endl;
@@ -4881,15 +4951,19 @@ PrintMgtExternalBuildStart(const ExternalEmuMrRuntime& runtime,
                            uint32_t businessId,
                            uint32_t flowId,
                            uint32_t sessionId,
+                           uint32_t mrGroupId,
                            double reservedBandwidthKbps,
                            uint32_t requestedPathCount)
 {
     MgtConsole() << "[MR-RSVP建链开始] 时间=" << Simulator::Now().GetSeconds() << "s"
+                 << "，业务流=" << FormatMgtFlowName(runtime)
+                 << "，目标类型=" << ExternalMgtDestinationTypeToChinese(runtime.destinationType)
                  << "，源节点=" << FormatMgtNodeLabel(runtime.sourceSatelliteNode)
                  << "，目标节点=" << FormatMgtNodeLabel(runtime.destinationGatewayNode)
                  << "，业务ID=" << businessId
                  << "，流ID=" << flowId
                  << "，会话ID=" << sessionId
+                 << "，MR组ID=" << mrGroupId
                  << "，带宽需求=" << static_cast<uint32_t>(std::max(1.0, reservedBandwidthKbps)) << "Kbps"
                  << "，请求路径数=" << requestedPathCount
                  << std::endl;
@@ -4907,11 +4981,14 @@ PrintMgtExternalBuildComplete(const ExternalEmuMrRuntime& runtime,
     }
     const HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
     MgtConsole() << "[MR-RSVP路径准备] 时间=" << Simulator::Now().GetSeconds() << "s"
+                 << "，业务流=" << FormatMgtFlowName(runtime)
+                 << "，目标类型=" << ExternalMgtDestinationTypeToChinese(runtime.destinationType)
                  << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
                  << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
                  << "，业务ID=" << flow.businessId
                  << "，流ID=" << flow.flowId
                  << "，会话ID=" << flow.sessionId
+                 << "，MR组ID=" << flow.mrGroupId
                  << "，带宽需求=" << flow.reservedBandwidthKbps << "Kbps"
                  << "，已生成显式路径数=" << installedPathCount
                  << "，完成标志=等待PATH/RESV逐跳资源预留完成"
@@ -4921,9 +4998,16 @@ PrintMgtExternalBuildComplete(const ExternalEmuMrRuntime& runtime,
     for (uint32_t pathId : flow.installResult.installedPathIds)
     {
         auto pathIt = flow.pathNodesById.find(pathId);
-        MgtConsole() << "[MR-RSVP路径] 路径" << printedPathIndex++ << "："
-                     << (pathIt == flow.pathNodesById.end() ? std::string("无")
-                                                            : FormatMgtPath(pathIt->second))
+        MgtConsole() << "[MR-RSVP路径] 时间=" << Simulator::Now().GetSeconds() << "s"
+                     << "，路径" << printedPathIndex++
+                     << "，" << FormatMgtFlowBrief(runtime, flow)
+                     << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
+                     << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                     << "，子路径ID=" << pathId
+                     << "，子会话ID=" << GetMrChildSessionIdLocal(flow.sessionId, pathId)
+                     << "，数据面流ID=" << GetMrDataPlaneFlowIdLocal(flow.flowId, pathId)
+                     << "，路径=" << (pathIt == flow.pathNodesById.end() ? std::string("无")
+                                                                           : FormatMgtPath(pathIt->second))
                      << std::endl;
     }
 }
@@ -4956,13 +5040,26 @@ PrintMgtExternalPathSignalStart(const ExternalEmuMrRuntime& runtime)
     }
     const HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
     MgtConsole() << "[MR-RSVP PATH] 时间=" << Simulator::Now().GetSeconds() << "s"
+                 << "，" << FormatMgtFlowBrief(runtime, flow)
                  << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
                  << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
-                 << "，业务ID=" << flow.businessId
-                 << "，流ID=" << flow.flowId
-                 << "，会话ID=" << flow.sessionId
-                 << "，PATH集合=3条子路径逐跳发送"
+                 << "，PATH集合=" << flow.installResult.installedPathIds.size()
+                 << "条子路径逐跳发送"
                  << std::endl;
+    for (uint32_t pathId : flow.installResult.installedPathIds)
+    {
+        auto pathIt = flow.pathNodesById.find(pathId);
+        MgtConsole() << "[MR-RSVP PATH-子路径] 时间=" << Simulator::Now().GetSeconds() << "s"
+                     << "，" << FormatMgtFlowBrief(runtime, flow)
+                     << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
+                     << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                     << "，子路径ID=" << pathId
+                     << "，子会话ID=" << GetMrChildSessionIdLocal(flow.sessionId, pathId)
+                     << "，数据面流ID=" << GetMrDataPlaneFlowIdLocal(flow.flowId, pathId)
+                     << "，PATH发送路径=" << (pathIt == flow.pathNodesById.end() ? std::string("无")
+                                                                                   : FormatMgtPath(pathIt->second))
+                     << std::endl;
+    }
 }
 
 void
@@ -4977,14 +5074,49 @@ PrintMgtExternalResvProgress(const ExternalEmuMrRuntime& runtime,
     }
     const HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
     MgtConsole() << "[MR-RSVP RESV] 时间=" << Simulator::Now().GetSeconds() << "s"
+                 << "，" << FormatMgtFlowBrief(runtime, flow)
                  << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
                  << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
-                 << "，业务ID=" << flow.businessId
-                 << "，流ID=" << flow.flowId
-                 << "，会话ID=" << flow.sessionId
                  << "，源端已收到RESV路径数=" << receivedResvCount << "/" << expectedResvCount
-                 << "，已完成路径ID=" << JoinMgtPathIds(receivedPathIds)
+                 << "，累计完成子路径ID=" << JoinMgtPathIds(receivedPathIds)
+                 << "，累计完成子会话ID=" << JoinMgtChildSessionIds(flow.sessionId, receivedPathIds)
+                 << "，累计完成数据面流ID=" << JoinMgtDataPlaneFlowIds(flow.flowId, receivedPathIds)
                  << std::endl;
+}
+
+void
+PrintMgtExternalNewResvPathComplete(const ExternalEmuMrRuntime& runtime,
+                                    const std::vector<uint32_t>& newlyCompletedPathIds)
+{
+    if (!runtime.externalFlow)
+    {
+        return;
+    }
+    const HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
+    for (uint32_t pathId : newlyCompletedPathIds)
+    {
+        std::string forwardPath = "无";
+        std::string reversePath = "无";
+        auto pathIt = flow.pathNodesById.find(pathId);
+        if (pathIt != flow.pathNodesById.end())
+        {
+            forwardPath = FormatMgtPath(pathIt->second);
+            std::vector<uint32_t> reversedPath = pathIt->second;
+            std::reverse(reversedPath.begin(), reversedPath.end());
+            reversePath = FormatMgtPath(reversedPath);
+        }
+        MgtConsole() << "[MR-RSVP RESV-新完成子路径] 时间=" << Simulator::Now().GetSeconds() << "s"
+                     << "，" << FormatMgtFlowBrief(runtime, flow)
+                     << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
+                     << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
+                     << "，子路径ID=" << pathId
+                     << "，子会话ID=" << GetMrChildSessionIdLocal(flow.sessionId, pathId)
+                     << "，数据面流ID=" << GetMrDataPlaneFlowIdLocal(flow.flowId, pathId)
+                     << "，RESV方向=目标节点返回源节点"
+                     << "，PATH正向路径=" << forwardPath
+                     << "，RESV返回路径=" << reversePath
+                     << std::endl;
+    }
 }
 
 void
@@ -4997,15 +5129,22 @@ PrintMgtExternalSignalBuildComplete(const ExternalEmuMrRuntime& runtime,
         return;
     }
     const HighPriorityRsvpFlowContext& flow = *runtime.externalFlow;
+    std::vector<uint32_t> completedPathIds = GetExternalMrResvCompletedPathIds(runtime);
+    if (completedPathIds.empty())
+    {
+        completedPathIds = flow.installResult.installedPathIds;
+        std::sort(completedPathIds.begin(), completedPathIds.end());
+    }
     MgtConsole() << "[MR-RSVP建链完成] 时间=" << Simulator::Now().GetSeconds() << "s"
+                 << "，" << FormatMgtFlowBrief(runtime, flow)
                  << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
                  << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
-                 << "，业务ID=" << flow.businessId
-                 << "，流ID=" << flow.flowId
-                 << "，会话ID=" << flow.sessionId
                  << "，带宽需求=" << flow.reservedBandwidthKbps << "Kbps"
                  << "，完成标志=源端已收到" << receivedResvCount << "/" << expectedResvCount
                  << "条路径RESV"
+                 << "，累计完成子路径ID=" << JoinMgtPathIds(completedPathIds)
+                 << "，累计完成子会话ID=" << JoinMgtChildSessionIds(flow.sessionId, completedPathIds)
+                 << "，累计完成数据面流ID=" << JoinMgtDataPlaneFlowIds(flow.flowId, completedPathIds)
                  << std::endl;
 }
 
@@ -5022,6 +5161,44 @@ PrintMgtExternalRxProgress(const ExternalEmuMrRuntime& runtime)
                  << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
                  << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
                  << "，目标已收包数=" << runtime.destinationUniqueRxPackets
+                 << std::endl;
+}
+
+void
+PrintMgtExternalInputReceiveStopNotice(const ExternalEmuMrRuntime& groundRuntime,
+                                       const ExternalEmuMrRuntime& userRuntime,
+                                       double externalReceiveStopTimeSeconds,
+                                       bool finalNotice)
+{
+    const uint64_t groundIngressRx = groundRuntime.ingressRxPackets;
+    const uint64_t groundAccepted = groundRuntime.ingressAcceptedPackets;
+    const uint64_t groundDropped = groundRuntime.ingressDroppedPackets;
+
+    const uint64_t userIngressRx = userRuntime.ingressRxPackets;
+    const uint64_t userAccepted = userRuntime.ingressAcceptedPackets;
+    const uint64_t userDropped = userRuntime.ingressDroppedPackets;
+
+    const uint64_t totalIngressRx = groundIngressRx + userIngressRx;
+    const uint64_t totalAccepted = groundAccepted + userAccepted;
+    const uint64_t totalDropped = groundDropped + userDropped;
+
+    MgtConsole() << "[外部输入收包提示] 时间=" << Simulator::Now().GetSeconds() << "s"
+                 << "，提示=" << (finalNotice ? "结束收包" : "即将结束收包");
+    if (!finalNotice)
+    {
+        MgtConsole() << "，剩余时间=10s";
+    }
+    MgtConsole() << "，外部输入接收停止时间=" << externalReceiveStopTimeSeconds << "s"
+                 << "，业务流=总体"
+                 << "，地面站业务流外部入口总包数=" << groundIngressRx
+                 << "，地面站业务流外部入口接收成功包数=" << groundAccepted
+                 << "，地面站业务流外部入口丢弃包数=" << groundDropped
+                 << "，用户业务流外部入口总包数=" << userIngressRx
+                 << "，用户业务流外部入口接收成功包数=" << userAccepted
+                 << "，用户业务流外部入口丢弃包数=" << userDropped
+                 << "，总体外部入口总包数=" << totalIngressRx
+                 << "，总体外部入口接收成功包数=" << totalAccepted
+                 << "，总体外部入口丢弃包数=" << totalDropped
                  << std::endl;
 }
 
@@ -5083,6 +5260,7 @@ ScheduleExternalPendingFlush(ExternalEmuMrRuntime* runtime, Time delay)
 
 
 static std::map<ExternalEmuMrRuntime*, uint32_t> g_mgtExternalLastResvCount;
+static std::map<ExternalEmuMrRuntime*, std::set<uint32_t>> g_mgtExternalLastPrintedResvPathIds;
 static std::set<ExternalEmuMrRuntime*> g_mgtExternalResvCompletionLogged;
 
 std::vector<uint32_t>
@@ -5123,11 +5301,29 @@ PollExternalMrRsvpSignalCompletion(ExternalEmuMrRuntime* runtime)
 
     const std::vector<uint32_t> completedPathIds = GetExternalMrResvCompletedPathIds(*runtime);
     const uint32_t completedCount = static_cast<uint32_t>(completedPathIds.size());
+    std::vector<uint32_t> newlyCompletedPathIds;
+    auto& lastPrintedSet = g_mgtExternalLastPrintedResvPathIds[runtime];
+    for (uint32_t pathId : completedPathIds)
+    {
+        if (lastPrintedSet.find(pathId) == lastPrintedSet.end())
+        {
+            newlyCompletedPathIds.push_back(pathId);
+        }
+    }
+    for (uint32_t pathId : newlyCompletedPathIds)
+    {
+        lastPrintedSet.insert(pathId);
+    }
+
     uint32_t& lastCount = g_mgtExternalLastResvCount[runtime];
     if (completedCount != lastCount)
     {
         lastCount = completedCount;
         PrintMgtExternalResvProgress(*runtime, completedCount, expectedResvCount, completedPathIds);
+    }
+    if (!newlyCompletedPathIds.empty())
+    {
+        PrintMgtExternalNewResvPathComplete(*runtime, newlyCompletedPathIds);
     }
 
     if (completedCount >= expectedResvCount)
@@ -7080,6 +7276,7 @@ TriggerExternalMrRsvpBuild(ExternalEmuMrRuntime* runtime,
 
     PrintMgtExternalBuildComplete(*runtime, installedPathCount);
     g_mgtExternalLastResvCount[runtime] = 0;
+    g_mgtExternalLastPrintedResvPathIds.erase(runtime);
     g_mgtExternalResvCompletionLogged.erase(runtime);
     Simulator::Schedule(MilliSeconds(5), &TriggerExternalMrPathSetAfterAppsReady, runtime);
 
@@ -7372,6 +7569,7 @@ HandleExternalIngressEmuPacketCommon(ExternalEmuMrRuntime* runtime,
                                    businessId,
                                    flowId,
                                    sessionId,
+                                   mrGroupId,
                                    reservedBandwidthKbps,
                                    requestedPathCount);
         std::cout << "[MGT外部输入][触发建链] 时间=" << Simulator::Now().GetSeconds()
@@ -9184,7 +9382,7 @@ WriteFailureScopeSummary(const std::filesystem::path& outputPath,
     out << "failureProbability=" << failureProbability << "\n";
     out << "failurePeriodSeconds=" << failurePeriodSeconds << "\n";
     out << "failureProbabilityScope=ISL links only\n";
-    out << "affectedByFailureProbability=TSN ISL, DGM ISL, TSN-DGM crosslink\n";
+    out << "affectedByFailureProbability=TSN ISL, DGM ISL, TX-YG crosslink\n";
     out << "gslAffectedByFailureProbability=false\n";
     out << "gslVisibilityUsesSeparateScheduledMechanism="
         << (enableScheduledGslVisibility ? "true" : "false") << "\n";
@@ -10698,7 +10896,7 @@ main(int argc, char* argv[])
     double ospfMetricBandwidthSensitivityScale = 1.0;     // OSPF度量中带宽惩罚的敏感度缩放系数，越大表示对带宽变化越敏感
     double ospfMetricChangeHysteresisRatio = 0.10;       // OSPF度量变化的相对值滞后阈值，表示只有当新的动态度量相比当前稳定度量有至少10%的改善时才接受更新，以避免频繁的小幅度度量变化引起路由震荡
     uint32_t ospfMetricChangeHysteresisAbsolute = 2;    // OSPF度量变化的绝对值滞后阈值，单位为OSPF度量的最小增量（通常为1），用于避免频繁的小幅度度量变化引起路由震荡
-    uint32_t ospfCrossConstellationMetricPenalty = 100000; // TSN-DGM跨星座链路额外OSPF代价，用于减少跨星座链路选择
+    uint32_t ospfCrossConstellationMetricPenalty = 100000; // TX-YG跨星座链路额外OSPF代价，用于减少跨星座链路选择
     bool keepOspfAliveDuringBusiness = true;            // 是否在业务阶段保持OSPF应用运行；true表示安装MR-RSVP的同时继续运行OSPF以提供动态度量支持，false表示安装MR-RSVP后停止OSPF以简化网络状态并避免潜在的路由不稳定
     bool enableMrRsvp = true;                          // 是否启用MR-RSVP协议来支持高优先级流量；true表示安装RsvpApp并为高优先级流量配置MR路径和QoS预留，false表示不安装RsvpApp并让高优先级流量继续使用OSPF路径但通过RsvpTaggedUdpClient/RsvpMrUdpReceiver进行发送和接收以实现与启用MR-RSVP时相同的应用层接口
     bool allowTopologyFallbackMrPaths = false;         // 是否允许provider/本地拓扑fallback路径进入真实MR-RSVP数据面；默认false表示仅作为诊断候选路径输出
@@ -10920,7 +11118,7 @@ main(int argc, char* argv[])
                  "Absolute hysteresis threshold for accepting dynamic metric changes",
                  ospfMetricChangeHysteresisAbsolute);
     cmd.AddValue("ospfCrossConstellationMetricPenalty",
-                 "Extra OSPF metric penalty added to each TSN-DGM cross-constellation satellite link; 0 disables the penalty",
+                 "Extra OSPF metric penalty added to each TX-YG cross-constellation satellite link; 0 disables the penalty",
                  ospfCrossConstellationMetricPenalty);
     cmd.AddValue("keepOspfAliveDuringBusiness",
                  "Keep OSPF apps running during the whole business stage",
@@ -11414,11 +11612,11 @@ main(int argc, char* argv[])
     userMgr.SetGatewayBps(DataRate(gateway.uplink), DataRate(gateway.downlink));
     const DataRate tsnUserGslRate("5Gbps");
     userMgr.SetUserLinkRate(tsnUserGslRate);
-    std::cout << "[链路速率配置] DGM-地面站GSL=1Gbps"
-              << " TSN-用户GSL=" << tsnUserGslRate
-              << " DGM星间链路=" << DataRate(DGM.commParams.islRate)
-              << " TSN星间链路=" << DataRate(TSN.commParams.islRate)
-              << " TSN-DGM跨星座链路=" << DataRate("300Mbps")
+    std::cout << "[链路速率配置] YG-地面站GSL=1Gbps"
+              << " TX-用户GSL=" << tsnUserGslRate
+              << " YG星间链路=" << DataRate(DGM.commParams.islRate)
+              << " TX星间链路=" << DataRate(TSN.commParams.islRate)
+              << " TX-YG跨星座链路=" << DataRate("300Mbps")
               << std::endl;
     NodeContainer users = userMgr.GenerateUser();
     NodeContainer gateways = userMgr.GenerateGateway();
@@ -11431,8 +11629,8 @@ main(int argc, char* argv[])
     allNodes.Add(gateways);
     allNodes.Add(nocc);
 
-    std::cout << "TSN星座初始化完成，包含 " << satellites_TSN.GetN() << " 颗卫星" << std::endl;
-    std::cout << "DGM星座初始化完成，包含 " << satellites_DGM.GetN() << " 颗卫星" << std::endl;
+    std::cout << "TX星座初始化完成，包含 " << satellites_TSN.GetN() << " 颗卫星" << std::endl;
+    std::cout << "YG星座初始化完成，包含 " << satellites_DGM.GetN() << " 颗卫星" << std::endl;
     std::cout << "多星座卫星总数 satellites.GetN()=" << satellites.GetN()
               << "，用户数 users.GetN()=" << users.GetN()
               << "，信关站数 gateways.GetN()=" << gateways.GetN() << std::endl;
@@ -11509,7 +11707,7 @@ main(int argc, char* argv[])
     NetDeviceContainer isl_TSN = satMgr_TSN.GenerateLink(satellites_TSN, TSN);
     NetDeviceContainer isl_DGM = satMgr_DGM.GenerateLink(satellites_DGM, DGM);
 
-    // 新增 TSN-DGM 跨星座 ISL，使两个星座在 OSPF 控制平面中形成连通图。
+    // 新增 TX-YG 跨星座 ISL，使两个星座在 OSPF 控制平面中形成连通图。
     // 采用确定性锚点：每颗 TSN 卫星连接一颗 DGM 卫星，DGM 锚点均匀落在 DGM 星座中。
     PointToPointHelper crossConstellationP2p;
     crossConstellationP2p.SetDeviceAttribute("DataRate", DataRateValue(DataRate("300Mbps")));
@@ -11536,16 +11734,16 @@ main(int argc, char* argv[])
         {
             crossLinkSummary << "; ";
         }
-        crossLinkSummary << linkIndex << ":TSN节点" << satellites_TSN.Get(linkIndex)->GetId()
-                         << "->DGM节点" << satellites_DGM.Get(dgmIndex)->GetId()
-                         << "(DGM本地索引" << dgmIndex << ")";
+        crossLinkSummary << linkIndex << ":TX节点" << satellites_TSN.Get(linkIndex)->GetId()
+                         << "->YG节点" << satellites_DGM.Get(dgmIndex)->GetId()
+                         << "(YG本地索引" << dgmIndex << ")";
         if (conciseCrossLinkSummary.tellp() > 0)
         {
             conciseCrossLinkSummary << "; ";
         }
-        conciseCrossLinkSummary << "TSN-" << linkIndex << "->DGM-" << dgmIndex;
+        conciseCrossLinkSummary << "TX-" << linkIndex << "->YG-" << dgmIndex;
     }
-    std::cout << "[TSN-DGM跨星座链路] 已安装数量=" << crossLinkCount
+    std::cout << "[TX-YG跨星座链路] 已安装数量=" << crossLinkCount
               << " 链路列表=" << crossLinkSummary.str()
               << std::endl;
 
@@ -11973,7 +12171,7 @@ main(int argc, char* argv[])
                                                           allNodes_vector[2],
                                                           allNodes_vector[3],
                                                           TSN);
-    std::cout << "TSN星座OSPF图构建完成，包含 " << allNodes_vector[0].GetN()
+    std::cout << "TX星座OSPF图构建完成，包含 " << allNodes_vector[0].GetN()
               << " 颗卫星" << std::endl;
 
     // TSN可以接入地面站和用户：这里保证所有用户都被接入TSN图。
@@ -12061,7 +12259,7 @@ main(int argc, char* argv[])
                                        allNodes_vector[3],
                                        allNodes_vector[4],
                                        DGM);
-    std::cout << "DGM星座OSPF图构建完成，包含 " << allNodes_vector[1].GetN()
+    std::cout << "YG星座OSPF图构建完成，包含 " << allNodes_vector[1].GetN()
               << " 颗卫星" << std::endl;
 
     std::vector<Graph> constellationGraphs = {graph_TSN, graph_DGM};
@@ -12215,7 +12413,7 @@ main(int argc, char* argv[])
     // OSPF area plan for TSN + DGM multi-constellation scenario:
     //   - DGM uses one area per orbital plane: areaId = 1..DGM.orbitNum.
     //   - The whole TSN constellation uses one separate area: areaId = DGM.orbitNum + 1.
-    //   - TSN-DGM crosslinks remain inter-area links; their endpoints act as ABRs.
+    //   - TX-YG crosslinks remain inter-area links; their endpoints act as ABRs.
     const uint32_t dgmOrbitSatForArea =
         std::max<uint32_t>(1u, static_cast<uint32_t>(DGM.orbitSat));
     const uint32_t dgmOrbitNumForArea =
@@ -13242,7 +13440,33 @@ main(int argc, char* argv[])
 
     std::cout << "初始流表下发完成，准备进入MGT实时仿真阶段。" << std::endl;
 
-    Simulator::Stop(Seconds(businessStartOffsetSeconds + simulate_end + 20.0));
+    const double simulationStopTimeSeconds = businessStartOffsetSeconds + simulate_end + 20.0;
+    const double externalReceiveStopWarningTimeSeconds = simulationStopTimeSeconds - 30.0;
+    if (externalReceiveStopWarningTimeSeconds >= Simulator::Now().GetSeconds() &&
+        externalReceiveStopWarningTimeSeconds >= 0.0)
+    {
+        Simulator::Schedule(Seconds(externalReceiveStopWarningTimeSeconds),
+                            [&externalRuntime, &externalUserRuntime, simulationStopTimeSeconds]() {
+                                PrintMgtExternalInputReceiveStopNotice(externalRuntime,
+                                                                       externalUserRuntime,
+                                                                       simulationStopTimeSeconds,
+                                                                       false);
+                            });
+    }
+    const double externalReceiveStopFinalNoticeTimeSeconds =
+        std::max(0.0, simulationStopTimeSeconds - 0.001);
+    if (externalReceiveStopFinalNoticeTimeSeconds >= Simulator::Now().GetSeconds())
+    {
+        Simulator::Schedule(Seconds(externalReceiveStopFinalNoticeTimeSeconds),
+                            [&externalRuntime, &externalUserRuntime, simulationStopTimeSeconds]() {
+                                PrintMgtExternalInputReceiveStopNotice(externalRuntime,
+                                                                       externalUserRuntime,
+                                                                       simulationStopTimeSeconds,
+                                                                       true);
+                            });
+    }
+
+    Simulator::Stop(Seconds(simulationStopTimeSeconds));
     Simulator::Run();
 
     PrintExternalMrRuntimeFinalSummary(

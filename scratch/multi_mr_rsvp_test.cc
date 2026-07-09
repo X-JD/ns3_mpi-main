@@ -4819,6 +4819,7 @@ PrintMgtBusinessInputReady(const MixedBusinessApps& mixedApps, bool enableMrRsvp
                      << "，业务ID=" << flow.businessId
                      << "，流ID=" << flow.flowId
                      << "，会话ID=" << flow.sessionId
+                     << "，发送速率=" << flow.reservedBandwidthKbps / 1000.0 << "Mbps"
                      << "，带宽需求=" << flow.reservedBandwidthKbps << "Kbps"
                      << "，请求路径数=" << flow.pathCount
                      << std::endl;
@@ -5229,13 +5230,6 @@ PrintMgtNormalFinalStats(const std::vector<BusinessFlowE2eStats>& normalFlows)
                      << "，有效传输速率Mbps=" << flow.effectiveThroughputMbps
                      << std::endl;
     }
-    MgtConsole() << "[普通业务统计] 业务流=总体"
-                 << "，源节点发包数=" << totalTx
-                 << "，目标节点收包数=" << totalRx
-                 << "，投递率=" << ComputeMgtDeliveryRatio(totalTx, totalRx)
-                 << "，丢包率=" << ComputeMgtLossRate(totalTx, totalRx)
-                 << "，有效传输速率Mbps=" << totalThroughputMbps
-                 << std::endl;
 }
 
 void
@@ -5261,13 +5255,6 @@ PrintMgtHighPriorityFinalStats(const std::vector<BusinessFlowE2eStats>& highPrio
                      << "，有效传输速率Mbps=" << flow.effectiveThroughputMbps
                      << std::endl;
     }
-    MgtConsole() << "[强化优先级任务统计] 业务流=总体"
-                 << "，源节点发包数=" << totalTx
-                 << "，目标节点收包数=" << totalRx
-                 << "，投递率=" << ComputeMgtDeliveryRatio(totalTx, totalRx)
-                 << "，丢包率=" << ComputeMgtLossRate(totalTx, totalRx)
-                 << "，有效传输速率Mbps=" << totalThroughputMbps
-                 << std::endl;
 }
 
 void
@@ -10671,11 +10658,13 @@ main(int argc, char* argv[])
     DGM.ISL_Inner_Orbit = true;
     DGM.ISL_Inter_Orbit = true;
     DGM.crossGateway.positions = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
-    DGM.crossGateway.bandwidths = {300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000, 300000000};
+    DGM.crossGateway.bandwidths = {300000000, 300000000, 300000000, 300000000, 
+                                   300000000, 300000000, 300000000, 300000000, 
+                                   300000000, 300000000, 300000000, 300000000};
 
     UserConfig user;
-    user.communication.uplink = 300000000;   // int字段占位；真实TSN-User链路速率通过tsnUserGslRate=300Mbps设置
-    user.communication.downlink = 300000000; // int字段占位；真实TSN-User链路速率通过tsnUserGslRate=300Mbps设置
+    user.communication.uplink = 300000000;   
+    user.communication.downlink = 300000000;
     user.communication.minElevation = 10.0;
     user.communication.maxElevation = 90.0;
     user.communication.interferenceGEO = 0.0;
