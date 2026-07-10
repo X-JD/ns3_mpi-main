@@ -444,7 +444,11 @@ RsvpTaggedUdpClient::SendPayloadPacket(Ptr<Packet> payload, uint64_t sequence, b
         return false;
     }
 
-    ++m_originalTxPackets;
+    // Defer the increment of m_originalTxPackets until after a send succeeds,
+    // matching MyUdpClient behaviour (m_sent incremented only on success).
+    // This prevents inflated tx counters when the local socket/queue drops the
+    // packet before it reaches the wire — the "源节点发包数" in the final
+    // statistics will then reflect packets genuinely accepted by the stack.
 
     std::vector<uint32_t> pathIds;
     if (!m_enableMrRsvp)
@@ -509,6 +513,8 @@ RsvpTaggedUdpClient::SendPayloadPacket(Ptr<Packet> payload, uint64_t sequence, b
             pathIds.resize(replicaCount);
         }
     }
+
+    bool anySendSucceeded = false;
 
     for (uint32_t pathId : pathIds)
     {
@@ -671,6 +677,7 @@ RsvpTaggedUdpClient::SendPayloadPacket(Ptr<Packet> payload, uint64_t sequence, b
         if (sendResult > 0)
         {
             ++m_replicaTxPackets;
+            anySendSucceeded = true;
         }
         else
         {
@@ -692,6 +699,10 @@ RsvpTaggedUdpClient::SendPayloadPacket(Ptr<Packet> payload, uint64_t sequence, b
                           << std::endl;
             }
         }
+    }
+    if (anySendSucceeded)
+    {
+        ++m_originalTxPackets;
     }
     ++m_mrSequence;
     return true;
@@ -746,7 +757,11 @@ RsvpTaggedUdpClient::ScheduleNextTx()
         return;
     }
 
-    double intervalSeconds = (m_packetSize * 8.0) / static_cast<double>(m_dataRate.GetBitRate());
+    // IP header (20 B) + UDP header (8 B) + PPP header (2 B) = 30 B of wire overhead.
+    // Include this in the interval so the configured DataRate refers to the *wire* rate.
+    constexpr uint32_t kWireHeaderOverheadBytes = 30;
+    double intervalSeconds = ((m_packetSize + kWireHeaderOverheadBytes) * 8.0) /
+                              static_cast<double>(m_dataRate.GetBitRate());
     if (m_enableSendJitter && m_sendJitterFraction > 0.0)
     {
         if (!m_sendJitterRv)

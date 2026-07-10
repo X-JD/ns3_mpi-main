@@ -944,7 +944,11 @@ satelliteNetDevice::ReceiveFromDevice(Ptr<NetDevice> netdev,
         {
             return;
         }
-        return;
+        // Do NOT return here — allow the packet to fall through to the
+        // non-cached path below, which may handle it via ARP learning or
+        // other fallback mechanisms. The previous unconditional "return"
+        // dropped every packet that was not consumed by the flow table
+        // on a cached incoming port.
     }
 
     for (size_t i = 0; i < m_ports.size(); i++)

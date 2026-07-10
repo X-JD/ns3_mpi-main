@@ -4788,7 +4788,7 @@ JoinMgtGatewayBandwidths(const BandwidthVector& bandwidths)
         {
             oss << ",";
         }
-        oss << DataRate(static_cast<uint64_t>(bandwidths[i]));
+        oss << (bandwidths[i] / 1000000) << "Mbps";
     }
     return oss.str();
 }
@@ -4923,7 +4923,7 @@ PrintMgtTopologyInitSummary(const ConstellationConfig& tsn,
     MgtConsole() << "[系统初始化] 星座间跨域链路：TX-YG链路数量=" << crossLinkCount
                  << "，链路速率=300Mbps，对应节点=" << crossLinkSummary
                  << std::endl;
-    MgtConsole() << "[系统初始化] 星地链路速率：YG-地面站=1Gbps，TX-地面站=1Gbps，TX-用户=5Gbps"
+    MgtConsole() << "[系统初始化] 星地链路速率：YG-地面站=500Mbps，TX-地面站=5Gbps，TX-用户=5Gbps"
                  << "，地面站数量=" << gatewayCount
                  << "，用户数量=" << userCount
                  << std::endl;
@@ -6147,7 +6147,7 @@ HandleExternalDestinationUniquePacket(ExternalEmuMrRuntime* runtime,
     }
 
     if (runtime->destinationUniqueRxPackets != 0 &&
-        runtime->destinationUniqueRxPackets % 100 == 0)
+        runtime->destinationUniqueRxPackets % 1000 == 0)
     {
         PrintMgtExternalRxProgress(*runtime);
     }
@@ -11507,8 +11507,8 @@ main(int argc, char* argv[])
     user.LoadUserLocations("users_for_DGM.txt");
 
     GatewayConfig gateway;
-    gateway.uplink = 1000000000;   // 1Gbps for satellite-to-gateway GSL business links
-    gateway.downlink = 1000000000; // 1Gbps for gateway-to-satellite GSL business links
+    gateway.uplink = 5000000000;   // 5Gbps for TX satellite-to-gateway GSL (YG links overridden by ConfigureDgmGatewayGslRates)
+    gateway.downlink = 5000000000; // 5Gbps for TX gateway-to-satellite GSL (YG links overridden by ConfigureDgmGatewayGslRates)
     gateway.minElevation = 10.0;
     gateway.maxElevation = 90.0;
     // Coordinates are aligned with scratch/config_DGM300.json gateway.positions.
@@ -11531,7 +11531,7 @@ main(int argc, char* argv[])
 
     uint32_t slot_duration = 20000;
     uint32_t slot_time = 2;
-    double simulate_end = 80.0;
+    double simulate_end = 100.0;
     algo_type = "Dijkstra";
     numBusinesses = 0;
 
@@ -11612,7 +11612,8 @@ main(int argc, char* argv[])
     userMgr.SetGatewayBps(DataRate(gateway.uplink), DataRate(gateway.downlink));
     const DataRate tsnUserGslRate("5Gbps");
     userMgr.SetUserLinkRate(tsnUserGslRate);
-    std::cout << "[链路速率配置] YG-地面站GSL=1Gbps"
+    std::cout << "[链路速率配置] YG-地面站GSL=500Mbps (overridden from gateway default)"
+              << " TX-地面站GSL=" << DataRate(gateway.uplink)
               << " TX-用户GSL=" << tsnUserGslRate
               << " YG星间链路=" << DataRate(DGM.commParams.islRate)
               << " TX星间链路=" << DataRate(TSN.commParams.islRate)
@@ -11661,8 +11662,8 @@ main(int argc, char* argv[])
                                     satellites_DGM.GetN(),
                                     users.GetN(),
                                     gateways.GetN(),
-                                    DataRate("1Gbps"));
-    std::cout << "[DGM-Gateway对地链路] configuredRate=1Gbps"
+                                    DataRate("500Mbps"));
+    std::cout << "[DGM-Gateway对地链路] configuredRate=500Mbps"
               << " dgmSatelliteGatewayEndpointCount="
               << dgmGatewayGslRateFixSummary.dgmSatelliteGatewayEndpointCount
               << " gatewayEndpointCount=" << dgmGatewayGslRateFixSummary.gatewayEndpointCount

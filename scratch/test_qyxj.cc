@@ -1401,7 +1401,7 @@ InstallFifoQueueDiscs(NetDeviceContainer& devices)
 
         tch.SetRootQueueDisc("ns3::FifoQueueDisc",
                              "MaxSize",
-                             QueueSizeValue(QueueSize("10000p")));
+                             QueueSizeValue(QueueSize("100p")));
         QueueDiscContainer qdiscs = tch.Install(device);
         if (qdiscs.GetN() > 0 && qdiscs.Get(0))
         {
@@ -2764,7 +2764,7 @@ BackfillNeighborPortMapsFromPhysicalProbe(
         }
     }
 
-    std::cout << "[TSN-DGM跨星座链路] 已根据物理链路探测结果回填 neighborPortMaps："
+    std::cout << "[中轨通信星座-低轨遥感星座跨星座链路] 已根据物理链路探测结果回填 neighborPortMaps："
               << inserted << " 个缺失条目已插入" << std::endl;
 }
 
@@ -4519,6 +4519,11 @@ struct HighPriorityRsvpFlowContext
     Ptr<RsvpApp> receiverRsvp;
     Ptr<RsvpTaggedUdpClient> client;
     Ptr<RsvpMrUdpReceiver> receiver;
+    // Used when enableMrRsvp=false: standard MyUdpClient/MyUdpServer to avoid
+    // the artificial queue priority that RsvpTaggedUdpClient receives over
+    // MyUdpClient due to ns-3 event scheduling order within the same timestamp.
+    Ptr<MyUdpClient> normalClient;
+    Ptr<MyUdpServer> normalServer;
     std::set<uint32_t> qosNodeIds;
     MrPathInstallResult installResult;
     HighPriorityEffectiveMode effectiveMode{HighPriorityEffectiveMode::FAILED};
@@ -4540,6 +4545,11 @@ struct MixedBusinessApps
     ApplicationContainer rsvpControlApps;
     ApplicationContainer rsvpClientApps;
     ApplicationContainer rsvpReceiverApps;
+    // When enableMrRsvp=false, high-priority flows use MyUdpClient/MyUdpServer
+    // instead of RsvpTaggedUdpClient/RsvpMrUdpReceiver.  We segregate them
+    // here so stats-collection can distinguish the two use cases.
+    ApplicationContainer hpFifoClientApps;
+    ApplicationContainer hpFifoServerApps;
     std::vector<NormalUdpFlowContext> normalUdpFlows;
     std::vector<HighPriorityRsvpFlowContext> highPriorityFlows;
 };
@@ -4606,7 +4616,7 @@ RegisterMgtConciseNodeLabels(const NodeContainer& tsnSatellites,
         Ptr<Node> node = tsnSatellites.Get(i);
         if (node)
         {
-            g_mgtConciseNodeLabels[node->GetId()] = "中轨通信卫星TSN-" + std::to_string(i);
+            g_mgtConciseNodeLabels[node->GetId()] = "中轨通信卫星-" + std::to_string(i);
         }
     }
     for (uint32_t i = 0; i < dgmSatellites.GetN(); ++i)
@@ -4614,7 +4624,7 @@ RegisterMgtConciseNodeLabels(const NodeContainer& tsnSatellites,
         Ptr<Node> node = dgmSatellites.Get(i);
         if (node)
         {
-            g_mgtConciseNodeLabels[node->GetId()] = "遥感卫星DGM-" + std::to_string(i);
+            g_mgtConciseNodeLabels[node->GetId()] = "低轨遥感星座-" + std::to_string(i);
         }
     }
     for (uint32_t i = 0; i < users.GetN(); ++i)
@@ -4670,7 +4680,7 @@ JoinMgtGatewayBandwidths(const BandwidthVector& bandwidths)
         {
             oss << ",";
         }
-        oss << DataRate(static_cast<uint64_t>(bandwidths[i]));
+        oss << (bandwidths[i] / 1000000) << "Mbps";
     }
     return oss.str();
 }
@@ -4740,35 +4750,35 @@ PrintMgtTopologyInitSummary(const ConstellationConfig& tsn,
 {
     MgtConsole() << "[系统初始化] 卫星拓扑建立完成：已读取卫星图文件="
                  << dgm.tle << "," << tsn.tle
-                 << "，星座=低轨遥感星座DGM + 中轨通信星座TSN" << std::endl;
-    MgtConsole() << "[系统初始化] 低轨遥感星座DGM：卫星数量=" << dgmSatelliteCount
+                 << "，星座=低轨遥感星座 + 中轨通信星座" << std::endl;
+    MgtConsole() << "[系统初始化] 低轨遥感星座：卫星数量=" << dgmSatelliteCount
                  << "，轨道面数量=" << dgm.orbitNum
                  << "，每轨卫星数量=" << dgm.orbitSat
                  << "，内部编号范围=0-" << (dgmSatelliteCount == 0 ? 0 : dgmSatelliteCount - 1)
                  << std::endl;
-    MgtConsole() << "[系统初始化] 中轨通信星座TSN：卫星数量=" << tsnSatelliteCount
+    MgtConsole() << "[系统初始化] 中轨通信星座：卫星数量=" << tsnSatelliteCount
                  << "，轨道面数量=" << tsn.orbitNum
                  << "，每轨卫星数量=" << tsn.orbitSat
                  << "，内部编号范围=0-" << (tsnSatelliteCount == 0 ? 0 : tsnSatelliteCount - 1)
                  << std::endl;
-    MgtConsole() << "[系统初始化] 跨域网关：DGM跨域网关数量="
+    MgtConsole() << "[系统初始化] 跨域网关：低轨遥感星座跨域网关数量="
                  << dgm.crossGateway.positions.size()
                  << "，对应节点="
-                 << JoinMgtConstellationGatewayNodes("DGM", dgm.crossGateway.positions)
+                 << JoinMgtConstellationGatewayNodes("低轨遥感星座", dgm.crossGateway.positions)
                  << std::endl;
-    MgtConsole() << "[系统初始化] 跨域网关：TSN跨域网关数量="
+    MgtConsole() << "[系统初始化] 跨域网关：中轨通信星座跨域网关数量="
                  << tsn.crossGateway.positions.size()
                  << "，对应节点="
-                 << JoinMgtConstellationGatewayNodes("TSN", tsn.crossGateway.positions)
+                 << JoinMgtConstellationGatewayNodes("中轨通信星座", tsn.crossGateway.positions)
                  << std::endl;
-    MgtConsole() << "[系统初始化] 跨域网关速率：DGM="
+    MgtConsole() << "[系统初始化] 跨域网关速率：低轨遥感星座="
                  << JoinMgtGatewayBandwidths(dgm.crossGateway.bandwidths)
-                 << "，TSN=" << JoinMgtGatewayBandwidths(tsn.crossGateway.bandwidths)
+                 << "，中轨通信星座=" << JoinMgtGatewayBandwidths(tsn.crossGateway.bandwidths)
                  << std::endl;
-    MgtConsole() << "[系统初始化] 星座间跨域链路：TSN-DGM链路数量=" << crossLinkCount
+    MgtConsole() << "[系统初始化] 星座间跨域链路：中轨通信星座-低轨遥感星座链路数量=" << crossLinkCount
                  << "，链路速率=300Mbps，对应节点=" << crossLinkSummary
                  << std::endl;
-    MgtConsole() << "[系统初始化] 星地链路速率：DGM-地面站=300Mbps，TSN-地面站=300Mbps，TSN-用户=300Mbps"
+    MgtConsole() << "[系统初始化] 星地链路速率：低轨遥感星座-地面站=500Mbps，中轨通信星座-地面站=5Gbps，中轨通信星座-用户=5Gbps"
                  << "，地面站数量=" << gatewayCount
                  << "，用户数量=" << userCount
                  << std::endl;
@@ -5083,7 +5093,9 @@ PollMgtHighPriorityRxProgress(const std::vector<HighPriorityRsvpFlowContext>* fl
     }
     for (const auto& flow : *flows)
     {
-        const uint64_t rxPackets = flow.receiver ? flow.receiver->GetUniqueRx() : 0;
+        const uint64_t rxPackets = flow.normalServer
+                                      ? flow.normalServer->GetReceivedByFlowId(flow.flowId)
+                                      : (flow.receiver ? flow.receiver->GetUniqueRx() : 0);
         const uint64_t bucket = rxPackets / progressPacketStep;
         uint64_t& lastBucket = g_mgtLastRxProgressBucketByBusinessId[flow.businessId];
         if (bucket > lastBucket)
@@ -5245,7 +5257,7 @@ PrintMgtHighPriorityFinalStats(const std::vector<BusinessFlowE2eStats>& highPrio
         totalTx += txPackets;
         totalRx += rxPackets;
         totalThroughputMbps += flow.effectiveThroughputMbps;
-        MgtConsole() << "[强化优先级任务统计] 业务流=" << GetMgtBusinessFlowName(flow.dstNodeId)
+        MgtConsole() << "[强化优先级任务统计] 业务流=强优先级业务流" 
                      << "，源节点=" << FormatMgtNodeLabel(flow.srcNodeId)
                      << "，目标节点=" << FormatMgtNodeLabel(flow.dstNodeId)
                      << "，源节点发包数=" << txPackets
@@ -5404,17 +5416,23 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
     (void)normalUdpRateScale;
     (void)normalUdpRateCapMbps;
 
-    auto computeMaxPacketsByRate = [](double startSeconds,
-                                      double stopSeconds,
-                                      double rateBps,
-                                      uint32_t packetSizeBytes) -> uint32_t {
+    // IP header (20 bytes) + UDP header (8 bytes) + PPP header (2 bytes) = 30 bytes.
+    // Including this in the send-interval calculation makes the *wire* rate match
+    // the configured DataRate instead of matching only the application payload rate.
+    constexpr uint32_t kWireHeaderOverheadBytes = 30;
+
+    auto computeMaxPacketsByRate = [=](double startSeconds,
+                                       double stopSeconds,
+                                       double rateBps,
+                                       uint32_t packetSizeBytes) -> uint32_t {
         if (stopSeconds <= startSeconds || rateBps <= 0.0 || packetSizeBytes == 0)
         {
             return 0;
         }
         const double durationSeconds = stopSeconds - startSeconds;
-        const double packetBits = static_cast<double>(packetSizeBytes) * 8.0;
-        const double packetCount = std::ceil(durationSeconds * rateBps / packetBits);
+        const double wireBits =
+            static_cast<double>(packetSizeBytes + kWireHeaderOverheadBytes) * 8.0;
+        const double packetCount = std::ceil(durationSeconds * rateBps / wireBits);
         if (packetCount <= 0.0)
         {
             return 0;
@@ -5472,7 +5490,7 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
             flow.startSeconds = startSeconds;
             flow.stopSeconds = stopSeconds;
             flow.packetSizeBytes = highPriorityPacketSizeBytes;
-            flow.intervalSeconds = static_cast<double>(flow.packetSizeBytes) * 8.0 /
+            flow.intervalSeconds = static_cast<double>(flow.packetSizeBytes + kWireHeaderOverheadBytes) * 8.0 /
                                    std::max(1.0, static_cast<double>(flow.reservedBandwidthKbps) * 1000.0);
             flow.maxPackets = computeMaxPacketsByRate(flow.startSeconds,
                                                       flow.stopSeconds,
@@ -5502,7 +5520,7 @@ InstallMixedBusinessApplications(const std::vector<BusinessExt>& businessesExt,
         flow.configuredRateMbps = std::max(0.001, businessItem.RequiredBandwidth);
         flow.packetSizeBytes = normalPacketSizeBytes;
         const double normalRateBps = flow.configuredRateMbps * 1e6;
-        flow.intervalSeconds = static_cast<double>(flow.packetSizeBytes) * 8.0 /
+        flow.intervalSeconds = static_cast<double>(flow.packetSizeBytes + kWireHeaderOverheadBytes) * 8.0 /
                                std::max(1.0, normalRateBps);
         flow.maxPackets = computeMaxPacketsByRate(flow.startSeconds,
                                                   flow.stopSeconds,
@@ -6819,39 +6837,37 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
         flow.qosNodeIds.clear();
         flow.effectiveMode = HighPriorityEffectiveMode::DISABLED_OSPF_ONLY;
 
-        flow.receiver = CreateObject<RsvpMrUdpReceiver>();
-        flow.receiver->SetAttribute("ListenPort", UintegerValue(flow.dataPort));
-        flow.receiver->SetAttribute("WindowSize", UintegerValue(10000));
-        dstNode->AddApplication(flow.receiver);
-        const double flowControlStartSeconds = std::max(startSeconds, flow.startSeconds);
+        // MR-RSVP disabled: use standard MyUdpClient/MyUdpServer (same as
+        // normal traffic) so both flows share an identical socket→FIFO path.
+        // This avoids the effective priority that RsvpTaggedUdpClient receives
+        // over MyUdpClient due to ns-3 event scheduling order.
         const double flowDataStartSeconds = flow.startSeconds;
         const double flowDataStopSeconds = flow.stopSeconds;
-        const double flowReceiverStopSeconds = std::max(flowDataStopSeconds, stopSeconds);
 
-        flow.receiver->SetStartTime(Seconds(flowControlStartSeconds));
-        flow.receiver->SetStopTime(Seconds(flowReceiverStopSeconds + highPriorityReceiverDrainSeconds));
-        mixedApps.rsvpReceiverApps.Add(flow.receiver);
+        NodeContainer serverNode;
+        serverNode.Add(dstNode);
+        MyUdpServerHelper serverHelper(flow.dataPort);
+        ApplicationContainer serverApp = serverHelper.Install(serverNode);
+        serverApp.Start(Seconds(flowDataStartSeconds));
+        serverApp.Stop(Seconds(std::max(flowDataStopSeconds, stopSeconds) +
+                               highPriorityReceiverDrainSeconds));
+        flow.normalServer = DynamicCast<MyUdpServer>(serverApp.Get(0));
+        mixedApps.hpFifoServerApps.Add(serverApp);
 
-        flow.client = CreateObject<RsvpTaggedUdpClient>();
-        flow.client->SetAttribute("RemoteAddress",
-                                  AddressValue(InetSocketAddress(flow.dstAddress, flow.dataPort)));
-        flow.client->SetAttribute("RemotePort", UintegerValue(flow.dataPort));
-        flow.client->SetAttribute("PacketSize", UintegerValue(flow.packetSizeBytes));
-        flow.client->SetAttribute("DataRate",
-                                  DataRateValue(DataRate(std::to_string(flow.reservedBandwidthKbps) + "Kbps")));
-        flow.client->SetAttribute("SessionId", UintegerValue(flow.sessionId));
-        flow.client->SetAttribute("FlowId", UintegerValue(flow.flowId));
-        flow.client->SetAttribute("IsReserved", BooleanValue(false));
-        flow.client->SetAttribute("EnableMrRsvp", BooleanValue(false));
-        flow.client->SetAttribute("MrGroupId", UintegerValue(flow.mrGroupId));
-        flow.client->SetAttribute("MrReplicaCount", UintegerValue(1));
-        flow.client->SetAttribute("MaxPackets", UintegerValue(flow.maxPackets));
-        flow.client->SetAttribute("EnableSendJitter", BooleanValue(enableHighPrioritySendJitter));
-        flow.client->SetAttribute("SendJitterFraction", DoubleValue(highPrioritySendJitterFraction));
-        srcNode->AddApplication(flow.client);
-        flow.client->SetStartTime(Seconds(flowDataStartSeconds));
-        flow.client->SetStopTime(Seconds(flowDataStopSeconds));
-        mixedApps.rsvpClientApps.Add(flow.client);
+        MyUdpClientHelper clientHelper(
+            Address(InetSocketAddress(flow.dstAddress, flow.dataPort)), flow.dataPort);
+        clientHelper.SetFlowId(flow.flowId);
+        clientHelper.SetAttribute("PacketSize", UintegerValue(flow.packetSizeBytes));
+        clientHelper.SetAttribute("MaxPackets", UintegerValue(flow.maxPackets));
+        clientHelper.SetAttribute("Interval",
+                                  TimeValue(Seconds(std::max(1e-9, flow.intervalSeconds))));
+        clientHelper.SetAttribute("EnableSendJitter", BooleanValue(enableHighPrioritySendJitter));
+        clientHelper.SetAttribute("SendJitterFraction", DoubleValue(highPrioritySendJitterFraction));
+        ApplicationContainer clientApp = clientHelper.Install(srcNode);
+        clientApp.Start(Seconds(flowDataStartSeconds));
+        clientApp.Stop(Seconds(flowDataStopSeconds));
+        flow.normalClient = DynamicCast<MyUdpClient>(clientApp.Get(0));
+        mixedApps.hpFifoClientApps.Add(clientApp);
 
         flow.installResult.success = true;
         flow.installResult.reason = GetHighPriorityEffectiveModeReason(flow.effectiveMode);
@@ -6861,9 +6877,10 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
     std::ofstream out(summaryPath, std::ios::out | std::ios::trunc);
     if (out.is_open())
     {
-        out << "[高优先级Tagged UDP-only安装汇总]\n";
+        out << "[高优先级FIFO MyUdpClient安装汇总]\n";
         out << "enableMrRsvp=false\n";
-        out << "说明：关闭MR-RSVP协议时，不安装RsvpApp、MR路径、QoS预留和RsvpSessionQueueDisc；高优先级业务仅保留RsvpTaggedUdpClient/RsvpMrUdpReceiver收发包。\n";
+        out << "说明：关闭MR-RSVP协议时，高优先级业务与普通业务使用相同的MyUdpClient/MyUdpServer，"
+               "确保两者经过完全相同的socket→FIFO路径，消除RsvpTaggedUdpClient在事件调度顺序中的优先级偏差。\n";
         out << "安装成功数量 successCount=" << successCount << "\n";
         out << "安装失败数量 failedCount=" << failedCount << "\n";
         out << "高优先级业务总数 highPriorityFlowCount=" << mixedApps.highPriorityFlows.size() << "\n";
@@ -6877,11 +6894,12 @@ InstallHighPriorityTaggedUdpOnlyApplications(MixedBusinessApps& mixedApps,
                 << " 数据端口 dataPort=" << flow.dataPort
                 << " 安装是否成功 installSuccess=" << (flow.installResult.success ? "true" : "false")
                 << " effectiveMode=" << ToString(flow.effectiveMode)
+                << " clientType=MyUdpClient"
                 << " 原因 reason=" << flow.installResult.reason << "\n";
         }
     }
 
-    std::cout << "MR-RSVP已关闭：高优先级业务仅安装RsvpTaggedUdpClient/RsvpMrUdpReceiver。"
+    std::cout << "MR-RSVP已关闭：高优先级业务使用MyUdpClient/MyUdpServer（与普通业务相同）。"
               << "安装成功数量 successCount=" << successCount
               << "，安装失败数量 failedCount=" << failedCount << std::endl;
 }
@@ -6900,11 +6918,21 @@ ComputePercentileMs(std::vector<double> samples, double percentile)
     return samples[std::min(index, samples.size() - 1)];
 }
 
+// IP header (20) + UDP header (8) + PPP header (2) = 30 bytes of wire overhead.
+// When computing effective throughput we include these headers so the reported
+// rate reflects the actual wire-level bandwidth consumption, matching the
+// user's configured DataRate.
+constexpr uint32_t kWireHeaderOverheadBytes = 30;
+
 double
-ComputeEffectiveThroughputMbps(uint64_t rxBytes, double startSeconds, double stopSeconds)
+ComputeEffectiveThroughputMbps(uint64_t rxBytes,
+                               uint64_t rxPackets,
+                               double startSeconds,
+                               double stopSeconds)
 {
     const double durationSeconds = std::max(1e-9, stopSeconds - startSeconds);
-    return static_cast<double>(rxBytes) * 8.0 / durationSeconds / 1e6;
+    const uint64_t wireBytes = rxBytes + rxPackets * kWireHeaderOverheadBytes;
+    return static_cast<double>(wireBytes) * 8.0 / durationSeconds / 1e6;
 }
 
 void
@@ -6926,7 +6954,7 @@ FinalizeBusinessFlowE2eStats(BusinessFlowE2eStats& stats, double startSeconds, d
     stats.jitterMs = stats.jitterSampleCount == 0
                          ? 0.0
                          : stats.jitterSumMs / static_cast<double>(stats.jitterSampleCount);
-    stats.effectiveThroughputMbps = ComputeEffectiveThroughputMbps(stats.rxBytes, startSeconds, stopSeconds);
+    stats.effectiveThroughputMbps = ComputeEffectiveThroughputMbps(stats.rxBytes, stats.rxPackets, startSeconds, stopSeconds);
 }
 
 std::vector<BusinessFlowE2eStats>
@@ -7004,13 +7032,52 @@ CollectHighPriorityFlowE2eStats(const std::vector<HighPriorityRsvpFlowContext>& 
         stats.srcNodeId = flow.srcNodeId;
         stats.dstNodeId = flow.dstNodeId;
 
-        if (flow.client)
+        if (flow.normalClient)
+        {
+            // enableMrRsvp=false path: MyUdpClient stats
+            stats.txPackets = flow.normalClient->GetSent();
+            stats.originalTxPackets = stats.txPackets;
+            stats.replicaTxPackets = stats.txPackets;
+        }
+        else if (flow.client)
         {
             stats.originalTxPackets = flow.client->GetOriginalTxPackets();
             stats.replicaTxPackets = flow.client->GetReplicaTxPackets();
             stats.txPackets = stats.originalTxPackets;
         }
-        if (flow.receiver)
+        if (flow.normalServer)
+        {
+            // enableMrRsvp=false path: MyUdpServer stats
+            stats.rxPackets = flow.normalServer->GetReceivedByFlowId(flow.flowId);
+            stats.rxBytes = flow.normalServer->GetReceivedBytesByFlowId(flow.flowId);
+            stats.delaySampleCount = flow.normalServer->GetDelaySampleCountByFlowId(flow.flowId);
+            stats.delaySumMs = stats.delaySampleCount == 0
+                                   ? 0.0
+                                   : flow.normalServer->GetAverageDelayMsByFlowId(flow.flowId) *
+                                         static_cast<double>(stats.delaySampleCount);
+            stats.minDelayMs = flow.normalServer->GetMinDelayMsByFlowId(flow.flowId);
+            stats.maxDelayMs = flow.normalServer->GetMaxDelayMsByFlowId(flow.flowId);
+            stats.p95DelayMs = flow.normalServer->GetP95DelayMsByFlowId(flow.flowId);
+            stats.jitterSampleCount = flow.normalServer->GetJitterSampleCountByFlowId(flow.flowId);
+            stats.jitterSumMs = flow.normalServer->GetJitterSumMsByFlowId(flow.flowId);
+            stats.jitterMs = flow.normalServer->GetJitterMsByFlowId(flow.flowId);
+            stats.delaySamplesMs = flow.normalServer->GetDelaySamplesMsByFlowId(flow.flowId);
+            if (stats.rxPackets == 0 && flow.normalServer->GetReceived() > 0)
+            {
+                stats.rxPackets = flow.normalServer->GetReceived();
+                stats.rxBytes = flow.normalServer->GetReceivedBytes();
+                stats.delaySampleCount = flow.normalServer->GetDelaySampleCount();
+                stats.delaySumMs = flow.normalServer->GetDelaySumMs();
+                stats.minDelayMs = flow.normalServer->GetMinDelayMs();
+                stats.maxDelayMs = flow.normalServer->GetMaxDelayMs();
+                stats.p95DelayMs = flow.normalServer->GetP95DelayMs();
+                stats.jitterSampleCount = flow.normalServer->GetJitterSampleCount();
+                stats.jitterSumMs = flow.normalServer->GetJitterSumMs();
+                stats.jitterMs = flow.normalServer->GetJitterMs();
+                stats.delaySamplesMs = flow.normalServer->GetDelaySamplesMs();
+            }
+        }
+        else if (flow.receiver)
         {
             stats.uniqueRxPackets = flow.receiver->GetUniqueRx();
             stats.duplicateRxPackets = flow.receiver->GetDuplicateRx();
@@ -10627,8 +10694,7 @@ main(int argc, char* argv[])
               << " randomFailureDisabledWhenTargeted=true"
               << std::endl;
 
-    // 1. 参数设置：本 multi_mr_rsvp 版本删除 Python/NOCC 路由流程，
-    // 路由与高优先级保护均由 OSPF / MR-RSVP 完成；TSN + DGM 同时纳入 OSPF 拓扑。
+    // 路由与高优先级保护均由 OSPF / MR-RSVP 完成；中轨通信星座 + 低轨遥感星座 同时纳入 OSPF 拓扑。
     ConstellationConfig TSN;
     TSN.domainName = "TSN";
     TSN.tle = "TSN_TLE.txt";
@@ -10663,8 +10729,8 @@ main(int argc, char* argv[])
                                    300000000, 300000000, 300000000, 300000000};
 
     UserConfig user;
-    user.communication.uplink = 300000000;   
-    user.communication.downlink = 300000000;
+    user.communication.uplink = 5000000000;   // 5Gbps for TSN-user GSL
+    user.communication.downlink = 5000000000; // 5Gbps for TSN-user GSL
     user.communication.minElevation = 10.0;
     user.communication.maxElevation = 90.0;
     user.communication.interferenceGEO = 0.0;
@@ -10677,8 +10743,8 @@ main(int argc, char* argv[])
     user.LoadUserLocations("users_for_DGM.txt");
 
     GatewayConfig gateway;
-    gateway.uplink = 300000000;   // 300Mbps for satellite-to-gateway GSL business links
-    gateway.downlink = 300000000; // 300Mbps for gateway-to-satellite GSL business links
+    gateway.uplink = 5000000000;   // 5Gbps for TSN satellite-to-gateway GSL (DGM links overridden by ConfigureDgmGatewayGslRates)
+    gateway.downlink = 5000000000; // 5Gbps for TSN gateway-to-satellite GSL (DGM links overridden by ConfigureDgmGatewayGslRates)
     gateway.minElevation = 10.0;
     gateway.maxElevation = 90.0;
     // Coordinates are aligned with scratch/config_DGM300.json gateway.positions.
@@ -10701,7 +10767,7 @@ main(int argc, char* argv[])
 
     uint32_t slot_duration = 20000;
     uint32_t slot_time = 2;
-    double simulate_end = 600.0;
+    double simulate_end = 100.0;
     algo_type = "Dijkstra";
     numBusinesses = 0;
 
@@ -10736,7 +10802,7 @@ main(int argc, char* argv[])
         gatewayPosList.emplace_back(coord.lon, coord.lat, coord.height);
     }
 
-    std::cout << "开始创建 TSN + DGM 多星座仿真节点..." << std::endl;
+    std::cout << "开始创建 中轨通信星座 + 低轨遥感星座 多星座仿真节点..." << std::endl;
 
     SatelliteManagerHelper satMgr_TSN;
     NodeContainer satellites_TSN = satMgr_TSN.GenerateSat(TSN.tle);
@@ -10775,18 +10841,19 @@ main(int argc, char* argv[])
                        << ", user.uplink=" << user.communication.uplink);
     }
     userMgr.SetGatewayBps(DataRate(gateway.uplink), DataRate(gateway.downlink));
-    const DataRate tsnUserGslRate("300Mbps");
+    const DataRate tsnUserGslRate("5Gbps");
     userMgr.SetUserLinkRate(tsnUserGslRate);
-    std::cout << "[链路速率配置] DGM-Gateway GSL configured rate = 1Gbps"
-              << " (DGM satellite gateway-facing GSL endpoints and gateway GSL endpoints)"
+    std::cout << "[链路速率配置] 低轨遥感星座-Gateway GSL configured rate = 500Mbps (overridden from gateway default)"
               << std::endl;
-    std::cout << "[链路速率配置] TSN-User GSL rate = "
+    std::cout << "[链路速率配置] 中轨通信星座-Gateway GSL configured rate = "
+              << DataRate(gateway.uplink) << std::endl;
+    std::cout << "[链路速率配置] 中轨通信星座-User GSL rate = "
               << tsnUserGslRate << std::endl;
-    std::cout << "[链路速率配置] DGM ISL rate = " << DataRate(DGM.commParams.islRate)
+    std::cout << "[链路速率配置] 低轨遥感星座 ISL rate = " << DataRate(DGM.commParams.islRate)
               << std::endl;
-    std::cout << "[链路速率配置] TSN ISL rate = " << DataRate(TSN.commParams.islRate)
+    std::cout << "[链路速率配置] 中轨通信星座 ISL rate = " << DataRate(TSN.commParams.islRate)
               << std::endl;
-    std::cout << "[链路速率配置] TSN-DGM crosslink rate = " << DataRate("300Mbps")
+    std::cout << "[链路速率配置] 中轨通信星座-低轨遥感星座 crosslink rate = " << DataRate("300Mbps")
               << std::endl;
     NodeContainer users = userMgr.GenerateUser();
     NodeContainer gateways = userMgr.GenerateGateway();
@@ -10798,8 +10865,8 @@ main(int argc, char* argv[])
     allNodes.Add(gateways);
     allNodes.Add(nocc);
 
-    std::cout << "TSN星座初始化完成，包含 " << satellites_TSN.GetN() << " 颗卫星" << std::endl;
-    std::cout << "DGM星座初始化完成，包含 " << satellites_DGM.GetN() << " 颗卫星" << std::endl;
+    std::cout << "中轨通信星座初始化完成，包含 " << satellites_TSN.GetN() << " 颗卫星" << std::endl;
+    std::cout << "低轨遥感星座初始化完成，包含 " << satellites_DGM.GetN() << " 颗卫星" << std::endl;
     std::cout << "多星座卫星总数 satellites.GetN()=" << satellites.GetN()
               << "，用户数 users.GetN()=" << users.GetN()
               << "，信关站数 gateways.GetN()=" << gateways.GetN() << std::endl;
@@ -10818,8 +10885,8 @@ main(int argc, char* argv[])
     NetDeviceContainer gsl;
     gsl.Add(gslTsn);
     gsl.Add(gslDgm);
-    std::cout << "[GSL接入范围] TSN satellites connect to users and gateways; "
-              << "DGM satellites connect to gateways only. "
+    std::cout << "[GSL接入范围] 中轨通信星座卫星连接到用户和信关站; "
+              << "低轨遥感星座卫星仅连接到信关站. "
               << "tsnGslDevices=" << gslTsn.GetN()
               << " dgmGslDevices=" << gslDgm.GetN()
               << " mergedGslDevices=" << gsl.GetN() << std::endl;
@@ -10830,8 +10897,8 @@ main(int argc, char* argv[])
                                     satellites_DGM.GetN(),
                                     users.GetN(),
                                     gateways.GetN(),
-                                    DataRate("300Mbps"));
-    std::cout << "[DGM-Gateway对地链路] configuredRate=300Mbps"
+                                    DataRate("500Mbps"));
+    std::cout << "[DGM-Gateway对地链路] configuredRate=500Mbps"
               << " dgmSatelliteGatewayEndpointCount="
               << dgmGatewayGslRateFixSummary.dgmSatelliteGatewayEndpointCount
               << " gatewayEndpointCount=" << dgmGatewayGslRateFixSummary.gatewayEndpointCount
@@ -10902,8 +10969,8 @@ main(int argc, char* argv[])
         {
             crossLinkSummary << "; ";
         }
-        crossLinkSummary << "TSN-" << linkIndex << "->DGM-" << dgmIndex;
-        std::cout << "[TSN-DGM跨星座链路] 已安装跨星座链路 linkIndex=" << linkIndex
+        crossLinkSummary << "中轨通信星座-" << linkIndex << "->低轨遥感星座-" << dgmIndex;
+        std::cout << "[中轨通信星座-低轨遥感星座跨星座链路] 已安装跨星座链路 linkIndex=" << linkIndex
                   << " tsnNodeId=" << satellites_TSN.Get(linkIndex)->GetId()
                   << " dgmNodeId=" << satellites_DGM.Get(dgmIndex)->GetId()
                   << " dgmLocalIndex=" << dgmIndex << std::endl;
@@ -11296,6 +11363,7 @@ main(int argc, char* argv[])
     //bm.PrintBusinessList(businessesExt);
     bm.PrintBusinessStatistics(businessesExt);
 
+    PrintMgtProtocolInstallSummary(enableMrRsvp);
     std::cout << "MR-RSVP开关 enableMrRsvp=" << (enableMrRsvp ? "true" : "false") << std::endl;
     std::cout << "[业务模型] fixed-rate packet traffic"
               << " trafficPattern=single_dgm_to_single_user"
@@ -11665,7 +11733,6 @@ main(int argc, char* argv[])
               << std::endl;
 
     ospfHelper.ConfigureInterfaceAreasFromPartitions(satellites);
-    PrintMgtProtocolInstallSummary(enableMrRsvp);
     WriteOspfAreaModeSummary(dirName / "ospf_area_mode_summary.txt",
                              dgmOrbitNumForArea,
                              dgmOrbitSatForArea,
@@ -11918,6 +11985,13 @@ main(int argc, char* argv[])
                                                      dirName / "multi_high_priority_tagged_udp_only_install_summary.txt");
     }
     // ===== 高优先级应用安装结束 =====
+
+    // Late-binding: hpFifoClientApps is populated by the block above.
+    for (uint32_t i = 0; i < mixedApps.hpFifoClientApps.GetN(); i++)
+    {
+        DynamicCast<MyUdpClient>(mixedApps.hpFifoClientApps.Get(i))->m_dropbusiness_map =
+            &dropbusiness_map;
+    }
 
     bool routeSignaturesStable = true;
     if (routeSigSnapshot1.size() != routeSigSnapshot2.size() || routeSigSnapshot1.empty())
@@ -12521,12 +12595,12 @@ main(int argc, char* argv[])
     ScheduleMgtNormalRxProgress(&mixedApps.normalUdpFlows,
                                 businessStartOffsetSeconds,
                                 businessStartOffsetSeconds + simulate_end + 20.0,
-                                100,
+                                100000,
                                 0.5);
     ScheduleMgtHighPriorityRxProgress(&mixedApps.highPriorityFlows,
                                       businessStartOffsetSeconds,
                                       businessStartOffsetSeconds + simulate_end + 20.0,
-                                      100,
+                                      1000,
                                       0.5);
 
     MgtConsole() << "[流表] 初始流表下发完成，准备开始业务阶段。" << std::endl;
