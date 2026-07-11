@@ -4670,7 +4670,7 @@ JoinMgtGatewayBandwidths(const BandwidthVector& bandwidths)
         {
             oss << ",";
         }
-        oss << DataRate(static_cast<uint64_t>(bandwidths[i]));
+        oss << (bandwidths[i] / 1000000) << "Mbps";
     }
     return oss.str();
 }
@@ -4768,7 +4768,7 @@ PrintMgtTopologyInitSummary(const ConstellationConfig& tsn,
     MgtConsole() << "[系统初始化] 星座间跨域链路：TSN-DGM链路数量=" << crossLinkCount
                  << "，链路速率=300Mbps，对应节点=" << crossLinkSummary
                  << std::endl;
-    MgtConsole() << "[系统初始化] 星地链路速率：DGM-地面站=300Mbps，TSN-地面站=300Mbps，TSN-用户=300Mbps"
+    MgtConsole() << "[系统初始化] 星地链路速率：DGM-地面站=500Mbps，TSN-地面站=5Gbps，TSN-用户=5Gbps"
                  << "，地面站数量=" << gatewayCount
                  << "，用户数量=" << userCount
                  << std::endl;
@@ -10663,8 +10663,8 @@ main(int argc, char* argv[])
                                    300000000, 300000000, 300000000, 300000000};
 
     UserConfig user;
-    user.communication.uplink = 300000000;   
-    user.communication.downlink = 300000000;
+    user.communication.uplink = 5000000000;   // 5Gbps for TSN-user GSL
+    user.communication.downlink = 5000000000; // 5Gbps for TSN-user GSL
     user.communication.minElevation = 10.0;
     user.communication.maxElevation = 90.0;
     user.communication.interferenceGEO = 0.0;
@@ -10677,8 +10677,8 @@ main(int argc, char* argv[])
     user.LoadUserLocations("users_for_DGM.txt");
 
     GatewayConfig gateway;
-    gateway.uplink = 300000000;   // 300Mbps for satellite-to-gateway GSL business links
-    gateway.downlink = 300000000; // 300Mbps for gateway-to-satellite GSL business links
+    gateway.uplink = 5000000000;   // 5Gbps for TSN satellite-to-gateway GSL (DGM links overridden by ConfigureDgmGatewayGslRates)
+    gateway.downlink = 5000000000; // 5Gbps for TSN gateway-to-satellite GSL (DGM links overridden by ConfigureDgmGatewayGslRates)
     gateway.minElevation = 10.0;
     gateway.maxElevation = 90.0;
     // Coordinates are aligned with scratch/config_DGM300.json gateway.positions.
@@ -10701,7 +10701,7 @@ main(int argc, char* argv[])
 
     uint32_t slot_duration = 20000;
     uint32_t slot_time = 2;
-    double simulate_end = 600.0;
+    double simulate_end = 100.0;
     algo_type = "Dijkstra";
     numBusinesses = 0;
 
@@ -10775,11 +10775,12 @@ main(int argc, char* argv[])
                        << ", user.uplink=" << user.communication.uplink);
     }
     userMgr.SetGatewayBps(DataRate(gateway.uplink), DataRate(gateway.downlink));
-    const DataRate tsnUserGslRate("300Mbps");
+    const DataRate tsnUserGslRate("5Gbps");
     userMgr.SetUserLinkRate(tsnUserGslRate);
-    std::cout << "[链路速率配置] DGM-Gateway GSL configured rate = 1Gbps"
-              << " (DGM satellite gateway-facing GSL endpoints and gateway GSL endpoints)"
+    std::cout << "[链路速率配置] DGM-Gateway GSL configured rate = 500Mbps (overridden from gateway default)"
               << std::endl;
+    std::cout << "[链路速率配置] TSN-Gateway GSL configured rate = "
+              << DataRate(gateway.uplink) << std::endl;
     std::cout << "[链路速率配置] TSN-User GSL rate = "
               << tsnUserGslRate << std::endl;
     std::cout << "[链路速率配置] DGM ISL rate = " << DataRate(DGM.commParams.islRate)
@@ -10830,8 +10831,8 @@ main(int argc, char* argv[])
                                     satellites_DGM.GetN(),
                                     users.GetN(),
                                     gateways.GetN(),
-                                    DataRate("300Mbps"));
-    std::cout << "[DGM-Gateway对地链路] configuredRate=300Mbps"
+                                    DataRate("500Mbps"));
+    std::cout << "[DGM-Gateway对地链路] configuredRate=500Mbps"
               << " dgmSatelliteGatewayEndpointCount="
               << dgmGatewayGslRateFixSummary.dgmSatelliteGatewayEndpointCount
               << " gatewayEndpointCount=" << dgmGatewayGslRateFixSummary.gatewayEndpointCount
@@ -11296,6 +11297,7 @@ main(int argc, char* argv[])
     //bm.PrintBusinessList(businessesExt);
     bm.PrintBusinessStatistics(businessesExt);
 
+    PrintMgtProtocolInstallSummary(enableMrRsvp);
     std::cout << "MR-RSVP开关 enableMrRsvp=" << (enableMrRsvp ? "true" : "false") << std::endl;
     std::cout << "[业务模型] fixed-rate packet traffic"
               << " trafficPattern=single_dgm_to_single_user"
@@ -11665,7 +11667,6 @@ main(int argc, char* argv[])
               << std::endl;
 
     ospfHelper.ConfigureInterfaceAreasFromPartitions(satellites);
-    PrintMgtProtocolInstallSummary(enableMrRsvp);
     WriteOspfAreaModeSummary(dirName / "ospf_area_mode_summary.txt",
                              dgmOrbitNumForArea,
                              dgmOrbitSatForArea,
@@ -12521,12 +12522,12 @@ main(int argc, char* argv[])
     ScheduleMgtNormalRxProgress(&mixedApps.normalUdpFlows,
                                 businessStartOffsetSeconds,
                                 businessStartOffsetSeconds + simulate_end + 20.0,
-                                100,
+                                100000,
                                 0.5);
     ScheduleMgtHighPriorityRxProgress(&mixedApps.highPriorityFlows,
                                       businessStartOffsetSeconds,
                                       businessStartOffsetSeconds + simulate_end + 20.0,
-                                      100,
+                                      1000,
                                       0.5);
 
     MgtConsole() << "[流表] 初始流表下发完成，准备开始业务阶段。" << std::endl;
